@@ -48,6 +48,9 @@ MAP_FILTER_KEYS = {
     "tax_max",
     "listed_since",
     "open_house",
+    "has_open_house",
+    "has_livestream",
+    "livestream",
     "sold_within_days",
     "garages_min",
     "basement",
@@ -167,6 +170,8 @@ def with_rent_amount(qs):
 
 # Homepage Luxury tile / search: living area must be *more than* this (not a price floor).
 LUXURY_MIN_SQFT = 3500
+# Luxury also requires a detached house with this many garage/parking spaces.
+LUXURY_MIN_GARAGES = 2
 
 
 def with_effective_sqft(qs, annotation_name: str = "effective_sqft"):
@@ -188,7 +193,7 @@ def with_effective_sqft(qs, annotation_name: str = "effective_sqft"):
 
 
 def luxury_sqft_q(annotation_name: str = "effective_sqft") -> Q:
-    """Q for Luxury: effective living area strictly greater than ``LUXURY_MIN_SQFT``."""
+    """Q for Luxury size only: effective living area strictly greater than ``LUXURY_MIN_SQFT``."""
     return Q(**{f"{annotation_name}__gt": LUXURY_MIN_SQFT})
 
 
@@ -534,8 +539,9 @@ def _apply_common_filters(
                 Q(original_entry_timestamp__date__gte=parsed)
                 | Q(modification_timestamp__date__gte=parsed)
             )
-    if params.get("open_house") in ("1", "true", "True", "yes"):
-        qs = qs.filter(open_houses__date__gte=timezone.localdate()).distinct()
+    # Events: open house / livestream. has_livestream is stricter and wins
+    # when both open_house and has_livestream are sent.
+    qs = _apply_open_house_event_filters(qs, params)
     if params.get("sold_within_days") and (
         txn == "sold" or "sold" in (params.get("status_group") or "").lower()
     ):
@@ -719,33 +725,83 @@ def _apply_fallback_pipeline(
     }
 
 
+def _upcoming_open_house_date_gte(params) -> object:
+    """Lower bound for 'upcoming' open houses (matches has_open_house)."""
+    open_from = (params.get("open_house_from") or "").strip()
+    if open_from:
+        return open_from
+    return timezone.localdate()
+
+
+def _livestream_url_q() -> Q:
+    """Non-null, non-blank livestream_url on the open_houses join."""
+    return (
+        Q(open_houses__livestream_url__isnull=False)
+        & ~Q(open_houses__livestream_url="")
+        & ~Q(open_houses__livestream_url__regex=r"^\s*$")
+    )
+
+
+def _wants_livestream_only(params) -> bool:
+    raw = params.get("has_livestream")
+    if raw is not None and _is_truthy(raw):
+        return True
+    raw = params.get("livestream")
+    return raw is not None and _is_truthy(raw)
+
+
+def _wants_open_house_only(params) -> bool:
+    if params.get("open_house") is not None and _is_truthy(params.get("open_house")):
+        return True
+    raw = params.get("has_open_house")
+    return raw is not None and _is_truthy(raw)
+
+
+def _apply_open_house_event_filters(qs, params):
+    """Apply upcoming open-house / livestream event filters.
+
+    Precedence: ``has_livestream`` / ``livestream=1`` is stricter and wins
+    when combined with ``has_open_house`` / ``open_house=1``.
+    """
+    open_to = (params.get("open_house_to") or "").strip()
+    wants_live = _wants_livestream_only(params)
+    wants_oh = _wants_open_house_only(params)
+
+    if not wants_live and not wants_oh:
+        # Date-only bounds without an event flag still narrow open-house joins.
+        open_from = (params.get("open_house_from") or "").strip()
+        if not open_from and not open_to:
+            return qs
+        filter_kwargs: dict = {}
+        if open_from:
+            filter_kwargs["open_houses__date__gte"] = open_from
+        if open_to:
+            filter_kwargs["open_houses__date__lte"] = open_to
+        return qs.filter(**filter_kwargs).distinct()
+
+    date_gte = _upcoming_open_house_date_gte(params)
+    filter_kwargs = {"open_houses__date__gte": date_gte}
+    if open_to:
+        filter_kwargs["open_houses__date__lte"] = open_to
+
+    qs = qs.filter(**filter_kwargs)
+    if wants_live:
+        qs = qs.filter(_livestream_url_q())
+    return qs.distinct()
+
+
 def _apply_open_house_filters(qs, params):
-    """GAP-01: has_open_house + open_house_from/open_house_to date-range filter.
+    """GAP-01: has_open_house / has_livestream + open_house_from/to.
 
     Applied on the caller side (PropertyFilterView) so it composes with
     the existing fallback pipeline. Uses the reverse ``open_houses`` FK
     on Property. .distinct() is required because the join across
     open_houses can duplicate rows.
+
+    When both ``has_open_house`` and ``has_livestream`` are truthy,
+    livestream-only (stricter) wins.
     """
-    from django.utils import timezone as _tz
-
-    has_open_house = params.get("has_open_house")
-    open_from = (params.get("open_house_from") or "").strip()
-    open_to = (params.get("open_house_to") or "").strip()
-
-    filter_kwargs: dict = {}
-    if open_from:
-        filter_kwargs["open_houses__date__gte"] = open_from
-    if open_to:
-        filter_kwargs["open_houses__date__lte"] = open_to
-
-    if has_open_house is not None and _is_truthy(has_open_house):
-        if "open_houses__date__gte" not in filter_kwargs:
-            filter_kwargs["open_houses__date__gte"] = _tz.localdate()
-        return qs.filter(**filter_kwargs).distinct()
-    if filter_kwargs:
-        return qs.filter(**filter_kwargs).distinct()
-    return qs
+    return _apply_open_house_event_filters(qs, params)
 
 
 def _parse_bbox(params):
@@ -951,6 +1007,18 @@ HOME_TYPE_Q = {
         | Q(property_sub_type__icontains="Townhome")
     ),
 }
+
+
+def luxury_listing_q(annotation_name: str = "effective_sqft") -> Q:
+    """Homepage Luxury: >3500 sqft, detached house, and 2+ garage/parking spaces.
+
+    Garage count uses ``parking_total`` (same field as ``garages_min`` filters).
+    """
+    return (
+        luxury_sqft_q(annotation_name)
+        & HOME_TYPE_Q["detached"]
+        & Q(parking_total__gte=LUXURY_MIN_GARAGES)
+    )
 
 
 def home_type_q(params):

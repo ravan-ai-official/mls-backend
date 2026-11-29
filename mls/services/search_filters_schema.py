@@ -274,6 +274,11 @@ def get_search_filters_schema() -> dict[str, Any]:
                 "bedrooms (dropdown)",
                 "bathrooms (dropdown)",
             ],
+            "home_type": {
+                "param": "home_type",
+                "multi_select": True,
+                "encoding": "repeatable_or_csv",
+            },
         },
         "primary_bar": [
             {
@@ -351,6 +356,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "tax_max",
                     "year_built_min",
                     "year_built_max",
+                    "events",
                     "open_house_only",
                     "keywords",
                 ],
@@ -372,6 +378,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "association_fee_max",
                     "year_built_min",
                     "year_built_max",
+                    "events",
                     "open_house_only",
                     "keywords",
                 ],
@@ -397,7 +404,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "year_built_max",
                     "keywords",
                 ],
-                "hide": ["open_house_only", "listed_since"],
+                "hide": ["events", "open_house_only", "listed_since"],
                 "price_options": "price_sale",
                 "price_label": "Sold Price",
             },
@@ -596,6 +603,29 @@ def get_search_filters_schema() -> dict[str, Any]:
                             + [{"value": n, "label": str(n)} for n in _YEAR_BUILT],
                         },
                         {
+                            "id": "events",
+                            "type": "select",
+                            "label": "Events",
+                            "options": [
+                                {"value": None, "label": "Any", "params": {}},
+                                {
+                                    "value": "open_house",
+                                    "label": "Open houses only",
+                                    "params": {"has_open_house": "1"},
+                                },
+                                {
+                                    "value": "livestream",
+                                    "label": "Livestreams only",
+                                    "params": {"has_livestream": "1"},
+                                },
+                            ],
+                            "note": (
+                                "Sale/rent only. Sold hides this control. "
+                                "If both has_open_house and has_livestream are "
+                                "sent, livestream-only (stricter) wins."
+                            ),
+                        },
+                        {
                             "id": "open_house_only",
                             "type": "checkbox",
                             "param": "open_house",
@@ -636,6 +666,7 @@ def get_search_filters_schema() -> dict[str, Any]:
             "listed_since": "YYYY-MM-DD",
             "property_type_group": "residential|condo|vacant_land|recreational|multi_family|agriculture|parking",
             "building_type": "House|Row / Townhouse|Apartment|…",
+            "home_type": "repeatable or CSV: detached|semi|townhouse|condo (frontend-owned static options)",
             "property_type": "CSV of PropertySubType",
             "stories_min": "number",
             "stories_max": "number",
@@ -646,7 +677,12 @@ def get_search_filters_schema() -> dict[str, Any]:
             "tax_max": "yearly tax",
             "year_built_min": "year",
             "year_built_max": "year",
-            "open_house": "1",
+            "open_house": "1 (upcoming open house; alias has_open_house)",
+            "has_open_house": "1|true — upcoming open house",
+            "has_livestream": (
+                "1|true — upcoming open house with non-empty livestream_url; "
+                "alias livestream=1; wins over has_open_house when both set"
+            ),
             "keywords": "CSV or free text",
             "sold_within_days": "7|14|30|90|180|365",
             "search": "location / MLS text",

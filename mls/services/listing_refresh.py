@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 # Active rows older than this are considered stale enough to re-check AMPRE.
 STALE_ACTIVE_HOURS = 36
 
-# Core fields known to work on AMPRE Property $select.
+# AMPRE Property $select — only fields confirmed on query.ampre.ca/odata/$metadata.
+# Unknown names 400 the whole request; keep this list conservative.
 SELECT_FIELDS_CORE = [
     "ListingKey",
     "ListingId",
@@ -45,7 +46,6 @@ SELECT_FIELDS_CORE = [
     "BedroomsAboveGrade",
     "BedroomsBelowGrade",
     "BathroomsTotalInteger",
-    # LivingArea* / BuildingFeatures / CommonInterest are not in AMPRE Property.
     "AboveGradeFinishedArea",
     "BuildingAreaTotal",
     "YearBuilt",
@@ -56,26 +56,20 @@ SELECT_FIELDS_CORE = [
     "AssociationFeeIncludes",
     "ParkingTotal",
     "ParkingFeatures",
+    "ParkingSpaces",
     "ListOfficeName",
     "ListOfficeKey",
     "ArchitecturalStyle",
     "ConstructionMaterials",
     "ExteriorFeatures",
-    "Appliances",
-    "OtherEquipment",
     "Inclusions",
     "InteriorFeatures",
-    "Features",
     "PropertyFeatures",
-    "BathroomsPartial",
     "GarageYN",
-    "FamilyRoomYN",
     "DirectionFaces",
     "RoomsTotal",
-    "OpenParkingSpaces",
     "CrossStreet",
     "TaxLegalDescription",
-    "Possession",
     "LaundryFeatures",
     "Locker",
     "LinkYN",
@@ -85,19 +79,31 @@ SELECT_FIELDS_CORE = [
     "OriginalEntryTimestamp",
     "ModificationTimestamp",
     "TransactionType",
+    "Cooling",
+    "Basement",
+    "WaterSource",
+    "Sewer",
+    "FireplaceYN",
+    "LotSizeDimensions",
 ]
 
-# Extended garage / kitchen / stories fields — retry without these on AMPRE 400.
+# Optional enrichment; on 400 we retry SELECT_FIELDS_CORE.
 SELECT_FIELDS_EXTENDED = [
     *SELECT_FIELDS_CORE,
-    "GarageSpaces",
     "CoveredSpaces",
     "GarageType",
     "NumberOfKitchens",
-    "KitchensTotalInteger",
-    "Stories",
-    "StoriesTotal",
 ]
+
+# Local gaps that mean detail is still on a thin DDF snapshot.
+# (washrooms_json is intentionally omitted — AMPRE Property rarely has it.)
+OVERLAY_GAP_FIELDS = (
+    "garages",
+    "list_office_name",
+    "original_list_price",
+    "direction_faces",
+    "cross_street",
+)
 
 # Back-compat alias used by tests / callers.
 SELECT_FIELDS = SELECT_FIELDS_EXTENDED
@@ -169,6 +175,49 @@ def _year_from_age(raw):
     return timezone.now().year - age
 
 
+def _yn_bool(value):
+    raw = str(value or "").strip().lower()
+    if raw in {"y", "yes", "true", "1"}:
+        return True
+    if raw in {"n", "no", "false", "0"}:
+        return False
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _map_washrooms_json(row: dict) -> list[dict] | None:
+    """REALM-style washroom pieces table when AMPRE exposes Washrooms[]."""
+    raw = row.get("Washrooms") or row.get("BathroomDetails") or []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        return None
+    rows: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pieces = _int(
+            item.get("WashroomsPieces")
+            or item.get("Pieces")
+            or item.get("BathroomPieces")
+        )
+        level = _str_or_join(
+            item.get("WashroomsLevel")
+            or item.get("Level")
+            or item.get("BathroomLevel")
+        )
+        count = _int(
+            item.get("WashroomsNumberOf")
+            or item.get("NumberOf")
+            or item.get("Count")
+        ) or 1
+        if pieces is None and not level:
+            continue
+        rows.append({"count": count, "pieces": pieces, "level": level})
+    return rows or None
+
+
 def map_ampre_row(row: dict) -> dict:
     living = _dec(row.get("LivingArea"))
     living_min = _dec(row.get("LivingAreaMinimum"))
@@ -184,7 +233,7 @@ def map_ampre_row(row: dict) -> dict:
     if isinstance(garage_type, list):
         garage_type = ", ".join(str(x) for x in garage_type if x) or None
 
-    return {
+    mapped = {
         "listing_id": (_str_or_join(row.get("ListingId") or row.get("ListingKey"), 50)),
         "standard_status": (_str_or_join(row.get("StandardStatus"), 50) or "Active"),
         "list_price": _dec(row.get("ListPrice")),
@@ -225,59 +274,26 @@ def map_ampre_row(row: dict) -> dict:
         "parking_total": _int(row.get("ParkingTotal")),
         "parking_features": _str_or_join(row.get("ParkingFeatures")),
         "garages": _int(
-            row.get("GarageSpaces")
-            if row.get("GarageSpaces") is not None
-            else row.get("CoveredSpaces")
+            row.get("CoveredSpaces")
+            if row.get("CoveredSpaces") is not None
+            else row.get("GarageSpaces")
         ),
         "garage_size": _str_or_join(garage_type),
-        "garage_yn": (
-            True
-            if str(row.get("GarageYN") or "").strip().lower() in {"y", "yes", "true", "1"}
-            else (
-                False
-                if str(row.get("GarageYN") or "").strip().lower() in {"n", "no", "false", "0"}
-                else None
-            )
-        ),
+        "garage_yn": _yn_bool(row.get("GarageYN")),
         "open_parking_spaces": _int(
-            row.get("OpenParkingSpaces")
-            if row.get("OpenParkingSpaces") is not None
-            else row.get("ParkingSpaces")
+            row.get("ParkingSpaces")
+            if row.get("ParkingSpaces") is not None
+            else row.get("OpenParkingSpaces")
         ),
-        "kitchens": _int(
-            row.get("NumberOfKitchens")
-            if row.get("NumberOfKitchens") is not None
-            else row.get("KitchensTotalInteger")
-        ),
+        "kitchens": _int(row.get("NumberOfKitchens")),
         "rooms_total": _int(row.get("RoomsTotal")),
-        "family_room_yn": (
-            True
-            if str(row.get("FamilyRoomYN") or "").strip().lower() in {"y", "yes", "true", "1"}
-            else (
-                False
-                if str(row.get("FamilyRoomYN") or "").strip().lower() in {"n", "no", "false", "0"}
-                else None
-            )
-        ),
         "direction_faces": _str_or_join(row.get("DirectionFaces"), 50),
         "cross_street": _str_or_join(row.get("CrossStreet")),
         "tax_legal_description": _str_or_join(row.get("TaxLegalDescription")),
-        "possession": _str_or_join(row.get("Possession") or row.get("PossessionRemarks")),
         "laundry_features": _str_or_join(row.get("LaundryFeatures")),
         "locker": _str_or_join(row.get("Locker"), 120),
-        "link_yn": (
-            True
-            if str(row.get("LinkYN") or "").strip().lower() in {"y", "yes", "true", "1"}
-            else (
-                False
-                if str(row.get("LinkYN") or "").strip().lower() in {"n", "no", "false", "0"}
-                else None
-            )
-        ),
-        "property_features": _str_or_join(
-            row.get("PropertyFeatures") or row.get("Features")
-        ),
-        "stories": _int(row.get("Stories") or row.get("StoriesTotal")),
+        "link_yn": _yn_bool(row.get("LinkYN")),
+        "property_features": _str_or_join(row.get("PropertyFeatures")),
         "architectural_style": _str_or_join(row.get("ArchitecturalStyle")),
         "construction_materials": _str_or_join(row.get("ConstructionMaterials")),
         "exterior_features": _str_or_join(row.get("ExteriorFeatures")),
@@ -285,13 +301,26 @@ def map_ampre_row(row: dict) -> dict:
         "foundation_details": _str_or_join(row.get("FoundationDetails")),
         "list_office_name": _str_or_join(row.get("ListOfficeName"), 2000),
         "list_office_key": _str_or_join(row.get("ListOfficeKey")),
-        "building_features": _str_or_join(row.get("BuildingFeatures")),
-        "common_interest": _str_or_join(row.get("CommonInterest"), 100),
-        "public_remarks": row.get("PublicRemarks") or "",
+        "cooling": _str_or_join(row.get("Cooling")),
+        "basement": _str_or_join(row.get("Basement")),
+        "water_source": _str_or_join(row.get("WaterSource")),
+        "sewer": _str_or_join(row.get("Sewer")),
+        "fireplace_yn": _yn_bool(row.get("FireplaceYN")),
+        "lot_size_dimensions": _str_or_join(row.get("LotSizeDimensions"), 2000),
+        # Keep None when AMPRE omits remarks so we do not wipe a good DDF blurb.
+        "public_remarks": (
+            row.get("PublicRemarks")
+            if row.get("PublicRemarks") not in (None, "")
+            else None
+        ),
         "original_entry_timestamp": _dt(row.get("OriginalEntryTimestamp")),
-        "modification_timestamp": _dt(row.get("ModificationTimestamp")) or timezone.now(),
-        "status_change_timestamp": _dt(row.get("ModificationTimestamp")) or timezone.now(),
+        "modification_timestamp": _dt(row.get("ModificationTimestamp")),
+        "status_change_timestamp": _dt(row.get("ModificationTimestamp")),
     }
+    washrooms = _map_washrooms_json(row)
+    if washrooms is not None:
+        mapped["washrooms_json"] = washrooms
+    return mapped
 
 
 def listing_is_stale_active(prop: Property, *, hours: int = STALE_ACTIVE_HOURS) -> bool:
@@ -302,6 +331,21 @@ def listing_is_stale_active(prop: Property, *, hours: int = STALE_ACTIVE_HOURS) 
     if mod is None:
         return True
     return timezone.now() - mod >= timedelta(hours=hours)
+
+
+def listing_needs_ampre_overlay(prop: Property) -> bool:
+    """True when detail still looks like a thin DDF snapshot."""
+    if not ((prop.listing_id or "").strip() or (prop.listing_key or "").strip()):
+        return False
+    for field in OVERLAY_GAP_FIELDS:
+        value = getattr(prop, field, None)
+        if value is None:
+            return True
+        if isinstance(value, str) and not value.strip():
+            return True
+        if isinstance(value, (list, dict)) and not value:
+            return True
+    return False
 
 
 def refresh_listing_from_ampre(prop: Property) -> Property | None:
@@ -393,8 +437,12 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
     return prop
 
 
-def maybe_refresh_stale_listing(prop: Property) -> Property:
-    """Refresh when Active and stale; otherwise return the row unchanged."""
-    if not listing_is_stale_active(prop):
+def maybe_refresh_stale_listing(prop: Property, *, force: bool = False) -> Property:
+    """Overlay AMPRE when forced, stale Active, or thin DDF gaps remain."""
+    if not force and not listing_is_stale_active(prop) and not listing_needs_ampre_overlay(prop):
         return prop
     return refresh_listing_from_ampre(prop) or prop
+
+
+# Explicit alias for callers / management commands.
+overlay_listing_from_ampre = refresh_listing_from_ampre

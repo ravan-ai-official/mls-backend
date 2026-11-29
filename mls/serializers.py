@@ -98,6 +98,11 @@ class RoomSerializer(serializers.ModelSerializer):
 # serialisation (detail, nested) is unchanged.
 PRIMARY_MEDIA_ATTR = "primary_media"
 NEXT_OPEN_HOUSE_ATTR = "next_open_houses"
+LIVESTREAM_OPEN_HOUSE_ATTR = "livestream_open_houses"
+
+
+def _open_house_has_livestream(event) -> bool:
+    return bool(event and (getattr(event, "livestream_url", None) or "").strip())
 
 
 def prefetch_property_summaries(properties):
@@ -110,6 +115,7 @@ def prefetch_property_summaries(properties):
     """
     if not properties:
         return
+    today = timezone.localdate()
     prefetch_related_objects(
         properties,
         Prefetch(
@@ -121,10 +127,21 @@ def prefetch_property_summaries(properties):
         ),
         Prefetch(
             "open_houses",
-            queryset=OpenHouse.objects.filter(date__gte=timezone.localdate()).order_by(
+            queryset=OpenHouse.objects.filter(date__gte=today).order_by(
                 "date", "start_time", "pk"
             )[:1],
             to_attr=NEXT_OPEN_HOUSE_ATTR,
+        ),
+        Prefetch(
+            "open_houses",
+            queryset=(
+                OpenHouse.objects.filter(date__gte=today)
+                .exclude(livestream_url__isnull=True)
+                .exclude(livestream_url="")
+                .exclude(livestream_url__regex=r"^\s*$")
+                .order_by("date", "start_time", "pk")[:1]
+            ),
+            to_attr=LIVESTREAM_OPEN_HOUSE_ATTR,
         ),
     )
 
@@ -142,6 +159,7 @@ class PropertySerializer(serializers.ModelSerializer):
     # media = MediaSerializer(many=True, read_only=True)
     media = serializers.SerializerMethodField()
     next_open_house = serializers.SerializerMethodField()
+    has_livestream = serializers.SerializerMethodField()
     # rooms = RoomSerializer(many=True, read_only=True)
 
     class Meta:
@@ -163,6 +181,7 @@ class PropertySerializer(serializers.ModelSerializer):
             'close_price', 'close_date',
             'previous_list_price', 'price_change_timestamp',
             'next_open_house',
+            'has_livestream',
             'original_entry_timestamp',
             # Home type: property_sub_type is "Single Family" for most rows.
             'structure_type', 'property_attached_yn',
@@ -192,10 +211,26 @@ class PropertySerializer(serializers.ModelSerializer):
         except Exception:
             start_dt = _dt.combine(event.date, start_time)
             end_dt = _dt.combine(event.date, end_time)
+        url = (getattr(event, "livestream_url", None) or "").strip() or None
         return {
             "start": start_dt.isoformat(),
             "end": end_dt.isoformat(),
+            "livestream_url": url,
         }
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_has_livestream(self, obj):
+        events = getattr(obj, LIVESTREAM_OPEN_HOUSE_ATTR, None)
+        if events is not None:
+            return bool(events)
+        today = timezone.localdate()
+        return (
+            obj.open_houses.filter(date__gte=today)
+            .exclude(livestream_url__isnull=True)
+            .exclude(livestream_url="")
+            .exclude(livestream_url__regex=r"^\s*$")
+            .exists()
+        )
     @extend_schema_field(OpenApiTypes.OBJECT)
     def get_media(self, obj):
         prefetched = getattr(obj, PRIMARY_MEDIA_ATTR, None)
@@ -264,6 +299,7 @@ class PropertyDetailSerializer(serializers.ModelSerializer):
     rooms = RoomSerializer(many=True, read_only=True)
     media = serializers.SerializerMethodField()
     next_open_house = serializers.SerializerMethodField()
+    has_livestream = serializers.SerializerMethodField()
     # Aliases that match the property-detail Key Facts labels (and REALM).
     garage_spaces = serializers.SerializerMethodField()
     garage_type = serializers.SerializerMethodField()
@@ -296,6 +332,10 @@ class PropertyDetailSerializer(serializers.ModelSerializer):
     @extend_schema_field(OpenApiTypes.OBJECT)
     def get_next_open_house(self, obj):
         return PropertySerializer.get_next_open_house(self, obj)
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_has_livestream(self, obj):
+        return PropertySerializer.get_has_livestream(self, obj)
 
     @extend_schema_field(MediaSerializer(many=True))
     def get_media(self, obj):
@@ -522,6 +562,7 @@ class PropertyInquirySerializer(serializers.ModelSerializer):
             "bedrooms_min",
             "bathrooms_min",
             "timeline",
+            "metadata_json",
             "page_url",
             "listing_key",
             "project",
@@ -561,6 +602,17 @@ class PropertyInquirySerializer(serializers.ModelSerializer):
             # Preserve the requirement's non-empty semantics on the model column.
             attrs["message"] = "Registered interest via preconstruction form."
         return attrs
+
+    def validate_phone(self, value):
+        """Normalize phone input without rejecting legacy formats."""
+        raw = (value or "").strip()
+        if not raw:
+            return ""
+        keep_plus = raw.startswith("+")
+        digits = re.sub(r"\D", "", raw)
+        if not digits:
+            return raw
+        return f"+{digits}" if keep_plus else digits
 
 
 class ListingSubmissionMediaSerializer(serializers.ModelSerializer):

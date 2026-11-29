@@ -94,6 +94,7 @@ class PropertyFilterView(APIView):
             OpenApiParameter("beds_min", OpenApiTypes.INT, OpenApiParameter.QUERY, required=False, description="Minimum bedrooms_total."),
             OpenApiParameter("baths_min", OpenApiTypes.INT, OpenApiParameter.QUERY, required=False, description="Minimum bathrooms_total_integer."),
             OpenApiParameter("property_sub_type", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Repeatable. Comma-separated or repeated param values (e.g. 'Detached,Condo Apartment')."),
+            OpenApiParameter("home_type", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Repeatable or CSV. Values: detached|semi|townhouse|condo. Multiple values are OR'd."),
             OpenApiParameter(
                 "sqft_min",
                 OpenApiTypes.INT,
@@ -117,7 +118,19 @@ class PropertyFilterView(APIView):
             OpenApiParameter("maintenance_fee_max", OpenApiTypes.INT, OpenApiParameter.QUERY, required=False, description="Highest monthly maintenance fee."),
             OpenApiParameter("listed_since", OpenApiTypes.DATE, OpenApiParameter.QUERY, required=False, description="First listed on or after this date (YYYY-MM-DD)."),
             OpenApiParameter("basement", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Basement: yes | finished | unfinished | apartment | none."),
-            OpenApiParameter("has_open_house", OpenApiTypes.BOOL, OpenApiParameter.QUERY, required=False, description="Restrict to listings with an upcoming open house (defaults to today onwards)."),
+            OpenApiParameter("has_open_house", OpenApiTypes.BOOL, OpenApiParameter.QUERY, required=False, description="Restrict to listings with an upcoming open house (defaults to today onwards). Alias: open_house=1."),
+            OpenApiParameter(
+                "has_livestream",
+                OpenApiTypes.BOOL,
+                OpenApiParameter.QUERY,
+                required=False,
+                description=(
+                    "Restrict to listings with an upcoming open house that has a "
+                    "non-empty livestream_url. Alias: livestream=1. When both "
+                    "has_open_house and has_livestream are set, livestream-only "
+                    "(stricter) wins."
+                ),
+            ),
             OpenApiParameter("open_house_from", OpenApiTypes.DATE, OpenApiParameter.QUERY, required=False, description="Open-house date lower bound (YYYY-MM-DD)."),
             OpenApiParameter("open_house_to", OpenApiTypes.DATE, OpenApiParameter.QUERY, required=False, description="Open-house date upper bound (YYYY-MM-DD)."),
             OpenApiParameter("allow_fallback", OpenApiTypes.BOOL, OpenApiParameter.QUERY, required=False, description="Opt-in only. Default is strict: no matches returns count=0. Set true to enable relaxed/nearby/safety-net fallback."),

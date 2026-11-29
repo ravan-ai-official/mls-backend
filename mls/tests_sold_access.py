@@ -1,5 +1,6 @@
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -112,7 +113,7 @@ class SoldAccessAPITests(TestCase):
 
     def test_authenticated_detail_shows_sold_price(self):
         user = get_user_model().objects.create_user(
-            username="soldviewer", password="pass12345"
+            email="soldviewer@example.com", password="pass12345"
         )
         self.client.force_authenticate(user=user)
         response = self.client.get("/api/mls/properties/sold-gate-1/")
@@ -156,6 +157,19 @@ class SoldAccessAPITests(TestCase):
         body = response.json()
         self.assertTrue(body.get("sold_locked"))
         self.assertEqual(body.get("results"), [])
+
+    @patch("homepage.views.feeds.sold_below_purchase")
+    def test_authenticated_homepage_sold_below_view_all_limit(self, mock_feed):
+        mock_feed.return_value = {"results": [], "count": 0, "empty": True, "source": "none", "cities": []}
+        user = get_user_model().objects.create_user(
+            email="soldviewer2@example.com", password="pass12345"
+        )
+        self.client.force_authenticate(user=user)
+        response = self.client.get("/api/home/sold-below-purchase/", {"limit": 99})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(mock_feed.called)
+        _, kwargs = mock_feed.call_args
+        self.assertEqual(kwargs["limit"], 48)
 
     def test_anonymous_recent_sales_requires_auth(self):
         response = self.client.get(
