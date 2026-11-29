@@ -684,6 +684,8 @@ class PropertyInquiry(models.Model):
     INTENT_CHOICES = [
         ("buy", "Buy"),
         ("sell", "Sell"),
+        ("sell_valuation", "Sell - Valuation"),
+        ("sell_assignment", "Sell - Assignment"),
         ("rent", "Rent"),
         ("explore", "Just Exploring"),
         # A showing request is a distinct, higher-intent lead than a general
@@ -738,6 +740,7 @@ class PropertyInquiry(models.Model):
     bedrooms_min = models.PositiveSmallIntegerField(null=True, blank=True)
     bathrooms_min = models.PositiveSmallIntegerField(null=True, blank=True)
     timeline = models.CharField(max_length=80, blank=True)
+    metadata_json = models.JSONField(default=dict, blank=True)
 
     page_url = models.URLField(max_length=2000, blank=True)
     # Lead context (scope #18): the visitor's address and browser, forwarded

@@ -163,7 +163,7 @@ def _default_sections() -> list[dict]:
         {"id": "todaysNew", "visible": True, "content": {"eyebrow": "Live", "title": "Today's New Listings", "actionLabel": "View All", "actionHref": "/todays-new"}},
         {"id": "highReturn", "visible": True, "content": {"eyebrow": "For investors", "title": "High Return Properties", "description": "Top rental yield opportunities in the GTA — strong cash flow potential", "caption": "Estimated from asking rents of comparable rentals; excludes financing.", "actionLabel": "View All", "actionHref": "/high-return"}},
         {"id": "marketDeals", "visible": True, "content": {"eyebrow": "Below-Market Deals", "title": "GTA Market Deals", "caption": "Largest recent price reductions on active GTA listings"}},
-        {"id": "soldBelow", "visible": True, "content": {"eyebrow": "Buyer's opportunity", "title": "Sold Below Last Purchase", "description": "Properties that recently sold below their previous purchase price — potential value opportunities", "actionLabel": "View All Sold Data", "actionHref": "/listings?status=Sold"}},
+        {"id": "soldBelow", "visible": True, "content": {"eyebrow": "Buyer's opportunity", "title": "Sold Below Last Purchase", "description": "Properties that recently sold below their previous purchase price — potential value opportunities", "actionLabel": "View All Sold Data", "actionHref": "/sold-below-last-purchase"}},
         {
             "id": "profitableInvestments",
             "visible": True,

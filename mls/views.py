@@ -807,7 +807,12 @@ class PropertyInquiryAPIView(APIView):
 
     @extend_schema(
         summary="Create a property inquiry",
-        description="Submit a property search or Find My Home inquiry for the realtor.",
+        description=(
+            "Submit a property search or Find My Home inquiry for the realtor. "
+            "Accepted intents include buy, rent, explore, showing, sell (legacy), "
+            "sell_valuation, and sell_assignment. "
+            "Optional metadata_json can include structured context like flow, property_context, and source_page."
+        ),
         request=PropertyInquirySerializer,
         responses={
             201: inline_serializer(
@@ -1604,8 +1609,9 @@ class PropertyTypesAPIView(APIView):
     """
     GET /api/mls/properties/property-types/
     Returns UI home-type counts for Explore by Property Type, in display order:
-    Detached, Semi-Detached, Townhome, Condo, Luxury (>3500 sq ft living area),
-    Open Houses (active listings with an upcoming open house). Optional:
+    Detached, Semi-Detached, Townhome, Condo, Luxury (>3500 sq ft, detached,
+    2+ garage/parking), Open Houses (active listings with an upcoming open
+    house). Optional:
       - province (comma-separated province codes, e.g. ON,QC)
       - listing_type: all | exclusive | lease | precon | community
 
@@ -1615,13 +1621,13 @@ class PropertyTypesAPIView(APIView):
     def get(self, request):
         from mls.services.query_helpers import (
             HOME_TYPE_Q,
-            luxury_sqft_q,
+            luxury_listing_q,
             with_effective_sqft,
         )
 
         params = request.query_params
-        # v3: Open Houses replaces Rental; Semi-Detached stays #2.
-        cache_key = _build_query_params_cache_key("property-types-ui-v3", params)
+        # v4: Luxury = >3500 sqft + detached + 2+ garage (was sqft-only in v3).
+        cache_key = _build_query_params_cache_key("property-types-ui-v4", params)
         cached_payload = cache.get(cache_key)
         if cached_payload is not None:
             return Response(cached_payload, status=status.HTTP_200_OK)
@@ -1664,11 +1670,19 @@ class PropertyTypesAPIView(APIView):
             semi=Count("id", filter=HOME_TYPE_Q["semi"]),
             townhome=Count("id", filter=HOME_TYPE_Q["townhouse"]),
             condo=Count("id", filter=HOME_TYPE_Q["condo"]),
-            luxury=Count("id", filter=luxury_sqft_q()),
+            luxury=Count("id", filter=luxury_listing_q()),
         )
+        active_qs = qs.filter(standard_status__iexact="Active")
         open_house_count = (
-            qs.filter(standard_status__iexact="Active")
-            .filter(open_houses__date__gte=timezone.localdate())
+            active_qs.filter(open_houses__date__gte=timezone.localdate())
+            .distinct()
+            .count()
+        )
+        livestream_count = (
+            active_qs.filter(open_houses__date__gte=timezone.localdate())
+            .exclude(open_houses__livestream_url__isnull=True)
+            .exclude(open_houses__livestream_url="")
+            .exclude(open_houses__livestream_url__regex=r"^\s*$")
             .distinct()
             .count()
         )
@@ -1709,6 +1723,12 @@ class PropertyTypesAPIView(APIView):
                 "label": "Open Houses",
                 "count": open_house_count,
                 "ui_type": "Open Houses",
+            },
+            {
+                "value": "Livestreams",
+                "label": "Livestreams",
+                "count": livestream_count,
+                "ui_type": "Livestreams",
             },
         ]
 

@@ -1228,6 +1228,84 @@ class PropertyInquiryAPITests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_sell_valuation_intent_is_accepted(self):
+        payload = {
+            "first_name": "Sam",
+            "email": "sam@example.com",
+            "intent": "sell_valuation",
+            "message": "Please estimate value for my detached home in Oakville.",
+        }
+        response = self.client.post(
+            "/api/mls/inquiries/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        inquiry = PropertyInquiry.objects.get(pk=response.json()["id"])
+        self.assertEqual(inquiry.intent, "sell_valuation")
+
+    def test_sell_assignment_intent_is_accepted(self):
+        payload = {
+            "first_name": "Ari",
+            "email": "ari@example.com",
+            "intent": "sell_assignment",
+            "message": "I need help selling my assignment unit before occupancy.",
+        }
+        response = self.client.post(
+            "/api/mls/inquiries/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        inquiry = PropertyInquiry.objects.get(pk=response.json()["id"])
+        self.assertEqual(inquiry.intent, "sell_assignment")
+
+    def test_legacy_sell_intent_still_works(self):
+        payload = {
+            "first_name": "Lee",
+            "email": "lee@example.com",
+            "intent": "sell",
+            "message": "I want to sell my home soon and need guidance.",
+        }
+        response = self.client.post(
+            "/api/mls/inquiries/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        inquiry = PropertyInquiry.objects.get(pk=response.json()["id"])
+        self.assertEqual(inquiry.intent, "sell")
+
+    def test_sell_intent_metadata_and_phone_normalization(self):
+        payload = {
+            "first_name": "Nia",
+            "email": "nia@example.com",
+            "intent": "sell_valuation",
+            "phone": "+1 (647) 555-1212",
+            "message": "Need a valuation and timeline estimate for listing next month.",
+            "metadata_json": {
+                "flow": "valuation",
+                "property_context": {
+                    "address": "12 Test St",
+                    "type": "Detached",
+                    "beds": 4,
+                    "baths": 3,
+                    "garage": 2,
+                    "lot_width": 36,
+                },
+                "source_page": "/sell",
+            },
+        }
+        response = self.client.post(
+            "/api/mls/inquiries/",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        inquiry = PropertyInquiry.objects.get(pk=response.json()["id"])
+        self.assertEqual(inquiry.phone, "+16475551212")
+        self.assertEqual(inquiry.metadata_json.get("flow"), "valuation")
+
 
 class ValuationServiceTests(TestCase):
     def test_parse_lot_depth_from_dimensions(self):
@@ -1465,14 +1543,14 @@ class PropertySummaryPrefetchTests(TestCase):
             prop = self._make(f"row-{i}")
             Media.objects.create(property=prop, media_url=f"https://img.test/{i}.jpg", order=1)
 
-        with self.assertNumQueries(3):  # rows + photos + open houses
+        with self.assertNumQueries(4):  # rows + photos + open houses + livestreams
             self._serialize()
 
         for i in range(3, 8):
             prop = self._make(f"row-{i}")
             Media.objects.create(property=prop, media_url=f"https://img.test/{i}.jpg", order=1)
 
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(4):
             self._serialize()
 
     def test_picks_preferred_photo_then_feed_order_and_next_open_house(self):

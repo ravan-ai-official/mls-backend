@@ -135,6 +135,8 @@ class MarketDealsView(PublicView):
 
 
 class SoldBelowPurchaseView(PublicAuthenticatedOptionalView):
+    """Homepage rail (limit=3) and sold-below view-all page (higher limit)."""
+
     def get(self, request):
         from mls.services.sold_access import locked_sold_feed_stub, viewer_can_view_sold
         from mls.services.visitor_place import cities_for_request
@@ -142,8 +144,12 @@ class SoldBelowPurchaseView(PublicAuthenticatedOptionalView):
         if not viewer_can_view_sold(request.user):
             return Response(locked_sold_feed_stub(feed="sold_below_purchase"))
 
-        limit = _int_param(request, "limit", 3, 1, 12)
+        # Homepage uses 3; view-all page can request more.
+        limit = _int_param(request, "limit", 3, 1, 48)
         cities = cities_for_request(request)
+        raw_cities = (request.query_params.get("cities") or "").strip()
+        if raw_cities:
+            cities = [c.strip() for c in raw_cities.split(",") if c.strip()]
         city = (request.query_params.get("city") or "").strip() or None
         return Response(
             feeds.sold_below_purchase(
