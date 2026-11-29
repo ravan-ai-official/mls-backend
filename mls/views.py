@@ -2083,6 +2083,13 @@ class PropertyDetailView(APIView):
         parameters=[
             OpenApiParameter("PropertyKey", OpenApiTypes.STR, OpenApiParameter.PATH, description="DDF property/listing key."),
             OpenApiParameter("$select", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Comma-separated DDF fields to return."),
+            OpenApiParameter(
+                "ampre_overlay",
+                OpenApiTypes.STR,
+                OpenApiParameter.QUERY,
+                required=False,
+                description="Set to 1/true to force an AMPRE overlay onto this listing before respond.",
+            ),
         ],
         responses={
             200: OpenApiResponse(response=OpenApiTypes.OBJECT, description="DDF property payload."),
@@ -2130,12 +2137,18 @@ class PropertyDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Keep detail pages honest even when Celery/DDF sync is behind:
-        # stale Active rows are re-checked against AMPRE (status/price/sqft).
+        # Overlay AMPRE onto thin/stale DDF rows. Pass ?ampre_overlay=1 to force.
         try:
             from mls.services.listing_refresh import maybe_refresh_stale_listing
 
-            property_obj = maybe_refresh_stale_listing(property_obj)
+            force_overlay = str(
+                request.query_params.get("ampre_overlay")
+                or request.query_params.get("refresh_ampre")
+                or ""
+            ).strip().lower() in {"1", "true", "yes"}
+            property_obj = maybe_refresh_stale_listing(
+                property_obj, force=force_overlay
+            )
             property_obj = (
                 Property.objects
                 .prefetch_related("media", "rooms")
