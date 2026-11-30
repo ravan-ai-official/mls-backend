@@ -8,7 +8,6 @@ import logging
 import mimetypes
 from urllib.parse import urlparse
 
-from cloudinary.exceptions import Error as CloudinaryError
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Count, F, Max, Q
@@ -24,6 +23,7 @@ from rest_framework.views import APIView
 from mls.models import Attachment, Content, ContentMeta, ListingSubmission, PreComProperty
 from mls.services.precon_assets import (
     ATTACHMENT_URL_MAX_LENGTH,
+    PreconAssetStorageError,
     precon_asset_storage_configured,
     upload_precon_asset,
 )
@@ -217,7 +217,7 @@ class StudioPreconDetailAPIView(APIView):
 
 
 class StudioPreconAssetUploadAPIView(APIView):
-    """POST a photo or PDF (``file``); stores it in Cloudinary and returns its URL."""
+    """POST a photo or PDF (``file``); stores it in GCS (or Cloudinary fallback) and returns its URL."""
 
     permission_classes = [IsStaffUser]
     parser_classes = [MultiPartParser, FormParser]
@@ -230,8 +230,8 @@ class StudioPreconAssetUploadAPIView(APIView):
             return Response(
                 {
                     "detail": (
-                        "Cloudinary is not configured on the server. "
-                        "Set CLOUDINARY_URL or cloud name + API key + secret."
+                        "Media storage is not configured on the server. "
+                        "Set GS_BUCKET_NAME (preferred) or Cloudinary credentials."
                     )
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -249,14 +249,19 @@ class StudioPreconAssetUploadAPIView(APIView):
 
         try:
             url = upload_precon_asset(upload, folder="precon/studio")
-        except CloudinaryError:
+        except PreconAssetStorageError:
             logger.exception("Studio pre-con upload failed")
             return Response(
                 {"detail": "The file could not be stored. Please try again."}, status=status.HTTP_502_BAD_GATEWAY
             )
         except RuntimeError:
             return Response(
-                {"detail": "Cloudinary is not configured on the server."},
+                {
+                    "detail": (
+                        "Media storage is not configured on the server. "
+                        "Set GS_BUCKET_NAME (preferred) or Cloudinary credentials."
+                    )
+                },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         if not url or len(url) > ATTACHMENT_URL_MAX_LENGTH:

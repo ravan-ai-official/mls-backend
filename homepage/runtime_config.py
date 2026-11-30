@@ -48,10 +48,13 @@ FIELDS: tuple[dict, ...] = (
     {"key": "twilioVerifyServiceSid", "env": "TWILIO_VERIFY_SERVICE_SID", "setting": "TWILIO_VERIFY_SERVICE_SID", "public": False, "secret": False, "group": "Phone verification", "label": "Twilio Verify service", "hint": "Starts with VA."},
     {"key": "twilioPhoneNumber", "env": "TWILIO_PHONE_NUMBER", "setting": "", "public": False, "secret": False, "group": "Phone verification", "label": "Twilio phone number", "hint": "Digits only, with country code."},
     {"key": "openaiApiKey", "env": "GEMINI_API_KEY", "also": ["OPENAI_API_KEY"], "setting": "", "public": False, "secret": True, "group": "AI", "label": "Gemini API key", "hint": "Paste the Gemini key here. Search, listing summaries, and the assistant use it."},
-    {"key": "cloudinaryCloudName", "env": "CLOUDINARY_CLOUD_NAME", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Cloudinary cloud name", "hint": "Where uploaded photos and files are stored."},
-    {"key": "cloudinaryApiKey", "env": "CLOUDINARY_API_KEY", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Cloudinary API key", "hint": ""},
-    {"key": "cloudinaryApiSecret", "env": "CLOUDINARY_API_SECRET", "setting": "", "public": False, "secret": True, "group": "Photos", "label": "Cloudinary API secret", "hint": ""},
-    {"key": "cloudinaryUrl", "env": "CLOUDINARY_URL", "setting": "", "public": False, "secret": True, "group": "Photos", "label": "Cloudinary URL", "hint": "cloudinary://key:secret@cloud-name"},
+    {"key": "gsBucketName", "env": "GS_BUCKET_NAME", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "GCS media bucket", "hint": "Primary storage for estate, precon, site, and blog uploads. Set on the server."},
+    {"key": "gsProjectId", "env": "GS_PROJECT_ID", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "GCS project ID", "hint": "Optional. GCP project that owns the media bucket."},
+    {"key": "gsCustomDomain", "env": "GS_CUSTOM_DOMAIN", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "GCS custom domain", "hint": "Optional CDN/custom domain for media URLs."},
+    {"key": "cloudinaryCloudName", "env": "CLOUDINARY_CLOUD_NAME", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Cloudinary cloud name (legacy)", "hint": "Optional fallback only. Prefer the GCS media bucket."},
+    {"key": "cloudinaryApiKey", "env": "CLOUDINARY_API_KEY", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Cloudinary API key (legacy)", "hint": "Optional fallback only."},
+    {"key": "cloudinaryApiSecret", "env": "CLOUDINARY_API_SECRET", "setting": "", "public": False, "secret": True, "group": "Photos", "label": "Cloudinary API secret (legacy)", "hint": "Optional fallback only."},
+    {"key": "cloudinaryUrl", "env": "CLOUDINARY_URL", "setting": "", "public": False, "secret": True, "group": "Photos", "label": "Cloudinary URL (legacy)", "hint": "Optional fallback only. Prefer GS_BUCKET_NAME."},
     {"key": "estateImageMaxUploadMb", "env": "ESTATE_IMAGE_MAX_UPLOAD_MB", "setting": "ESTATE_IMAGE_MAX_UPLOAD_MB", "public": False, "secret": False, "group": "Photos", "label": "Image upload limit", "hint": "Megabytes."},
     {"key": "preconAssetMaxUploadMb", "env": "PRECON_ASSET_MAX_UPLOAD_MB", "setting": "PRECON_ASSET_MAX_UPLOAD_MB", "public": False, "secret": False, "group": "Photos", "label": "Pre-construction file limit", "hint": "Megabytes."},
     {"key": "estateDocumentAllowedHosts", "env": "ESTATE_DOCUMENT_ALLOWED_HOSTS", "setting": "ESTATE_DOCUMENT_ALLOWED_HOSTS", "public": False, "secret": False, "group": "Photos", "label": "Allowed file hosts", "hint": "Comma-separated host names."},
@@ -92,7 +95,8 @@ FIELDS: tuple[dict, ...] = (
     {"key": "aiAssistUserRate", "env": "AI_ASSIST_USER_RATE", "setting": "", "public": False, "secret": False, "group": "AI", "label": "Assistant limit for members", "hint": "The server picks this up the next time it starts.", "fallback": "60/hour"},
     {"key": "aiSearchAnonRate", "env": "AI_SEARCH_ANON_RATE", "setting": "", "public": False, "secret": False, "group": "AI", "label": "Search limit for guests", "hint": "The server picks this up the next time it starts.", "fallback": "30/hour"},
     {"key": "aiSearchUserRate", "env": "AI_SEARCH_USER_RATE", "setting": "", "public": False, "secret": False, "group": "AI", "label": "Search limit for members", "hint": "The server picks this up the next time it starts.", "fallback": "120/hour"},
-    {"key": "estateCloudinaryPickerPrefix", "env": "ESTATE_CLOUDINARY_PICKER_PREFIX", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Photo folder prefix", "hint": ""},
+    {"key": "estateMediaPickerPrefix", "env": "ESTATE_MEDIA_PICKER_PREFIX", "also": ["ESTATE_CLOUDINARY_PICKER_PREFIX"], "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Photo folder prefix", "hint": "GCS prefix for the estate media picker (default: estate-properties)."},
+    {"key": "estateCloudinaryPickerPrefix", "env": "ESTATE_CLOUDINARY_PICKER_PREFIX", "setting": "", "public": False, "secret": False, "group": "Photos", "label": "Photo folder prefix (legacy)", "hint": "Use Photo folder prefix above. Kept for older console values."},
     {"key": "estateDocumentAccessMaxAge", "env": "ESTATE_DOCUMENT_ACCESS_MAX_AGE", "setting": "ESTATE_DOCUMENT_ACCESS_MAX_AGE", "public": False, "secret": False, "group": "Photos", "label": "Document link lifetime", "hint": "Seconds."},
     {"key": "estateDocumentMaxBytes", "env": "ESTATE_DOCUMENT_MAX_BYTES", "setting": "ESTATE_DOCUMENT_MAX_BYTES", "public": False, "secret": False, "group": "Photos", "label": "Document size limit", "hint": "Bytes."},
     {"key": "featuredCacheTtlSeconds", "env": "FEATURED_CACHE_TTL_SECONDS", "setting": "", "public": False, "secret": False, "group": "Advanced", "label": "Featured listings cache", "hint": "Seconds.", "fallback": "300"},
@@ -215,6 +219,14 @@ def apply_overlay() -> None:
             setattr(settings, attr, cast(value) if cast else value)
         except (TypeError, ValueError):
             setattr(settings, attr, value)
+    # GCS is the primary media backend. Reflect console/env bucket into the runtime flag.
+    gcs_bucket = (
+        saved.get("gsBucketName", "") or os.environ.get("GS_BUCKET_NAME", "")
+    ).strip()
+    if gcs_bucket:
+        setattr(settings, "ESTATE_IMAGE_STORAGE_CONFIGURED", True)
+        setattr(settings, "PRECON_ASSET_STORAGE_CONFIGURED", True)
+
     cloud = getattr(settings, "CLOUDINARY", None)
     if not isinstance(cloud, dict):
         cloud = {}
@@ -229,8 +241,10 @@ def apply_overlay() -> None:
         cloud["API_KEY"] = api_key
     if secret:
         cloud["API_SECRET"] = secret
-    # Pre-con admin uploads read this flag; keep it aligned with Cloudinary, not GCS.
-    if url.strip() or (str(name).strip() and str(api_key).strip() and str(secret).strip()):
+    # Cloudinary overlay only enables the precon fallback path when GCS is absent.
+    if not gcs_bucket and (
+        url.strip() or (str(name).strip() and str(api_key).strip() and str(secret).strip())
+    ):
         setattr(settings, "PRECON_ASSET_STORAGE_CONFIGURED", True)
 
 

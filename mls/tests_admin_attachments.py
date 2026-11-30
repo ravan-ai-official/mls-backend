@@ -55,10 +55,10 @@ class AttachmentAdminFormTests(TestCase):
     @override_settings(PRECON_ASSET_STORAGE_CONFIGURED=True, PRECON_ASSET_MAX_UPLOAD_MB=25)
     @patch("mls.admin.upload_precon_asset")
     @patch("mls.admin.precon_asset_storage_configured", return_value=True)
-    def test_uploads_an_asset_to_cloudinary_and_saves_its_delivery_url(
+    def test_uploads_an_asset_and_saves_its_delivery_url(
         self, _configured, upload_precon_asset
     ):
-        delivery = "https://res.cloudinary.com/example/image/upload/v1/precon/uploads/project.webp"
+        delivery = "https://storage.googleapis.com/example-bucket/precon/uploads/project.webp"
         upload_precon_asset.return_value = delivery
         form = AttachmentAdminForm(
             data={
@@ -82,7 +82,7 @@ class AttachmentAdminFormTests(TestCase):
 
     @override_settings(PRECON_ASSET_STORAGE_CONFIGURED=False, PRECON_ASSET_MAX_UPLOAD_MB=25)
     @patch("mls.admin.precon_asset_storage_configured", return_value=False)
-    def test_blocks_upload_when_cloudinary_is_missing(self, _configured):
+    def test_blocks_upload_when_media_storage_is_missing(self, _configured):
         form = AttachmentAdminForm(
             data={
                 "content": self.content.pk,

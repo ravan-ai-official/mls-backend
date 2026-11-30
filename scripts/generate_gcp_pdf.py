@@ -326,7 +326,7 @@ def build_story(styles):
         "<code>http-server</code> / <code>https-server</code> tags on the VM.",
         "<b>Egress:</b> unrestricted. Required for Let's Encrypt ACME, "
         "Artifact Registry pulls, Google APIs, and any third-party services "
-        "(Twilio, SendGrid, AMPRE, Cloudinary, GHL).",
+        "(Twilio, SendGrid, AMPRE, GCS media, GHL).",
         "<b>DNS:</b> managed outside GCP. An A record points "
         "<code>api.&lt;yourdomain&gt;</code> at <b>34.130.129.136</b>. "
         "Caddy will not obtain a Let's Encrypt certificate until DNS resolves to this IP.",
