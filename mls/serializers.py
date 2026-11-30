@@ -5,6 +5,7 @@ from rest_framework import serializers
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 from django.db.models import Prefetch, prefetch_related_objects
+from django.db.models.functions import Trim
 from django.db.models.manager import BaseManager
 from django.utils import timezone
 from mls.models import (
@@ -136,9 +137,9 @@ def prefetch_property_summaries(properties):
             "open_houses",
             queryset=(
                 OpenHouse.objects.filter(date__gte=today)
-                .exclude(livestream_url__isnull=True)
-                .exclude(livestream_url="")
-                .exclude(livestream_url__regex=r"^\s*$")
+                .annotate(_livestream_trim=Trim("livestream_url"))
+                .exclude(_livestream_trim="")
+                .exclude(_livestream_trim__isnull=True)
                 .order_by("date", "start_time", "pk")[:1]
             ),
             to_attr=LIVESTREAM_OPEN_HOUSE_ATTR,
@@ -226,9 +227,9 @@ class PropertySerializer(serializers.ModelSerializer):
         today = timezone.localdate()
         return (
             obj.open_houses.filter(date__gte=today)
-            .exclude(livestream_url__isnull=True)
-            .exclude(livestream_url="")
-            .exclude(livestream_url__regex=r"^\s*$")
+            .annotate(_livestream_trim=Trim("livestream_url"))
+            .exclude(_livestream_trim="")
+            .exclude(_livestream_trim__isnull=True)
             .exists()
         )
     @extend_schema_field(OpenApiTypes.OBJECT)

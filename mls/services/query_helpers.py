@@ -4,8 +4,8 @@ import re
 from datetime import timedelta
 from difflib import get_close_matches
 
-from django.db.models import Q, FloatField, Value
-from django.db.models.functions import Cast, Coalesce, Replace, Upper
+from django.db.models import Exists, FloatField, OuterRef, Q, Value
+from django.db.models.functions import Cast, Coalesce, Replace, Trim, Upper
 from django.utils import timezone
 
 
@@ -733,13 +733,23 @@ def _upcoming_open_house_date_gte(params) -> object:
     return timezone.localdate()
 
 
-def _livestream_url_q() -> Q:
-    """Non-null, non-blank livestream_url on the open_houses join."""
-    return (
-        Q(open_houses__livestream_url__isnull=False)
-        & ~Q(open_houses__livestream_url="")
-        & ~Q(open_houses__livestream_url__regex=r"^\s*$")
+def _has_upcoming_livestream_q(date_gte, date_lte=None) -> Exists:
+    """Upcoming open house with a non-blank livestream URL (Postgres-safe).
+
+    Avoid ``__regex`` with ``\\s`` — PostgreSQL POSIX rejects it and 500s
+    listing endpoints that serialize or filter livestream rows.
+    """
+    from mls.models import OpenHouse
+
+    sub = OpenHouse.objects.filter(property_id=OuterRef("pk"), date__gte=date_gte)
+    if date_lte:
+        sub = sub.filter(date__lte=date_lte)
+    sub = (
+        sub.annotate(_livestream_trim=Trim("livestream_url"))
+        .exclude(_livestream_trim="")
+        .exclude(_livestream_trim__isnull=True)
     )
+    return Exists(sub)
 
 
 def _wants_livestream_only(params) -> bool:
@@ -780,14 +790,15 @@ def _apply_open_house_event_filters(qs, params):
         return qs.filter(**filter_kwargs).distinct()
 
     date_gte = _upcoming_open_house_date_gte(params)
+    if wants_live:
+        return qs.filter(
+            _has_upcoming_livestream_q(date_gte, open_to or None)
+        ).distinct()
+
     filter_kwargs = {"open_houses__date__gte": date_gte}
     if open_to:
         filter_kwargs["open_houses__date__lte"] = open_to
-
-    qs = qs.filter(**filter_kwargs)
-    if wants_live:
-        qs = qs.filter(_livestream_url_q())
-    return qs.distinct()
+    return qs.filter(**filter_kwargs).distinct()
 
 
 def _apply_open_house_filters(qs, params):
