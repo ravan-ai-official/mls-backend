@@ -4,7 +4,7 @@ import re
 from datetime import timedelta
 from difflib import get_close_matches
 
-from django.db.models import Exists, FloatField, OuterRef, Q, Value
+from django.db.models import FloatField, Q, Value
 from django.db.models.functions import Cast, Coalesce, Replace, Trim, Upper
 from django.utils import timezone
 
@@ -51,6 +51,10 @@ MAP_FILTER_KEYS = {
     "has_open_house",
     "has_livestream",
     "livestream",
+    "events",
+    "openHouse",
+    "hasOpenHouse",
+    "hasLivestream",
     "sold_within_days",
     "garages_min",
     "basement",
@@ -713,6 +717,15 @@ def _apply_fallback_pipeline(
                 "suggested_locations": suggestions,
             }
 
+    # Never substitute the full catalogue for an events-only search
+    # (open house / livestream). Empty beats unrelated homes.
+    if _wants_livestream_only(params) or _wants_open_house_only(params):
+        return strict, {
+            "fallback_applied": False,
+            "fallback_stage": None,
+            "suggested_locations": suggestions,
+        }
+
     # Safety net still respects delisted visibility for public viewers.
     safety = base_qs
     if not allow_delisted:
@@ -733,38 +746,62 @@ def _upcoming_open_house_date_gte(params) -> object:
     return timezone.localdate()
 
 
-def _has_upcoming_livestream_q(date_gte, date_lte=None) -> Exists:
-    """Upcoming open house with a non-blank livestream URL (Postgres-safe).
+def _upcoming_livestream_property_ids(date_gte, date_lte=None):
+    """Property IDs with an upcoming open house that has a real livestream URL.
 
-    Avoid ``__regex`` with ``\\s`` — PostgreSQL POSIX rejects it and 500s
-    listing endpoints that serialize or filter livestream rows.
+    Uses a plain ``IN`` subquery (same join family as open-house filters).
+    Avoid ``__regex`` with ``\\s`` — PostgreSQL POSIX rejects it — and avoid
+    ``Exists``+``annotate`` which was matching every listing in production.
     """
     from mls.models import OpenHouse
 
-    sub = OpenHouse.objects.filter(property_id=OuterRef("pk"), date__gte=date_gte)
+    sub = OpenHouse.objects.filter(date__gte=date_gte)
     if date_lte:
         sub = sub.filter(date__lte=date_lte)
-    sub = (
+    return (
         sub.annotate(_livestream_trim=Trim("livestream_url"))
-        .exclude(_livestream_trim="")
-        .exclude(_livestream_trim__isnull=True)
+        .filter(_livestream_trim__gt="")
+        .values("property_id")
     )
-    return Exists(sub)
+
+
+def _param_truthy(params, *keys) -> bool:
+    for key in keys:
+        raw = params.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip().lower()
+        if _is_truthy(text):
+            return True
+        # Accept the Events select option values as well as 1/true.
+        if text in {"livestream", "open_house", "openhouse"}:
+            return True
+    return False
 
 
 def _wants_livestream_only(params) -> bool:
-    raw = params.get("has_livestream")
-    if raw is not None and _is_truthy(raw):
+    events = str(params.get("events") or "").strip().lower()
+    if events == "livestream":
         return True
-    raw = params.get("livestream")
-    return raw is not None and _is_truthy(raw)
+    return _param_truthy(
+        params,
+        "has_livestream",
+        "livestream",
+        "hasLivestream",
+    )
 
 
 def _wants_open_house_only(params) -> bool:
-    if params.get("open_house") is not None and _is_truthy(params.get("open_house")):
+    events = str(params.get("events") or "").strip().lower()
+    if events == "open_house":
         return True
-    raw = params.get("has_open_house")
-    return raw is not None and _is_truthy(raw)
+    return _param_truthy(
+        params,
+        "open_house",
+        "has_open_house",
+        "openHouse",
+        "hasOpenHouse",
+    )
 
 
 def _apply_open_house_event_filters(qs, params):
@@ -792,8 +829,8 @@ def _apply_open_house_event_filters(qs, params):
     date_gte = _upcoming_open_house_date_gte(params)
     if wants_live:
         return qs.filter(
-            _has_upcoming_livestream_q(date_gte, open_to or None)
-        ).distinct()
+            pk__in=_upcoming_livestream_property_ids(date_gte, open_to or None)
+        )
 
     filter_kwargs = {"open_houses__date__gte": date_gte}
     if open_to:

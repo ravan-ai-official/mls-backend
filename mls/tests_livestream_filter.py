@@ -98,6 +98,17 @@ class LivestreamOpenHouseFilterTests(TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(keys, ["sale-live"])
 
+    def test_events_param_livestream(self):
+        count, keys = self._keys(transaction_type="sale", events="livestream")
+        self.assertEqual(count, 1)
+        self.assertEqual(keys, ["sale-live"])
+
+    def test_events_param_open_house(self):
+        count, keys = self._keys(transaction_type="sale", events="open_house")
+        self.assertGreaterEqual(count, 2)
+        self.assertIn("sale-live", keys)
+        self.assertIn("sale-oh", keys)
+
     def test_has_livestream_rent(self):
         count, keys = self._keys(transaction_type="rent", has_livestream="1")
         self.assertEqual(count, 1)

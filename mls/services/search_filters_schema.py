@@ -605,18 +605,19 @@ def get_search_filters_schema() -> dict[str, Any]:
                         {
                             "id": "events",
                             "type": "select",
+                            "param": "events",
                             "label": "Events",
                             "options": [
                                 {"value": None, "label": "Any", "params": {}},
                                 {
                                     "value": "open_house",
                                     "label": "Open houses only",
-                                    "params": {"has_open_house": "1"},
+                                    "params": {"has_open_house": "1", "events": "open_house"},
                                 },
                                 {
                                     "value": "livestream",
                                     "label": "Livestreams only",
-                                    "params": {"has_livestream": "1"},
+                                    "params": {"has_livestream": "1", "events": "livestream"},
                                 },
                             ],
                             "note": (
