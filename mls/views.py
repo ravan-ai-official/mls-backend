@@ -1678,14 +1678,21 @@ class PropertyTypesAPIView(APIView):
             .distinct()
             .count()
         )
-        livestream_count = (
-            active_qs.filter(open_houses__date__gte=timezone.localdate())
-            .exclude(open_houses__livestream_url__isnull=True)
-            .exclude(open_houses__livestream_url="")
-            .exclude(open_houses__livestream_url__regex=r"^\s*$")
-            .distinct()
-            .count()
+        from django.db.models import Exists, OuterRef
+        from django.db.models.functions import Trim
+
+        from mls.models import OpenHouse
+
+        live_oh = (
+            OpenHouse.objects.filter(
+                property_id=OuterRef("pk"),
+                date__gte=timezone.localdate(),
+            )
+            .annotate(_livestream_trim=Trim("livestream_url"))
+            .exclude(_livestream_trim="")
+            .exclude(_livestream_trim__isnull=True)
         )
+        livestream_count = active_qs.filter(Exists(live_oh)).count()
 
         results = [
             {
