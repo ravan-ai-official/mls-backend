@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import logging
 
-from cloudinary import uploader as cloudinary_uploader
-from cloudinary.exceptions import Error as CloudinaryError
-from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -18,6 +15,11 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from mls.services.precon_assets import (
+    PreconAssetStorageError,
+    precon_asset_storage_configured,
+    upload_precon_asset,
+)
 from vlog.permissions import IsStaffUser
 
 from .models import SiteContent, SiteContentRevision
@@ -273,34 +275,35 @@ class StudioSiteMediaView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         upload.seek(0)
-        from mls.services.precon_assets import precon_asset_storage_configured
-
         if not precon_asset_storage_configured():
             return Response(
                 {
                     "detail": (
-                        "Cloudinary is not configured on the server. "
-                        "Set CLOUDINARY_URL or cloud name + API key + secret."
+                        "Media storage is not configured on the server. "
+                        "Set GS_BUCKET_NAME (preferred) or Cloudinary credentials."
                     )
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         try:
-            uploaded = cloudinary_uploader.upload(
-                upload,
-                resource_type="image",
-                folder="site/studio",
-                use_filename=True,
-                unique_filename=True,
-            )
-        except CloudinaryError:
+            url = upload_precon_asset(upload, folder="site/studio")
+        except PreconAssetStorageError:
             logger.exception("Site image upload failed")
             return Response(
                 {"detail": "The image could not be stored. Please try again."},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
-        url = str(uploaded.get("secure_url") or "")
-        if not url.startswith("https://"):
+        except RuntimeError:
+            return Response(
+                {
+                    "detail": (
+                        "Media storage is not configured on the server. "
+                        "Set GS_BUCKET_NAME (preferred) or Cloudinary credentials."
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if not (url.startswith("https://") or url.startswith("http://")):
             return Response({"detail": "Storage returned an unusable link."}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(
             {"url": url, "width": width, "height": height},

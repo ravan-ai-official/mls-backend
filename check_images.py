@@ -11,7 +11,7 @@ print("--- Media (Properties) ---")
 media_with_files = Media.objects.exclude(media_file="").count()
 media_total = Media.objects.count()
 print(f"Total Media records: {media_total}")
-print(f"Media with files (Cloudinary/Local): {media_with_files}")
+print(f"Media with files (GCS/Local): {media_with_files}")
 
 if media_with_files > 0:
     sample = Media.objects.exclude(media_file="").first()

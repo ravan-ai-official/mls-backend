@@ -3,8 +3,6 @@ import logging
 import os
 from uuid import uuid4
 
-from cloudinary import api as cloudinary_api
-from cloudinary.exceptions import Error as CloudinaryError
 from django.conf import settings
 from django.core.files.storage import default_storage
 from django.shortcuts import get_object_or_404
@@ -1113,6 +1111,76 @@ class EstatePropertySchemaAPIView(EstatePropertyAPIViewMixinMethods, APIView):
         return self.schema_response(request)
 
 
+_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+
+def _gcs_blob_relative_name(blob_name: str) -> str:
+    """Strip the storage ``location`` prefix so ``default_storage.url`` stays correct."""
+    location = str(getattr(default_storage, "location", "") or "").strip().strip("/")
+    name = str(blob_name or "").lstrip("/")
+    if location and (name == location or name.startswith(location + "/")):
+        return name[len(location) :].lstrip("/")
+    return name
+
+
+def _list_gcs_image_assets(*, prefix: str, max_results: int, page_token: str = ""):
+    """List image objects from the configured GCS media bucket."""
+    bucket = getattr(default_storage, "bucket", None)
+    if bucket is None:
+        raise RuntimeError("default_storage_is_not_gcs")
+
+    location = str(getattr(default_storage, "location", "") or "").strip().strip("/")
+    clean_prefix = str(prefix or "").strip().strip("/")
+    if location and clean_prefix:
+        list_prefix = f"{location}/{clean_prefix}"
+    elif location:
+        list_prefix = location
+    else:
+        list_prefix = clean_prefix
+
+    list_kwargs = {"prefix": list_prefix or None, "page_size": max_results}
+    if page_token:
+        list_kwargs["page_token"] = page_token
+
+    iterator = bucket.list_blobs(**list_kwargs)
+    page = next(iterator.pages, None)
+    blobs = list(page) if page is not None else []
+    assets = []
+    for blob in blobs:
+        relative = _gcs_blob_relative_name(blob.name)
+        if not relative or relative.endswith("/"):
+            continue
+        ext = os.path.splitext(relative)[1].lower()
+        if ext not in _IMAGE_EXTENSIONS:
+            continue
+        try:
+            secure_url = str(default_storage.url(relative) or "").strip()
+        except Exception:
+            continue
+        if not secure_url:
+            continue
+        folder = os.path.dirname(relative)
+        assets.append(
+            {
+                "asset_id": getattr(blob, "etag", None) or blob.name,
+                "public_id": relative,
+                "secure_url": secure_url,
+                "width": None,
+                "height": None,
+                "format": ext.lstrip(".") or None,
+                "bytes": getattr(blob, "size", None),
+                "created_at": (
+                    blob.time_created.isoformat()
+                    if getattr(blob, "time_created", None) is not None
+                    else None
+                ),
+                "folder": folder,
+                "tags": [],
+            }
+        )
+    return assets, getattr(iterator, "next_page_token", None)
+
+
 class EstatePropertyMediaUploadAPIView(EstatePropertyAPIViewMixinMethods, APIView):
     parser_classes = (MultiPartParser, FormParser)
 
@@ -1120,7 +1188,12 @@ class EstatePropertyMediaUploadAPIView(EstatePropertyAPIViewMixinMethods, APIVie
     def post(self, request, *args, **kwargs):
         if not settings.ESTATE_IMAGE_STORAGE_CONFIGURED:
             return Response(
-                {"detail": "Cloudinary must be configured before uploading estate images."},
+                {
+                    "detail": (
+                        "Media storage must be configured before uploading estate images. "
+                        "Set GS_BUCKET_NAME."
+                    )
+                },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         files = request.FILES.getlist("images")
@@ -1179,23 +1252,6 @@ class EstatePropertyMediaUploadAPIView(EstatePropertyAPIViewMixinMethods, APIVie
             )
             try:
                 stored_path = default_storage.save(stamped_name, file_obj)
-            except CloudinaryError:
-                logger.exception(
-                    "[estate:media-upload] provider_error filename=%s backend=%s",
-                    original_name,
-                    f"{default_storage.__class__.__module__}.{default_storage.__class__.__name__}",
-                )
-                return Response(
-                    {
-                        "detail": "Image upload provider rejected the upload.",
-                        "error": (
-                            "Cloudinary upload failed. Check CLOUDINARY_URL, "
-                            "CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET, and "
-                            "CLOUDINARY_CLOUD_NAME."
-                        ),
-                    },
-                    status=status.HTTP_502_BAD_GATEWAY,
-                )
             except Exception:
                 logger.exception(
                     "[estate:media-upload] storage_error filename=%s backend=%s",
@@ -1205,7 +1261,10 @@ class EstatePropertyMediaUploadAPIView(EstatePropertyAPIViewMixinMethods, APIVie
                 return Response(
                     {
                         "detail": "Failed to store uploaded image.",
-                        "error": "Unexpected storage error while uploading image.",
+                        "error": (
+                            "Unexpected storage error while uploading image. "
+                            "Check GS_BUCKET_NAME and GCP credentials."
+                        ),
                     },
                     status=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
@@ -1236,7 +1295,9 @@ class EstatePropertyMediaUploadAPIView(EstatePropertyAPIViewMixinMethods, APIVie
         return Response({"count": len(uploaded), "results": uploaded})
 
 
-class EstatePropertyCloudinaryAssetsAPIView(EstatePropertyAPIViewMixinMethods, APIView):
+class EstatePropertyMediaAssetsAPIView(EstatePropertyAPIViewMixinMethods, APIView):
+    """Browse previously uploaded estate images from the GCS media bucket."""
+
     MAX_PICK_RESULTS = 60
 
     def get_permissions(self):
@@ -1244,31 +1305,11 @@ class EstatePropertyCloudinaryAssetsAPIView(EstatePropertyAPIViewMixinMethods, A
 
     @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request, *args, **kwargs):
-        cloudinary_settings = getattr(settings, "CLOUDINARY_STORAGE", {}) or {}
-        cloud_name = str(
-            cloudinary_settings.get("CLOUD_NAME")
-            or os.environ.get("CLOUDINARY_CLOUD_NAME")
-            or ""
-        ).strip()
-        api_key = str(
-            cloudinary_settings.get("API_KEY")
-            or os.environ.get("CLOUDINARY_API_KEY")
-            or ""
-        ).strip()
-        api_secret = str(
-            cloudinary_settings.get("API_SECRET")
-            or os.environ.get("CLOUDINARY_API_SECRET")
-            or ""
-        ).strip()
-
-        if not cloud_name or not api_key or not api_secret:
+        if not settings.ESTATE_IMAGE_STORAGE_CONFIGURED:
             return Response(
                 {
-                    "detail": "Cloudinary is not configured for asset browsing.",
-                    "error": (
-                        "Missing CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, "
-                        "or CLOUDINARY_API_SECRET."
-                    ),
+                    "detail": "Media storage is not configured for asset browsing.",
+                    "error": "Set GS_BUCKET_NAME to enable the GCS media bucket.",
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -1282,62 +1323,44 @@ class EstatePropertyCloudinaryAssetsAPIView(EstatePropertyAPIViewMixinMethods, A
         next_cursor = str(request.query_params.get("next_cursor") or "").strip()
         prefix = str(request.query_params.get("prefix") or "").strip()
         if not prefix:
-            prefix = str(os.environ.get("ESTATE_CLOUDINARY_PICKER_PREFIX") or "").strip()
-
-        options = {
-            "resource_type": "image",
-            "type": "upload",
-            "max_results": max_results,
-            "direction": "desc",
-        }
-        if next_cursor:
-            options["next_cursor"] = next_cursor
-        if prefix:
-            options["prefix"] = prefix
+            prefix = str(
+                os.environ.get("ESTATE_MEDIA_PICKER_PREFIX")
+                or os.environ.get("ESTATE_CLOUDINARY_PICKER_PREFIX")
+                or "estate-properties"
+            ).strip()
 
         try:
-            result = cloudinary_api.resources(**options)
+            assets, page_token = _list_gcs_image_assets(
+                prefix=prefix,
+                max_results=max_results,
+                page_token=next_cursor,
+            )
         except Exception as exc:
-            logger.exception("[estate:cloudinary-assets] failed options=%s", options)
+            logger.exception(
+                "[estate:media-assets] failed prefix=%s max_results=%s",
+                prefix,
+                max_results,
+            )
             return Response(
                 {
-                    "detail": "Unable to load Cloudinary assets.",
+                    "detail": "Unable to load media assets from GCS.",
                     "error": str(exc),
                 },
                 status=status.HTTP_502_BAD_GATEWAY,
-            )
-
-        resources = result.get("resources") if isinstance(result, dict) else []
-        assets = []
-        for resource in resources or []:
-            if not isinstance(resource, dict):
-                continue
-            secure_url = str(resource.get("secure_url") or resource.get("url") or "").strip()
-            if not secure_url:
-                continue
-            assets.append(
-                {
-                    "asset_id": resource.get("asset_id"),
-                    "public_id": resource.get("public_id"),
-                    "secure_url": secure_url,
-                    "width": resource.get("width"),
-                    "height": resource.get("height"),
-                    "format": resource.get("format"),
-                    "bytes": resource.get("bytes"),
-                    "created_at": resource.get("created_at"),
-                    "folder": resource.get("folder") or "",
-                    "tags": resource.get("tags") or [],
-                }
             )
 
         return Response(
             {
                 "count": len(assets),
                 "results": assets,
-                "next_cursor": result.get("next_cursor") if isinstance(result, dict) else None,
+                "next_cursor": page_token,
                 "prefix": prefix,
             }
         )
+
+
+# Backward-compatible alias for older imports / OpenAPI clients.
+EstatePropertyCloudinaryAssetsAPIView = EstatePropertyMediaAssetsAPIView
 
 
 class EstatePropertyButtonClickAPIView(EstatePropertyAPIViewMixinMethods, APIView):

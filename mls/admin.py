@@ -3,7 +3,6 @@ import mimetypes
 import uuid
 from urllib.parse import urlparse
 
-from cloudinary.exceptions import Error as CloudinaryError
 from django.conf import settings
 from django.contrib import admin
 from django.contrib import messages
@@ -12,6 +11,7 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from .services.precon_assets import (
+    PreconAssetStorageError,
     precon_asset_storage_configured,
     upload_precon_asset,
 )
@@ -191,18 +191,21 @@ class PreConAssetFileInput(forms.ClearableFileInput):
 
 
 class AttachmentAdminForm(forms.ModelForm):
-    """Accept a pasted link or upload a Cloudinary-hosted pre-con asset."""
+    """Accept a pasted link or upload a media-bucket-hosted pre-con asset."""
 
     upload = forms.FileField(
         required=False,
-        label="Upload to Cloudinary",
+        label="Upload asset",
         widget=PreConAssetFileInput(
             attrs={
                 "accept": "image/jpeg,image/png,image/webp,image/gif,application/pdf",
                 "class": "precon-asset-upload",
             }
         ),
-        help_text="Drag an image or PDF here, or click to choose a file. Uploaded files are stored in Cloudinary.",
+        help_text=(
+            "Drag an image or PDF here, or click to choose a file. "
+            "Uploaded files are stored in the configured media bucket."
+        ),
     )
 
     class Meta:
@@ -257,8 +260,8 @@ class AttachmentAdminForm(forms.ModelForm):
             if not precon_asset_storage_configured():
                 self.add_error(
                     "upload",
-                    "Cloudinary must be configured before uploading project assets. "
-                    "Set CLOUDINARY_URL (or cloud name + API key + secret) in the "
+                    "Media storage must be configured before uploading project assets. "
+                    "Set GS_BUCKET_NAME (preferred) or Cloudinary credentials in the "
                     "server environment or the admin Integrations console.",
                 )
                 return cleaned_data
@@ -272,13 +275,13 @@ class AttachmentAdminForm(forms.ModelForm):
                     upload,
                     folder=f"precon/{self.instance.content_id or 'uploads'}",
                 )
-            except CloudinaryError:
-                self.add_error("upload", "Cloudinary could not store this file. Please try again.")
+            except PreconAssetStorageError:
+                self.add_error("upload", "Storage could not store this file. Please try again.")
                 return cleaned_data
             except RuntimeError:
                 self.add_error(
                     "upload",
-                    "Cloudinary must be configured before uploading project assets.",
+                    "Media storage must be configured before uploading project assets.",
                 )
                 return cleaned_data
             cleaned_data["url"] = self._uploaded_asset_url

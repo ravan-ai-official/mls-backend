@@ -1,14 +1,16 @@
 # Backend configuration
 
-## Estate image uploads
+## Media uploads (GCS)
 
-EstateProperty featured and gallery uploads require Cloudinary. Set either
-`CLOUDINARY_URL` or all of `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and
-`CLOUDINARY_API_SECRET`. `ESTATE_IMAGE_MAX_UPLOAD_MB` is optional and defaults
-to `10`.
+Estate, pre-construction, site studio, and blog image uploads use the GCS media
+bucket via Django `default_storage`. Set `GS_BUCKET_NAME` (and optionally
+`GS_PROJECT_ID`, `GS_CUSTOM_DOMAIN`, `GS_LOCATION`). `ESTATE_IMAGE_MAX_UPLOAD_MB`
+defaults to `10`; `PRECON_ASSET_MAX_UPLOAD_MB` defaults to `25`.
 
-An uploaded featured image is returned as `featured_image_url`; imported legacy
-URLs remain supported and are used when no uploaded asset exists.
+An uploaded estate featured image is returned as `featured_image_url`; imported
+legacy URLs remain supported when no uploaded asset exists.
+
+Cloudinary env vars remain as an optional precon fallback only.
 
 ## AI search and listing summaries (OpenAI)
 
