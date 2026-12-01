@@ -263,9 +263,11 @@ def get_search_filters_schema() -> dict[str, Any]:
             ],
             "sold_login_required": True,
             "sold_gate_notes": (
-                "Sold transaction remains selectable when logged out. "
-                "Anonymous sold list/detail payloads set sold_locked=true and "
-                "redact prices; FE must show Sign in overlay (HouseSigma-style)."
+                "Sold / closed / delisted (expired, withdrawn, terminated) data "
+                "requires login. Anonymous sold filter requests return an empty "
+                "locked stub (sold_locked=true, count=0). Sold detail/history/"
+                "comparables/trends redact VOW fields and set access=login_required. "
+                "FE must hide sold UI and show Sign in for those surfaces."
             ),
             "primary_controls": [
                 "transaction_type (dropdown)",

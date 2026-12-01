@@ -468,6 +468,12 @@ class ValuationEstimateAPIView(APIView):
         comps_out = [_comp_out(c) for c in comps]
         active_out = [_comp_out(c, include_photo=True) for c in active_comps]
 
+        from mls.services.sold_access import redact_sold_comp_row, viewer_can_view_sold
+
+        can_view_sold = viewer_can_view_sold(request.user)
+        if not can_view_sold:
+            comps_out = [redact_sold_comp_row(row) for row in comps_out]
+
         breakdown = list(hed.get("breakdown") or [])
         for adj in ai.get("adjustments") or []:
             breakdown.append(
@@ -510,11 +516,14 @@ class ValuationEstimateAPIView(APIView):
                     "quick_sale_high": round(qsh, 2),
                 },
                 "breakdown": breakdown,
-                "trend": trend,
+                "trend": trend if can_view_sold else None,
                 # Sold comparison table — keep both keys; some FE builds read `comparables`.
                 "comps": comps_out,
                 "comparables": comps_out,
                 "active_comps": active_out,
+                "sold_locked": not can_view_sold,
+                "sold_login_required": not can_view_sold,
+                "access": "login_required" if not can_view_sold else "granted",
                 "agent": agent,
                 "beta": True,
                 "sparse": sparse,
