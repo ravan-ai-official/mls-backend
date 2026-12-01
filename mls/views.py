@@ -1755,6 +1755,12 @@ class MapAggregatesAPIView(APIView):
     """
 
     def get(self, request):
+        from mls.services.unified_listings import (
+            empty_non_mls_map_aggregates,
+            filter_precon_queryset,
+            is_non_mls_transaction,
+        )
+
         started_at = time.perf_counter()
         try:
             bbox = _parse_bbox(request.query_params)
@@ -1773,6 +1779,55 @@ class MapAggregatesAPIView(APIView):
             return Response(
                 {"error": "zoom must be an integer"},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        txn = str(request.query_params.get("transaction_type") or "").strip().lower()
+        if is_non_mls_transaction(request.query_params):
+            # Assignments usually lack coordinates — list-first.
+            if txn == "assignment":
+                return Response(
+                    empty_non_mls_map_aggregates(
+                        inventory_kind="assignment",
+                        message=(
+                            "Assignment inventory is list-first; map aggregates "
+                            "are unavailable until listings are geocoded."
+                        ),
+                    )
+                )
+            # Precon: return simple pin-style results for rows inside the bbox.
+            qs = filter_precon_queryset(request.query_params).filter(
+                latitude__isnull=False,
+                longitude__isnull=False,
+                latitude__gte=bbox["latitude_min"],
+                latitude__lte=bbox["latitude_max"],
+                longitude__gte=bbox["longitude_min"],
+                longitude__lte=bbox["longitude_max"],
+            )
+            pins = []
+            for row in qs.values("id", "latitude", "longitude", "price", "content__slug", "content__title")[:200]:
+                pins.append(
+                    {
+                        "id": row["id"],
+                        "listing_key": f"precon-{row['id']}",
+                        "inventory_kind": "precon",
+                        "lat": float(row["latitude"]),
+                        "lng": float(row["longitude"]),
+                        "list_price": float(row["price"]) if row["price"] is not None else None,
+                        "title": row.get("content__title") or "",
+                        "slug": row.get("content__slug") or "",
+                    }
+                )
+            return Response(
+                {
+                    "mode": "listings",
+                    "resolution": None,
+                    "results": pins,
+                    "inventory_kind": "precon",
+                    "meta": {
+                        "cached": False,
+                        "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                    },
+                }
             )
 
         allow_delisted = viewer_can_see_delisted(request.user)

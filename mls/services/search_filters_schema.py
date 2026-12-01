@@ -205,6 +205,36 @@ TRANSACTION_OPTIONS = [
     {"value": "sale", "label": "For sale", "params": {"transaction_type": "sale", "status_group": "active"}},
     {"value": "rent", "label": "For rent", "params": {"transaction_type": "rent", "status_group": "active"}},
     {"value": "sold", "label": "Sold", "params": {"transaction_type": "sale", "status_group": "sold"}},
+    {"value": "precon", "label": "Preconstruction", "params": {"transaction_type": "precon"}},
+    {"value": "assignment", "label": "Assignments", "params": {"transaction_type": "assignment"}},
+]
+
+_MLS_ONLY_SHEET_FIELDS = [
+    "property_type_group",
+    "lot_size_min",
+    "lot_size_max",
+    "listed_since",
+    "structure_type",
+    "stories_min",
+    "stories_max",
+    "common_interest",
+    "association_fee_min",
+    "association_fee_max",
+    "tax_min",
+    "tax_max",
+    "year_built_min",
+    "year_built_max",
+    "events",
+    "open_house_only",
+    "sold_within_days",
+]
+
+_SALES_STAGE_OPTIONS = [
+    {"value": None, "label": "Any"},
+    {"value": "coming_soon", "label": "Coming Soon"},
+    {"value": "vip_release", "label": "VIP Release"},
+    {"value": "now_selling", "label": "Now Selling"},
+    {"value": "sold_out", "label": "Sold Out"},
 ]
 
 SORT_OPTIONS = [
@@ -237,7 +267,7 @@ def _price_options(steps: list[int], *, prefix: str = "$") -> list[dict[str, Any
 def get_search_filters_schema() -> dict[str, Any]:
     """Payload for FE to render primary bar + Filters panel (no status tabs)."""
     return {
-        "version": 1,
+        "version": 2,
         "reference": "https://www.realtor.ca/map",
         "ui": {
             "keep_existing_layout": True,
@@ -249,7 +279,10 @@ def get_search_filters_schema() -> dict[str, Any]:
                 "Property Type. Replace search tabs with dropdowns: Transaction "
                 "Type, Min Price, Max Price, Beds, Baths. Put remaining filters "
                 "in the existing Filters sheet; sheet fields change by "
-                "transaction_type (sale vs rent vs sold), like REALTOR.ca."
+                "transaction_type (sale|rent|sold|precon|assignment). "
+                "precon queries PreComProperty; assignment queries approved "
+                "assignment submissions. Drive the sheet from "
+                "sheet_visibility_by_transaction."
             ),
             "remove": [
                 "Buy tab (listings search only)",
@@ -307,6 +340,8 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "sale": "price_sale",
                     "sold": "price_sale",
                     "rent": "price_rent",
+                    "precon": "price_sale",
+                    "assignment": "price_sale",
                 },
             },
             {
@@ -319,6 +354,8 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "sale": "price_sale",
                     "sold": "price_sale",
                     "rent": "price_rent",
+                    "precon": "price_sale",
+                    "assignment": "price_sale",
                 },
             },
             {
@@ -362,9 +399,10 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "open_house_only",
                     "keywords",
                 ],
-                "hide": ["sold_within_days"],
+                "hide": ["sold_within_days", "sales_stage", "developer_name", "precon_property"],
                 "price_options": "price_sale",
                 "price_label": "Price",
+                "inventory_kind": "mls",
             },
             "rent": {
                 "show": [
@@ -384,9 +422,19 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "open_house_only",
                     "keywords",
                 ],
-                "hide": ["sold_within_days", "tax_min", "tax_max", "lot_size_min", "lot_size_max"],
+                "hide": [
+                    "sold_within_days",
+                    "tax_min",
+                    "tax_max",
+                    "lot_size_min",
+                    "lot_size_max",
+                    "sales_stage",
+                    "developer_name",
+                    "precon_property",
+                ],
                 "price_options": "price_rent",
                 "price_label": "Rent",
+                "inventory_kind": "mls",
             },
             "sold": {
                 "show": [
@@ -406,9 +454,44 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "year_built_max",
                     "keywords",
                 ],
-                "hide": ["events", "open_house_only", "listed_since"],
+                "hide": ["events", "open_house_only", "listed_since", "sales_stage", "developer_name", "precon_property"],
                 "price_options": "price_sale",
                 "price_label": "Sold Price",
+                "inventory_kind": "mls",
+            },
+            "precon": {
+                "show": [
+                    "building_area_min",
+                    "building_area_max",
+                    "sales_stage",
+                    "developer_name",
+                    "keywords",
+                ],
+                "hide": [*_MLS_ONLY_SHEET_FIELDS, "precon_property"],
+                "price_options": "price_sale",
+                "price_label": "Price",
+                "inventory_kind": "precon",
+            },
+            "assignment": {
+                "show": [
+                    "property_type_group",
+                    "precon_property",
+                    "keywords",
+                ],
+                "hide": [
+                    *[
+                        f
+                        for f in _MLS_ONLY_SHEET_FIELDS
+                        if f != "property_type_group"
+                    ],
+                    "building_area_min",
+                    "building_area_max",
+                    "sales_stage",
+                    "developer_name",
+                ],
+                "price_options": "price_sale",
+                "price_label": "Asking Price",
+                "inventory_kind": "assignment",
             },
         },
         "advanced_panel": {
@@ -642,6 +725,30 @@ def get_search_filters_schema() -> dict[str, Any]:
                             "label": "Keywords",
                             "placeholder": "Waterfront, Garage, Pool…",
                         },
+                        {
+                            "id": "sales_stage",
+                            "type": "select",
+                            "param": "sales_stage",
+                            "label": "Sales Stage",
+                            "options": _SALES_STAGE_OPTIONS,
+                            "visible_when": {"transaction_type": "precon"},
+                        },
+                        {
+                            "id": "developer_name",
+                            "type": "text",
+                            "param": "developer_name",
+                            "label": "Developer",
+                            "placeholder": "Builder or developer name",
+                            "visible_when": {"transaction_type": "precon"},
+                        },
+                        {
+                            "id": "precon_property",
+                            "type": "text",
+                            "param": "precon_property",
+                            "label": "Project ID",
+                            "placeholder": "Linked preconstruction project id",
+                            "visible_when": {"transaction_type": "assignment"},
+                        },
                     ],
                 },
             ],
@@ -656,8 +763,12 @@ def get_search_filters_schema() -> dict[str, Any]:
         },
         "sort": SORT_OPTIONS,
         "query_param_map": {
-            "transaction_type": "sale | rent | sold",
-            "status_group": "active | sold (set automatically from transaction)",
+            "transaction_type": "sale | rent | sold | precon | assignment",
+            "status_group": "active | sold (set automatically from MLS sale/sold)",
+            "sales_stage": "coming_soon|vip_release|now_selling|sold_out (precon)",
+            "developer_name": "text (precon)",
+            "precon_property": "PreComProperty id (assignment)",
+            "exclude_stage": "CSV of sales_stage to drop (precon; default sold_out)",
             "price_min": "number",
             "price_max": "number",
             "bedrooms": "min beds",

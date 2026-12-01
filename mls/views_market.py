@@ -177,6 +177,12 @@ class PropertyFacetsAPIView(APIView):
         auth=[],
     )
     def get(self, request):
+        from mls.services.unified_listings import empty_non_mls_facets, is_non_mls_transaction
+
+        if is_non_mls_transaction(request.GET):
+            txn = str(request.GET.get("transaction_type") or "").strip().lower()
+            return Response(empty_non_mls_facets(inventory_kind=txn))
+
         allow_delisted = viewer_can_see_delisted(request.user)
         qs = Property.objects.all()
         qs = _apply_facet_filters(qs, request.GET)

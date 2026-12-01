@@ -83,7 +83,18 @@ def find_new_matches(search: SavedSearch, since: datetime) -> list[dict]:
     """Listings matching the search that first appeared at or after ``since``."""
     from mls.views_properties import PropertyFilterView
 
-    request = RequestFactory().get("/api/mls/properties/filter/", data=replay_params(search.filters_json, since))
+    filters = search.filters_json or {}
+    txn = str(filters.get("transaction_type") or "").strip().lower()
+    # Precon / assignment inventory is not wired into ListingFirstSeen alerts yet.
+    if txn in {"precon", "assignment"}:
+        logger.info(
+            "saved-search %s skipped: transaction_type=%s alerts not supported yet",
+            search.pk,
+            txn,
+        )
+        return []
+
+    request = RequestFactory().get("/api/mls/properties/filter/", data=replay_params(filters, since))
     request.user = search.user
     # Not a user search: keep it out of SearchEvent analytics.
     request._skip_search_event = True

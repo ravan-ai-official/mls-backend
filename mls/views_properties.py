@@ -156,19 +156,35 @@ class PropertyFilterView(APIView):
             request_is_sold_query,
             viewer_can_view_sold,
         )
+        from mls.services.unified_listings import (
+            build_non_mls_filter_payload,
+            is_non_mls_transaction,
+            stamp_mls_rows,
+        )
 
         allow_delisted = viewer_can_see_delisted(request.user)
         # Strict: anonymous sold / closed inventory returns an empty locked stub.
         if request_is_sold_query(request.GET) and not viewer_can_view_sold(request.user):
             return Response(locked_sold_query_payload())
 
+        limit = min(int(request.GET.get("limit", 6)), 100)
+        offset = int(request.GET.get("offset", 0))
+
+        # Preconstruction / assignments: dedicated inventory, same envelope.
+        if is_non_mls_transaction(request.GET):
+            txn = str(request.GET.get("transaction_type") or "").strip().lower()
+            payload = build_non_mls_filter_payload(
+                request=request,
+                transaction_type=txn,
+                limit=limit,
+                offset=offset,
+            )
+            return Response(payload)
+
         filter_cache_key = _build_property_filter_cache_key(request)
         cached_payload = cache.get(filter_cache_key)
         if cached_payload is not None:
             return Response(cached_payload)
-
-        limit = min(int(request.GET.get("limit", 6)), 100)
-        offset = int(request.GET.get("offset", 0))
 
         qs = Property.objects.all()
         status_value = (request.GET.get("status") or "").strip()
@@ -364,7 +380,7 @@ class PropertyFilterView(APIView):
             viewer_can_view_sold,
         )
 
-        results = list(serializer.data)
+        results = stamp_mls_rows(list(serializer.data))
         sold_query = request_is_sold_query(request.GET)
         can_view_sold = viewer_can_view_sold(request.user)
         sold_locked = False
@@ -383,6 +399,7 @@ class PropertyFilterView(APIView):
             "next": offset + limit if page.has_next() else None,
             "previous": offset - limit if offset >= limit else None,
             "results": results,
+            "inventory_kind": "mls",
             "ranked_by_relevance": ranked_ids is not None,
             **fallback_meta,
         }
