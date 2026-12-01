@@ -65,6 +65,15 @@ class ReplayParamsTests(SimpleTestCase):
         self.assertEqual(params["modified_since"], NOW.isoformat())
         self.assertNotIn("price_max", params)
 
+    def test_precon_replay_skips_mls_modified_since(self):
+        params = alerts.replay_params(
+            {"transaction_type": "precon", "price_min": "500000"},
+            NOW,
+        )
+        self.assertEqual(params["transaction_type"], "precon")
+        self.assertEqual(params["orderby"], "newest")
+        self.assertNotIn("modified_since", params)
+
 
 class ComposeTests(SimpleTestCase):
     def test_lists_matches_and_caps_the_email(self):
@@ -82,3 +91,23 @@ class ComposeTests(SimpleTestCase):
     def test_singular_subject(self):
         subject, _ = alerts.compose_alert(search(), [{"listing_key": "W1"}])
         self.assertEqual(subject, '1 new home for "Brampton detached"')
+
+    def test_precon_links_use_detail_path(self):
+        subject, body = alerts.compose_alert(
+            search(filters_json={"transaction_type": "precon"}, name="Sky towers"),
+            [
+                {
+                    "inventory_kind": "precon",
+                    "id": 9,
+                    "title": "Sky Tower",
+                    "list_price": "750000",
+                    "detail_path": "/preconstruction/sky-tower",
+                }
+            ],
+        )
+        self.assertEqual(subject, '1 new preconstruction project for "Sky towers"')
+        self.assertIn("/preconstruction/sky-tower", body)
+
+    def test_inventory_kind_helper(self):
+        self.assertEqual(alerts.inventory_kind_from_filters({"transaction_type": "assignment"}), "assignment")
+        self.assertEqual(alerts.inventory_kind_from_filters({"transaction_type": "sale"}), "mls")

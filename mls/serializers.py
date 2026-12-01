@@ -857,8 +857,10 @@ class SavedSearchSerializer(serializers.ModelSerializer):
 
     filters_json is stored as the raw query params (e.g. {"city": "Toronto",
     "price_max": "900000"}) so it can be replayed by expanding it into the
-    /properties/filter/ URL.
+    /properties/filter/ URL. Supports MLS, precon, and assignment searches.
     """
+
+    inventory_kind = serializers.SerializerMethodField()
 
     class Meta:
         model = SavedSearch
@@ -866,6 +868,7 @@ class SavedSearchSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "filters_json",
+            "inventory_kind",
             "alert_cadence",
             "last_run_at",
             "last_result_count",
@@ -874,11 +877,17 @@ class SavedSearchSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id",
+            "inventory_kind",
             "last_run_at",
             "last_result_count",
             "created_at",
             "updated_at",
         ]
+
+    def get_inventory_kind(self, obj):
+        from mls.services.saved_search_alerts import inventory_kind_from_filters
+
+        return inventory_kind_from_filters(getattr(obj, "filters_json", None))
 
     def validate_name(self, value):
         value = (value or "").strip()
@@ -892,6 +901,11 @@ class SavedSearchSerializer(serializers.ModelSerializer):
         # Guard against unbounded payloads (~4 KB is plenty for query params).
         if len(str(value)) > 4096:
             raise serializers.ValidationError("filters_json is too large.")
+        txn = str(value.get("transaction_type") or "").strip().lower()
+        if txn and txn not in {"sale", "rent", "sold", "precon", "assignment"}:
+            raise serializers.ValidationError(
+                "transaction_type must be sale, rent, sold, precon, or assignment."
+            )
         # Coerce every value to a scalar string so replay produces a clean URL.
         return {str(k): ("" if v is None else str(v)) for k, v in value.items()}
 
