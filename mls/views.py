@@ -15,7 +15,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -731,6 +731,8 @@ class FetchProperties(APIView):
     """
     API view to fetch properties from the REALTOR.ca API
     """
+
+    permission_classes = [IsAdminUser]
 
     @extend_schema(
         operation_id="mls_properties_list",
@@ -1528,6 +1530,11 @@ class PropertyComparablesAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, listing_key):
+        from mls.services.sold_access import (
+            redact_sold_property_payload,
+            viewer_can_view_sold,
+        )
+
         listing_key = (listing_key or "").strip()
         if not listing_key:
             return Response({"error": "listing_key is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -1537,16 +1544,23 @@ class PropertyComparablesAPIView(APIView):
             return Response({"error": "Property not found"}, status=status.HTTP_404_NOT_FOUND)
 
         limit = max(2, min(int(request.query_params.get("limit", "4")), 8))
-        cache_key = f"comparables:v1:{listing_key}:l{limit}"
+        can_view_sold = viewer_can_view_sold(request.user)
+        cache_key = f"comparables:v2:{listing_key}:l{limit}:sold{int(can_view_sold)}"
         cached_payload = cache.get(cache_key)
         if cached_payload is not None:
             return Response(cached_payload, status=status.HTTP_200_OK)
 
         buckets = build_comparables_payload(target_property=prop, limit=limit)
+        sold_rows = PropertySerializer(buckets.get("sold", []), many=True).data
+        if not can_view_sold:
+            sold_rows = [redact_sold_property_payload(row) for row in sold_rows]
         response_payload = {
             "sale": PropertySerializer(buckets.get("sale", []), many=True).data,
-            "sold": PropertySerializer(buckets.get("sold", []), many=True).data,
+            "sold": sold_rows,
             "rent": PropertySerializer(buckets.get("rent", []), many=True).data,
+            "sold_locked": not can_view_sold,
+            "sold_login_required": not can_view_sold,
+            "access": "login_required" if not can_view_sold else "granted",
         }
         cache.set(cache_key, response_payload, RECOMMENDATION_CACHE_TTL_SECONDS)
         return Response(response_payload, status=status.HTTP_200_OK)
@@ -2191,12 +2205,12 @@ class PropertyDetailView(APIView):
         )
         data = serializer.data
         from mls.services.sold_access import (
-            is_sold_property,
+            is_vow_restricted_property,
             redact_sold_property_payload,
             viewer_can_view_sold,
         )
 
-        if is_sold_property(property_obj) and not viewer_can_view_sold(request.user):
+        if is_vow_restricted_property(property_obj) and not viewer_can_view_sold(request.user):
             data = redact_sold_property_payload(data)
 
         return Response(
@@ -2231,7 +2245,15 @@ class PropertyDetailView(APIView):
             return Response({"error": f"An error occurred: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
 
 class PropertyCompareDetailView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, *args, **kwargs):
+        from mls.services.sold_access import (
+            is_vow_restricted_property,
+            redact_sold_property_payload,
+            viewer_can_view_sold,
+        )
+
         listing_keys = request.query_params.getlist('listing_key')
         if not listing_keys:
             return Response({"detail": "No listing_keys provided."}, status=status.HTTP_400_BAD_REQUEST)
@@ -2241,11 +2263,18 @@ class PropertyCompareDetailView(APIView):
         match = Q()
         for key in keys:
             match |= Q(listing_key__iexact=key) | Q(listing_id__iexact=key)
-        properties = Property.objects.filter(match) if keys else Property.objects.none()
-        if not properties.exists():
+        properties = list(Property.objects.filter(match)) if keys else []
+        if not properties:
             return Response({"detail": "No properties found."}, status=status.HTTP_404_NOT_FOUND)
-        serializer = PropertyDetailSerializer(properties, many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        serializer = PropertyDetailSerializer(properties, many=True, context={"request": request})
+        can_view_sold = viewer_can_view_sold(request.user)
+        rows = []
+        for row, prop in zip(serializer.data, properties):
+            if is_vow_restricted_property(prop) and not can_view_sold:
+                rows.append(redact_sold_property_payload(row))
+            else:
+                rows.append(row)
+        return Response(rows, status=status.HTTP_200_OK)
 
 def _exclusive_ids_qs():
     """Ids of listings tagged exclusive or saying "exclusive" in the first
@@ -3929,7 +3958,7 @@ class PropertySnapshotsAPIView(APIView):
     def get(self, request, listing_key):
         from mls.services.listing_history import build_listing_history
         from mls.services.sold_access import (
-            is_sold_property,
+            is_vow_restricted_property,
             redact_sold_history_payload,
             viewer_can_view_sold,
         )
@@ -3960,12 +3989,13 @@ class PropertySnapshotsAPIView(APIView):
             .only("standard_status", "close_price", "close_date")
             .first()
         )
+        history_looks_sold = any(
+            (row.get("standard_status") or "").lower()
+            in {"sold", "closed", "leased", "rented", "expired", "withdrawn", "terminated"}
+            for row in data
+        )
         if not viewer_can_view_sold(request.user) and (
-            is_sold_property(prop)
-            or any(
-                (row.get("standard_status") or "").lower() in {"sold", "closed", "leased", "rented"}
-                for row in data
-            )
+            is_vow_restricted_property(prop) or history_looks_sold
         ):
             payload = redact_sold_history_payload(payload)
         return Response(payload)

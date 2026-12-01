@@ -910,9 +910,14 @@ class CatalogStatsBulkAPIView(APIView):
         auth=[],
     )
     def get(self, request):
+        from mls.services.sold_access import viewer_can_view_sold
+
         scope = (request.query_params.get("scope") or "").strip().lower()
         raw_cities = (request.query_params.get("cities") or "").strip()
         include_sold = (request.query_params.get("include_sold") or "true").strip().lower() != "false"
+        can_view_sold = viewer_can_view_sold(request.user)
+        if not can_view_sold:
+            include_sold = False
 
         cities: list[str]
         if scope == "gta":
@@ -933,7 +938,8 @@ class CatalogStatsBulkAPIView(APIView):
             "|".join(sorted(c.lower() for c in cities)).encode()
         ).hexdigest()
         cache_key = (
-            f"catalog-stats-bulk:v4:{scope or 'cities'}:{int(include_sold)}:{cities_digest}"
+            f"catalog-stats-bulk:v5:{scope or 'cities'}:"
+            f"{int(include_sold)}:sold{int(can_view_sold)}:{cities_digest}"
         )
         cached = cache.get(cache_key)
         if cached is not None:
@@ -1029,6 +1035,10 @@ class CatalogStatsBulkAPIView(APIView):
 
         if sold_error:
             payload["sold_error"] = sold_error
+        if not can_view_sold:
+            payload["sold_locked"] = True
+            payload["sold_login_required"] = True
+            payload["access"] = "login_required"
 
         cache.set(cache_key, payload, 60 * 15)
         return Response(payload)

@@ -182,12 +182,34 @@ class ProfitableInvestmentsView(PublicAuthenticatedOptionalView):
         )
 
 
-class MarketSnapshotView(PublicView):
+class MarketSnapshotView(PublicAuthenticatedOptionalView):
+    """Public active-listing KPIs; sold / DOM / sale-to-list require login."""
+
     def get(self, request):
+        from mls.services.sold_access import viewer_can_view_sold
+
         try:
-            return Response(feeds.market_snapshot("gta"))
+            payload = feeds.market_snapshot("gta")
         except feeds.FeedUnavailable:
             return _unavailable("Market data is temporarily unavailable.")
+        if viewer_can_view_sold(request.user):
+            return Response(payload)
+        locked = dict(payload or {})
+        for key in (
+            "median_sold_price",
+            "median_sold_price_change_pct",
+            "avg_days_on_market",
+            "sale_to_list_ratio",
+            "over_asking_share",
+            "units_sold",
+            "units_sold_change_pct",
+        ):
+            if key in locked:
+                locked[key] = None
+        locked["sold_locked"] = True
+        locked["sold_login_required"] = True
+        locked["access"] = "login_required"
+        return Response(locked)
 
 
 class NearbyActivityView(PublicView):

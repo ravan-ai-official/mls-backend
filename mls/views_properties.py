@@ -151,7 +151,17 @@ class PropertyFilterView(APIView):
         auth=[],
     )
     def get(self, request):
+        from mls.services.sold_access import (
+            locked_sold_query_payload,
+            request_is_sold_query,
+            viewer_can_view_sold,
+        )
+
         allow_delisted = viewer_can_see_delisted(request.user)
+        # Strict: anonymous sold / closed inventory returns an empty locked stub.
+        if request_is_sold_query(request.GET) and not viewer_can_view_sold(request.user):
+            return Response(locked_sold_query_payload())
+
         filter_cache_key = _build_property_filter_cache_key(request)
         cached_payload = cache.get(filter_cache_key)
         if cached_payload is not None:
@@ -348,7 +358,7 @@ class PropertyFilterView(APIView):
         serializer = PropertySerializer(page_objects, many=True, context={"request": request})
 
         from mls.services.sold_access import (
-            is_sold_property,
+            is_vow_restricted_property,
             redact_sold_property_payload,
             request_is_sold_query,
             viewer_can_view_sold,
@@ -361,7 +371,7 @@ class PropertyFilterView(APIView):
         if not can_view_sold:
             redacted = []
             for row, prop in zip(results, page_objects):
-                if sold_query or is_sold_property(prop):
+                if sold_query or is_vow_restricted_property(prop):
                     redacted.append(redact_sold_property_payload(row))
                     sold_locked = True
                 else:
@@ -379,6 +389,7 @@ class PropertyFilterView(APIView):
         if sold_locked or (sold_query and not can_view_sold):
             payload["sold_locked"] = True
             payload["sold_login_required"] = True
+            payload["access"] = "login_required"
         cache.set(filter_cache_key, payload, MAP_VIEW_CACHE_TTL_SECONDS)
         query = (request.GET.get("search") or "").strip()
         city = (request.GET.get("city") or "").strip()

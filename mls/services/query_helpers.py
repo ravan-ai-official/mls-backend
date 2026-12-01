@@ -238,10 +238,8 @@ STATUS_GROUPS: dict[str, set[str]] = {
 
 
 def viewer_can_see_delisted(user) -> bool:
-    """Delisted rows are staff/team-only on public listing surfaces."""
-    return bool(
-        getattr(user, "is_authenticated", False) and getattr(user, "is_staff", False)
-    )
+    """Expired / withdrawn / terminated rows require login (VOW)."""
+    return bool(getattr(user, "is_authenticated", False))
 
 
 def is_delisted_status(value: str | None) -> bool:

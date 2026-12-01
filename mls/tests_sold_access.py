@@ -11,7 +11,9 @@ from rest_framework.test import APIClient
 from mls.models import Property, PropertySnapshot
 from mls.services.sold_access import (
     is_sold_property,
+    is_vow_restricted_property,
     locked_sold_feed_stub,
+    locked_sold_query_payload,
     redact_sold_history_payload,
     redact_sold_property_payload,
     request_is_sold_query,
@@ -42,6 +44,18 @@ class SoldAccessHelperTests(SimpleTestCase):
         self.assertTrue(is_sold_property("Closed"))
         self.assertTrue(is_sold_property("Sold"))
         self.assertFalse(is_sold_property("Active"))
+
+    def test_vow_restricted_includes_delisted(self):
+        self.assertTrue(is_vow_restricted_property("Expired"))
+        self.assertTrue(is_vow_restricted_property("Withdrawn"))
+        self.assertTrue(is_vow_restricted_property("Terminated"))
+        self.assertFalse(is_vow_restricted_property("Active"))
+
+    def test_locked_query_payload(self):
+        stub = locked_sold_query_payload()
+        self.assertEqual(stub["count"], 0)
+        self.assertEqual(stub["results"], [])
+        self.assertTrue(stub["sold_locked"])
 
     def test_redact_clears_prices(self):
         out = redact_sold_property_payload(
@@ -131,10 +145,9 @@ class SoldAccessAPITests(TestCase):
         body = response.json()
         self.assertTrue(body.get("sold_locked"))
         self.assertTrue(body.get("sold_login_required"))
-        if body.get("results"):
-            row = body["results"][0]
-            self.assertTrue(row.get("sold_locked"))
-            self.assertIsNone(row.get("close_price"))
+        self.assertEqual(body.get("access"), "login_required")
+        self.assertEqual(body.get("count"), 0)
+        self.assertEqual(body.get("results"), [])
 
     def test_anonymous_snapshots_redact_prices(self):
         response = self.client.get("/api/mls/properties/sold-gate-1/snapshots/")
@@ -177,3 +190,39 @@ class SoldAccessAPITests(TestCase):
             {"city": "Toronto", "days": 30},
         )
         self.assertIn(response.status_code, {401, 403})
+
+    def test_anonymous_comparables_redact_sold_bucket(self):
+        active = Property.objects.create(
+            listing_key="sold-gate-active",
+            listing_id="XACT1",
+            city="Toronto",
+            state_or_province="ON",
+            standard_status="Active",
+            list_price=Decimal("1100000"),
+            modification_timestamp=timezone.now(),
+            category_type=Property.DDF,
+        )
+        with patch("mls.views.build_comparables_payload") as build:
+            build.return_value = {"sale": [active], "sold": [self.sold], "rent": []}
+            response = self.client.get(f"/api/mls/properties/{active.listing_key}/comparables/")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body.get("sold_locked"))
+        sold_rows = body.get("sold") or []
+        self.assertTrue(sold_rows)
+        self.assertIsNone(sold_rows[0].get("close_price"))
+
+    def test_anonymous_market_snapshot_locks_sold_kpis(self):
+        with patch("homepage.views.feeds.market_snapshot") as snap:
+            snap.return_value = {
+                "median_sold_price": 1000000,
+                "avg_days_on_market": 12,
+                "active_listings": 50,
+            }
+            response = self.client.get("/api/home/market-snapshot/")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body.get("sold_locked"))
+        self.assertIsNone(body.get("median_sold_price"))
+        self.assertIsNone(body.get("avg_days_on_market"))
+        self.assertEqual(body.get("active_listings"), 50)
