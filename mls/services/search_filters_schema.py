@@ -282,7 +282,9 @@ def get_search_filters_schema() -> dict[str, Any]:
                 "transaction_type (sale|rent|sold|precon|assignment). "
                 "precon queries PreComProperty; assignment queries approved "
                 "assignment submissions. Drive the sheet from "
-                "sheet_visibility_by_transaction."
+                "sheet_visibility_by_transaction. Save Search persists "
+                "transaction_type (including precon/assignment) in "
+                "filters_json; alerts replay the same filter endpoint."
             ),
             "remove": [
                 "Buy tab (listings search only)",

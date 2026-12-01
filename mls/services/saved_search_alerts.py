@@ -5,6 +5,9 @@ stored filters through PropertyFilterView — the exact code path the site's
 search uses, so an alert can never disagree with what the user sees — and
 email the listings first seen since the previous check.
 
+Supports MLS (``ListingFirstSeen``), preconstruction (``content.published_at``),
+and assignments (``reviewed_at`` when approved).
+
 Cursor: ``last_run_at`` is when the search was last checked (set on every
 run, sent or not); ``last_alert_sent_at`` is when an email last went out.
 "Instant" has no real-time pipeline yet and is treated as daily.
@@ -21,8 +24,9 @@ from django.http import QueryDict
 from django.test.client import RequestFactory
 from django.utils import timezone
 
-from mls.models import ListingFirstSeen, SavedSearch
+from mls.models import ListingFirstSeen, ListingSubmission, PreComProperty, SavedSearch
 from mls.services.newsletter_notifications import DEFAULT_INTERNAL_SITE_URL
+from mls.services.unified_listings import NON_MLS_TRANSACTION_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,13 @@ FIRST_RUN_LOOKBACK = {
 IGNORED_FILTER_KEYS = {"limit", "offset", "orderby", "semantic", "allow_fallback", "modified_since"}
 
 
+def inventory_kind_from_filters(filters: dict | None) -> str:
+    txn = str((filters or {}).get("transaction_type") or "").strip().lower()
+    if txn in NON_MLS_TRANSACTION_TYPES:
+        return txn
+    return "mls"
+
+
 def is_due(search: SavedSearch, now: datetime) -> bool:
     gap = DUE_AFTER.get(search.alert_cadence)
     if gap is None:
@@ -61,6 +72,7 @@ def check_window_start(search: SavedSearch, now: datetime) -> datetime:
 def replay_params(filters: dict, since: datetime) -> QueryDict:
     """filters_json → query params for PropertyFilterView, strict and newest-first."""
     params = QueryDict(mutable=True)
+    txn = str((filters or {}).get("transaction_type") or "").strip().lower()
     for key, value in (filters or {}).items():
         if key in IGNORED_FILTER_KEYS or value in (None, ""):
             continue
@@ -73,10 +85,49 @@ def replay_params(filters: dict, since: datetime) -> QueryDict:
     # Strict: the fallback pipeline answers "no match" with unrelated homes,
     # which in an alert would read as matches.
     params["allow_fallback"] = "false"
-    params["modified_since"] = since.isoformat()
-    params["orderby"] = "-modification_timestamp"
     params["limit"] = str(REPLAY_LIMIT)
+    if txn in NON_MLS_TRANSACTION_TYPES:
+        # Non-MLS inventory ignores MLS modification stamps; use newest-first.
+        params["orderby"] = "newest"
+    else:
+        params["modified_since"] = since.isoformat()
+        params["orderby"] = "-modification_timestamp"
     return params
+
+
+def _fresh_non_mls_ids(txn: str, ids: list[int], since: datetime) -> set[int]:
+    """Ids that became publicly visible at or after ``since``."""
+    if not ids:
+        return set()
+    if txn == "precon":
+        # published_at is the public go-live signal for precon projects.
+        return set(
+            PreComProperty.objects.filter(
+                id__in=ids,
+                content__published_at__gte=since,
+            ).values_list("id", flat=True)
+        )
+    if txn == "assignment":
+        # reviewed_at is set when staff approve a submission for publication.
+        return set(
+            ListingSubmission.objects.filter(
+                id__in=ids,
+                reviewed_at__gte=since,
+            ).values_list("id", flat=True)
+        )
+    return set()
+
+
+def _filter_new_non_mls(txn: str, results: list[dict], since: datetime) -> list[dict]:
+    ids: list[int] = []
+    for row in results:
+        raw = row.get("id")
+        try:
+            ids.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    fresh = _fresh_non_mls_ids(txn, ids, since)
+    return [row for row in results if row.get("id") in fresh]
 
 
 def find_new_matches(search: SavedSearch, since: datetime) -> list[dict]:
@@ -85,14 +136,6 @@ def find_new_matches(search: SavedSearch, since: datetime) -> list[dict]:
 
     filters = search.filters_json or {}
     txn = str(filters.get("transaction_type") or "").strip().lower()
-    # Precon / assignment inventory is not wired into ListingFirstSeen alerts yet.
-    if txn in {"precon", "assignment"}:
-        logger.info(
-            "saved-search %s skipped: transaction_type=%s alerts not supported yet",
-            search.pk,
-            txn,
-        )
-        return []
 
     request = RequestFactory().get("/api/mls/properties/filter/", data=replay_params(filters, since))
     request.user = search.user
@@ -103,6 +146,10 @@ def find_new_matches(search: SavedSearch, since: datetime) -> list[dict]:
         logger.warning("saved-search %s replay returned %s", search.pk, response.status_code)
         return []
     results = response.data.get("results") or []
+
+    if txn in NON_MLS_TRANSACTION_TYPES:
+        return _filter_new_non_mls(txn, results, since)
+
     keys = [row.get("listing_key") for row in results if row.get("listing_key")]
     fresh = set(
         ListingFirstSeen.objects.filter(listing_key__in=keys, first_seen_at__gte=since).values_list(
@@ -112,10 +159,41 @@ def find_new_matches(search: SavedSearch, since: datetime) -> list[dict]:
     return [row for row in results if row.get("listing_key") in fresh]
 
 
+def _match_link(row: dict, site: str) -> str:
+    detail = (row.get("detail_path") or "").strip().lstrip("/")
+    if detail:
+        return urljoin(site, detail)
+    kind = (row.get("inventory_kind") or "mls").strip().lower()
+    if kind == "precon":
+        slug = row.get("slug") or row.get("id")
+        return urljoin(site, f"preconstruction/{slug}")
+    if kind == "assignment":
+        return urljoin(site, f"assignments/{row.get('id')}")
+    return urljoin(site, f"property/{row.get('listing_key')}")
+
+
+def _match_label(row: dict) -> str:
+    return (
+        row.get("unparsed_address")
+        or row.get("title")
+        or row.get("project_name")
+        or row.get("city")
+        or row.get("listing_key")
+        or f"#{row.get('id')}"
+    )
+
+
 def compose_alert(search: SavedSearch, matches: list[dict]) -> tuple[str, str]:
     site = DEFAULT_INTERNAL_SITE_URL.rstrip("/") + "/"
     count = len(matches)
-    subject = f'{count} new home{"s" if count != 1 else ""} for "{search.name}"'
+    kind = inventory_kind_from_filters(search.filters_json)
+    noun = {
+        "precon": "preconstruction project",
+        "assignment": "assignment",
+        "mls": "home",
+    }.get(kind, "listing")
+    plural = f"{noun}s" if count != 1 else noun
+    subject = f'{count} new {plural} for "{search.name}"'
     lines = [
         f"Hi {getattr(search.user, 'full_name', '') or 'there'},",
         "",
@@ -128,8 +206,8 @@ def compose_alert(search: SavedSearch, matches: list[dict]) -> tuple[str, str]:
             price_text = f"${float(price):,.0f}" if price not in (None, "") else "Price on request"
         except (TypeError, ValueError):
             price_text = "Price on request"
-        address = row.get("unparsed_address") or row.get("city") or row.get("listing_key")
-        link = urljoin(site, f"property/{row.get('listing_key')}")
+        address = _match_label(row)
+        link = _match_link(row, site)
         lines.append(f"- {address} | {price_text} | {link}")
     if count > MAX_LISTINGS_PER_EMAIL:
         lines.append(f"...and {count - MAX_LISTINGS_PER_EMAIL} more.")
