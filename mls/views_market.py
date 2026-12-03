@@ -177,11 +177,21 @@ class PropertyFacetsAPIView(APIView):
         auth=[],
     )
     def get(self, request):
-        from mls.services.unified_listings import empty_non_mls_facets, is_non_mls_transaction
+        from django.core.cache import cache
+
+        from mls.services.unified_listings import is_non_mls_transaction, non_mls_facets
 
         if is_non_mls_transaction(request.GET):
             txn = str(request.GET.get("transaction_type") or "").strip().lower()
-            return Response(empty_non_mls_facets(inventory_kind=txn))
+            # Describes the whole public inventory (not the current filters), so
+            # one short-lived cache entry per transaction type is enough.
+            return Response(
+                cache.get_or_set(
+                    f"non_mls_facets:v1:{txn}",
+                    lambda: non_mls_facets(inventory_kind=txn),
+                    300,
+                )
+            )
 
         allow_delisted = viewer_can_see_delisted(request.user)
         qs = Property.objects.all()
