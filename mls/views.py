@@ -78,6 +78,7 @@ from mls.services.query_helpers import (
     cities_match_q,
     delisted_status_q,
     home_type_q,
+    keyword_terms,
     price_field_for,
     _apply_common_filters as _qh_apply_common_filters,
     _apply_status_filters,
@@ -422,10 +423,12 @@ def _apply_common_filters(
     if params.get("year_built_min"):
         qs = qs.filter(year_built__gte=int(params.get("year_built_min")))
     if params.get("keywords"):
-        kw_q = Q()
-        for kw in _split_csv(params.get("keywords", "")):
-            kw_q |= Q(public_remarks__icontains=kw)
-        qs = qs.filter(kw_q)
+        terms = keyword_terms(params.get("keywords", ""))
+        if terms:
+            kw_q = Q()
+            for kw in terms:
+                kw_q |= Q(public_remarks__icontains=kw)
+            qs = qs.filter(kw_q)
     if params.get("has_photos") in ("true", "1", "True"):
         qs = qs.filter(photos_count__gt=0)
     if params.get("new_listings_days"):
@@ -663,12 +666,10 @@ def _apply_map_filters_to_queryset(qs, params, *, allow_delisted: bool = False):
     if params.get("has_photos") in ("true", "1", "True"):
         qs = qs.filter(photos_count__gt=0)
     if params.get("keywords"):
-        keywords = [
-            kw.strip() for kw in params.get("keywords", "").split(",") if kw.strip()
-        ]
-        if keywords:
+        terms = keyword_terms(params.get("keywords", ""))
+        if terms:
             kw_q = Q()
-            for kw in keywords:
+            for kw in terms:
                 kw_q |= Q(public_remarks__icontains=kw)
             qs = qs.filter(kw_q)
     if params.get("search"):

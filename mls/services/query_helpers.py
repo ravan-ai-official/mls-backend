@@ -149,6 +149,21 @@ def _split_csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+# One-character keywords match too broadly in ILIKE. No count cap: every
+# remaining term is applied, including past 30.
+MIN_KEYWORD_LENGTH = 2
+
+
+def keyword_terms(value: str) -> list[str]:
+    """Comma-separated keywords for a description ILIKE.
+
+    Blanks and terms shorter than ``MIN_KEYWORD_LENGTH`` are dropped.
+    ``%`` and ``_`` are left as the user typed them. ``__icontains`` escapes
+    both before they reach LIKE, so they match literally.
+    """
+    return [term for term in _split_csv(value or "") if len(term) >= MIN_KEYWORD_LENGTH]
+
+
 def city_match_q(city: str) -> Q:
     """A city and its neighbourhood-qualified variants.
 
@@ -550,18 +565,20 @@ def _apply_common_filters(
         days = int(params.get("sold_within_days"))
         qs = qs.filter(close_date__gte=(timezone.localdate() - timedelta(days=days)))
     if params.get("keywords"):
-        kw_q = Q()
-        for kw in _split_csv(params.get("keywords", "")):
-            kw_q |= (
-                Q(public_remarks__icontains=kw)
-                | Q(unparsed_address__icontains=kw)
-                | Q(appliances__icontains=kw)
-                | Q(parking_features__icontains=kw)
-                | Q(lot_features__icontains=kw)
-                | Q(interior_features__icontains=kw)
-                | Q(property_features__icontains=kw)
-            )
-        qs = qs.filter(kw_q)
+        terms = keyword_terms(params.get("keywords", ""))
+        if terms:
+            kw_q = Q()
+            for kw in terms:
+                kw_q |= (
+                    Q(public_remarks__icontains=kw)
+                    | Q(unparsed_address__icontains=kw)
+                    | Q(appliances__icontains=kw)
+                    | Q(parking_features__icontains=kw)
+                    | Q(lot_features__icontains=kw)
+                    | Q(interior_features__icontains=kw)
+                    | Q(property_features__icontains=kw)
+                )
+            qs = qs.filter(kw_q)
     if params.get("has_photos") in ("true", "1", "True"):
         qs = qs.filter(photos_count__gt=0)
     if params.get("new_listings_days"):
@@ -993,12 +1010,10 @@ def _apply_map_filters_to_queryset(qs, params, *, allow_delisted: bool = False):
     if params.get("has_photos") in ("true", "1", "True"):
         qs = qs.filter(photos_count__gt=0)
     if params.get("keywords"):
-        keywords = [
-            kw.strip() for kw in params.get("keywords", "").split(",") if kw.strip()
-        ]
-        if keywords:
+        terms = keyword_terms(params.get("keywords", ""))
+        if terms:
             kw_q = Q()
-            for kw in keywords:
+            for kw in terms:
                 kw_q |= Q(public_remarks__icontains=kw)
             qs = qs.filter(kw_q)
     if params.get("search"):
