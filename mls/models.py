@@ -1470,6 +1470,25 @@ class PreComProperty(models.Model):
         blank=True,
     )
 
+    # Denormalized search columns. They are derived from the admin "Project
+    # details" (ContentMeta) and taxonomies by
+    # mls.services.precon_search_index.sync_precon_search_fields and must not
+    # be edited by hand. They let /properties/filter/ use plain column filters.
+    city = models.CharField(max_length=120, blank=True, db_index=True)
+    neighbourhood = models.CharField(max_length=160, blank=True)
+    # Canonical comma-delimited keys, e.g. ",detached,townhouse,".
+    home_types = models.CharField(max_length=80, blank=True)
+    occupancy_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    ownership_type = models.CharField(max_length=80, blank=True)
+    stories = models.PositiveSmallIntegerField(null=True, blank=True)
+    basement = models.CharField(max_length=80, blank=True)
+    maintenance_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # `bedrooms`, `bathrooms` and `area` hold the minimum of a range; these hold the maximum.
+    bedrooms_max = models.PositiveIntegerField(null=True, blank=True)
+    bathrooms_max = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True)
+    area_max = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    search_text = models.TextField(blank=True)
+
     updated_at = models.DateTimeField(auto_now=True)
 
 

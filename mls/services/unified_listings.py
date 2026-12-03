@@ -7,22 +7,124 @@ rows are normalized into a shared card DTO for the listings UI.
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 from django.core.paginator import Paginator
-from django.db.models import F, Q
+from django.db.models import Count, F, Max, Min, Q
+from django.db.models.functions import ExtractYear
 
 from mls.models import Content, ListingSubmission, ListingSubmissionMedia, PreComProperty
+from mls.services.query_helpers import keyword_terms
 from mls.serializers_precon import _featured_image_url
 
 
 NON_MLS_TRANSACTION_TYPES = frozenset({"precon", "assignment"})
+SUPPORTED_HOME_TYPES = frozenset({"detached", "semi", "townhouse", "condo"})
 
 
 def is_non_mls_transaction(params: Mapping[str, Any] | None) -> bool:
     txn = str((params or {}).get("transaction_type") or "").strip().lower()
     return txn in NON_MLS_TRANSACTION_TYPES
+
+
+def _parse_home_types(params: Mapping[str, Any] | None) -> list[str]:
+    """Parse repeatable or CSV ``home_type`` values into canonical HomeAtlas keys."""
+    if not params:
+        return []
+    raw_values = (
+        params.getlist("home_type")
+        if hasattr(params, "getlist")
+        else [params.get("home_type", "")]
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        for item in str(raw or "").split(","):
+            key = item.strip().lower()
+            if key in SUPPORTED_HOME_TYPES and key not in seen:
+                seen.add(key)
+                out.append(key)
+    return out
+
+
+def _precon_home_type_q(home_types: list[str]) -> Q:
+    """OR'd match on ``PreComProperty.home_types`` (e.g. ``,detached,condo,``).
+
+    The column is derived from the admin property-type taxonomy and the
+    "Property types" project detail, so a project tagged with both Detached and
+    Semi-Detached matches ``detached`` and ``semi``.
+    """
+    combined = Q()
+    for ht in home_types:
+        if ht in SUPPORTED_HOME_TYPES:
+            combined |= Q(home_types__contains=f",{ht},")
+    return combined if combined else Q(pk__in=[])
+
+
+def _ownership_q(field: str, raw: str) -> Q:
+    """Match free-text ownership ("Condo / Strata", "Condo/Strata", "Freehold").
+
+    Spacing and slashes are ignored, and any condo-ish spelling matches any
+    other, because the assignment form and the MLS feed spell it differently.
+    """
+    combined = Q()
+    for item in [part.strip() for part in (raw or "").split(",") if part.strip()]:
+        compact = re.sub(r"[\s/_-]+", "", item.lower())
+        if compact.startswith("condo"):
+            combined |= Q(**{f"{field}__icontains": "condo"})
+        elif compact.startswith("free"):
+            combined |= Q(**{f"{field}__icontains": "freehold"})
+        elif compact.startswith("lease"):
+            combined |= Q(**{f"{field}__icontains": "leasehold"})
+        else:
+            combined |= Q(**{f"{field}__icontains": item})
+    return combined
+
+
+def _has_value_q(field: str) -> Q:
+    """True when a free-text amenity field says something other than none/no."""
+    return (
+        Q(**{f"{field}__isnull": False})
+        & ~Q(**{field: ""})
+        & ~Q(**{f"{field}__iexact": "none"})
+        & ~Q(**{f"{field}__iexact": "no"})
+    )
+
+
+def _basement_q(raw: str) -> Q:
+    combined = Q()
+    for item in [part.strip().lower() for part in (raw or "").split(",") if part.strip()]:
+        if item in {"yes", "any", "true", "1"}:
+            combined |= _has_value_q("basement") & ~Q(basement__icontains="no basement")
+        elif item == "finished":
+            combined |= Q(basement__icontains="finished") & ~Q(basement__icontains="unfinished")
+        elif item == "unfinished":
+            combined |= Q(basement__icontains="unfinished")
+        elif item in {"none", "no"}:
+            combined |= Q(basement="") | Q(basement__iexact="none") | Q(basement__icontains="no basement")
+        else:
+            combined |= Q(basement__icontains=item)
+    return combined
+
+
+def _assignment_home_type_q(home_types: list[str]) -> Q | None:
+    """OR'd ``ListingSubmission.property_type`` filter for assignment listings."""
+    combined: Q | None = None
+    for ht in home_types:
+        if ht == "detached":
+            q = Q(property_type__icontains="detached") & ~Q(property_type__icontains="semi")
+        elif ht == "semi":
+            q = Q(property_type__icontains="semi")
+        elif ht == "townhouse":
+            q = Q(property_type__icontains="town") | Q(property_type__icontains="row")
+        elif ht == "condo":
+            q = Q(property_type__icontains="condo") | Q(property_type__icontains="apartment")
+        else:
+            continue
+        combined = q if combined is None else (combined | q)
+    return combined
 
 
 def _to_float(value) -> float | None:
@@ -185,25 +287,40 @@ def filter_precon_queryset(params: Mapping[str, Any]):
         qs = qs.filter(developer_name__icontains=developer)
 
     cities = parse_cities_param(params.get("cities") or params.get("city")) or []
-    place = (params.get("city") or params.get("search") or params.get("keywords") or "").strip()
-    if not cities and place and place.lower() not in {"null", "undefined"}:
-        cities = [place]
+    cities = [c for c in cities if c.lower() not in {"null", "undefined"}]
     if cities:
-        place_q = Q()
+        city_q = Q()
         for city in cities:
-            place_q |= (
-                Q(address__icontains=city)
-                | Q(content__title__icontains=city)
-                | Q(developer_name__icontains=city)
-            )
-        qs = qs.filter(place_q)
+            city_q |= Q(city__iexact=city) | Q(address__icontains=city)
+        qs = qs.filter(city_q)
 
+    neighbourhood = (params.get("neighbourhood") or params.get("neighborhood") or "").strip()
+    if neighbourhood:
+        qs = qs.filter(neighbourhood__icontains=neighbourhood)
+
+    # Free text (search bar / advanced keywords): matches project facts, never
+    # treated as a city name.
+    text_terms = keyword_terms(params.get("keywords") or "")
+    search = (params.get("search") or "").strip()
+    if search and search.lower() not in {"null", "undefined"}:
+        text_terms.append(search)
+    for term in text_terms:
+        qs = qs.filter(
+            Q(content__title__icontains=term)
+            | Q(address__icontains=term)
+            | Q(developer_name__icontains=term)
+            | Q(city__icontains=term)
+            | Q(neighbourhood__icontains=term)
+            | Q(search_text__icontains=term)
+        )
+
+    # Beds/baths/area are ranges on a project (min column + *_max column).
     beds_min = _to_int(params.get("beds_min") or params.get("bedrooms"))
     if beds_min is not None:
-        qs = qs.filter(bedrooms__gte=beds_min)
+        qs = qs.filter(Q(bedrooms_max__gte=beds_min) | Q(bedrooms_max__isnull=True, bedrooms__gte=beds_min))
     baths_min = _to_decimal(params.get("baths_min") or params.get("bathrooms"))
     if baths_min is not None:
-        qs = qs.filter(bathrooms__gte=baths_min)
+        qs = qs.filter(Q(bathrooms_max__gte=baths_min) | Q(bathrooms_max__isnull=True, bathrooms__gte=baths_min))
 
     price_min = _to_decimal(params.get("price_min"))
     if price_min is not None:
@@ -214,10 +331,56 @@ def filter_precon_queryset(params: Mapping[str, Any]):
 
     area_min = _to_decimal(params.get("building_area_min") or params.get("sqft_min"))
     if area_min is not None:
-        qs = qs.filter(area__gte=area_min)
+        qs = qs.filter(Q(area_max__gte=area_min) | Q(area_max__isnull=True, area__gte=area_min))
     area_max = _to_decimal(params.get("building_area_max") or params.get("sqft_max"))
     if area_max is not None:
-        qs = qs.filter(area__lte=area_max)
+        qs = qs.filter(Q(area__lte=area_max) | Q(area__isnull=True, area_max__lte=area_max))
+
+    garages_min = _to_int(params.get("garages_min"))
+    if garages_min is not None:
+        qs = qs.filter(garages__gte=garages_min)
+
+    lot_min = _to_decimal(params.get("lot_size_min"))
+    if lot_min is not None:
+        qs = qs.filter(lot_size__gte=lot_min)
+    lot_max = _to_decimal(params.get("lot_size_max"))
+    if lot_max is not None:
+        qs = qs.filter(lot_size__lte=lot_max)
+
+    stories_min = _to_int(params.get("stories_min"))
+    if stories_min is not None:
+        qs = qs.filter(stories__gte=stories_min)
+    stories_max = _to_int(params.get("stories_max"))
+    if stories_max is not None:
+        qs = qs.filter(stories__lte=stories_max)
+
+    basement_raw = (params.get("basement") or "").strip()
+    if basement_raw:
+        basement_q = _basement_q(basement_raw)
+        if basement_q:
+            qs = qs.filter(basement_q)
+
+    fee_min = _to_decimal(params.get("association_fee_min") or params.get("maintenance_fee_min"))
+    if fee_min is not None:
+        qs = qs.filter(maintenance_fee__gte=fee_min)
+    fee_max = _to_decimal(params.get("association_fee_max") or params.get("maintenance_fee_max"))
+    if fee_max is not None:
+        qs = qs.filter(maintenance_fee__lte=fee_max)
+
+    occ_min = _to_int(params.get("occupancy_year_min"))
+    if occ_min is not None:
+        qs = qs.filter(occupancy_year__gte=occ_min)
+    occ_max = _to_int(params.get("occupancy_year_max"))
+    if occ_max is not None:
+        qs = qs.filter(occupancy_year__lte=occ_max)
+
+    ownership_q = _ownership_q("ownership_type", params.get("common_interest") or "")
+    if ownership_q:
+        qs = qs.filter(ownership_q)
+
+    home_types = _parse_home_types(params)
+    if home_types:
+        qs = qs.filter(_precon_home_type_q(home_types))
 
     # Optional map bounds — only rows with coordinates.
     if all(params.get(k) not in (None, "") for k in ("lat_min", "lat_max", "lng_min", "lng_max")):
@@ -294,9 +457,71 @@ def filter_assignment_queryset(params: Mapping[str, Any]):
     if baths_min is not None:
         qs = qs.filter(bathrooms__gte=baths_min)
 
-    property_type = (params.get("property_type") or params.get("property_type_group") or "").strip()
-    if property_type:
-        qs = qs.filter(property_type__icontains=property_type)
+    home_types = _parse_home_types(params)
+    if home_types:
+        ht_q = _assignment_home_type_q(home_types)
+        if ht_q is not None:
+            qs = qs.filter(ht_q)
+    else:
+        property_type = (params.get("property_type") or params.get("property_type_group") or "").strip()
+        if property_type:
+            qs = qs.filter(property_type__icontains=property_type)
+
+    sqft_min = _to_int(params.get("building_area_min") or params.get("sqft_min"))
+    if sqft_min is not None:
+        qs = qs.filter(interior_area_sqft__gte=sqft_min)
+    sqft_max = _to_int(params.get("building_area_max") or params.get("sqft_max"))
+    if sqft_max is not None:
+        qs = qs.filter(interior_area_sqft__lte=sqft_max)
+
+    stories_min = _to_int(params.get("stories_min"))
+    if stories_min is not None:
+        qs = qs.filter(storeys__gte=stories_min)
+    stories_max = _to_int(params.get("stories_max"))
+    if stories_max is not None:
+        qs = qs.filter(storeys__lte=stories_max)
+
+    fee_min = _to_decimal(params.get("maintenance_fee_min") or params.get("association_fee_min"))
+    if fee_min is not None:
+        qs = qs.filter(maintenance_fees__gte=fee_min)
+    fee_max = _to_decimal(params.get("maintenance_fee_max") or params.get("association_fee_max"))
+    if fee_max is not None:
+        qs = qs.filter(maintenance_fees__lte=fee_max)
+
+    ownership_q = _ownership_q("ownership_title", params.get("common_interest") or "")
+    if ownership_q:
+        qs = qs.filter(ownership_q)
+
+    occ_min = _to_int(params.get("occupancy_year_min"))
+    if occ_min is not None:
+        qs = qs.filter(occupancy_date__year__gte=occ_min)
+    occ_max = _to_int(params.get("occupancy_year_max"))
+    if occ_max is not None:
+        qs = qs.filter(occupancy_date__year__lte=occ_max)
+
+    builder = (params.get("builder_name") or "").strip()
+    if builder:
+        qs = qs.filter(builder_name__icontains=builder)
+
+    if str(params.get("has_parking") or "").strip().lower() in {"1", "true", "yes"}:
+        qs = qs.filter(_has_value_q("parking"))
+    if str(params.get("has_locker") or "").strip().lower() in {"1", "true", "yes"}:
+        qs = qs.filter(_has_value_q("locker"))
+
+    postal_raw = (params.get("postal_code") or "").strip()
+    if postal_raw:
+        postal_q = Q()
+        for raw_code in [part.strip() for part in postal_raw.split(",") if part.strip()]:
+            compact = raw_code.replace(" ", "").upper()
+            if not compact:
+                continue
+            if len(compact) >= 6:
+                spaced = f"{compact[:3]} {compact[3:6]}"
+                postal_q |= Q(postal_code__istartswith=compact) | Q(postal_code__istartswith=spaced)
+            else:
+                postal_q |= Q(postal_code__istartswith=compact)
+        if postal_q:
+            qs = qs.filter(postal_q)
 
     project = _to_int(params.get("precon_property"))
     if project is not None:
@@ -348,12 +573,206 @@ def empty_non_mls_facets(*, inventory_kind: str) -> dict:
     """Reduced facet payload so FE chips do not crash on non-MLS searches."""
     return {
         "inventory_kind": inventory_kind,
+        "total": 0,
+        "property_types": {},
+        "sales_stages": [],
+        "cities": [],
+        "neighbourhoods": [],
+        "developers": [],
+        "builders": [],
+        "occupancy_years": [],
+        "ownership_types": [],
+        "ranges": {},
+        "available_fields": [],
         "status": {},
         "status_group": {"active": 0, "sold": 0, "de-listed": 0},
         "property_sub_type": {},
         "price_buckets": [],
         "open_house": 0,
     }
+
+
+def _num(value) -> float | int | None:
+    if value is None:
+        return None
+    f = float(value)
+    return int(f) if f.is_integer() else f
+
+
+def _value_counts(qs, field: str) -> list[dict]:
+    """``[{value, count}]`` for a text column, skipping blanks, biggest first."""
+    rows = qs.order_by().values(field).annotate(count=Count("id")).order_by("-count", field)
+    return [
+        {"value": row[field], "count": row["count"]}
+        for row in rows
+        if row[field] not in (None, "")
+    ]
+
+
+def _range(qs, low_field: str, high_field: str | None = None) -> dict | None:
+    agg = qs.order_by().aggregate(lo=Min(low_field), hi=Max(high_field or low_field))
+    if agg["lo"] is None and agg["hi"] is None:
+        return None
+    lo, hi = agg["lo"], agg["hi"]
+    if lo is None:
+        lo = hi
+    if hi is None:
+        hi = lo
+    return {"min": _num(lo), "max": _num(hi)}
+
+
+def _merge_range(*ranges: dict | None) -> dict | None:
+    present = [r for r in ranges if r]
+    if not present:
+        return None
+    return {
+        "min": min(r["min"] for r in present),
+        "max": max(r["max"] for r in present),
+    }
+
+
+def _precon_facets(qs) -> dict:
+    types = qs.order_by().aggregate(
+        **{ht: Count("id", filter=Q(home_types__contains=f",{ht},")) for ht in sorted(SUPPORTED_HOME_TYPES)}
+    )
+    ranges = {
+        "price": _range(qs, "price"),
+        "bedrooms": _merge_range(_range(qs, "bedrooms"), _range(qs, "bedrooms_max")),
+        "bathrooms": _merge_range(_range(qs, "bathrooms"), _range(qs, "bathrooms_max")),
+        "area": _merge_range(_range(qs, "area"), _range(qs, "area_max")),
+        "lot_size": _range(qs, "lot_size"),
+        "stories": _range(qs, "stories"),
+        "maintenance_fee": _range(qs, "maintenance_fee"),
+    }
+    occupancy = [
+        {"value": row["occupancy_year"], "count": row["count"]}
+        for row in qs.order_by().filter(occupancy_year__isnull=False)
+        .values("occupancy_year").annotate(count=Count("id")).order_by("occupancy_year")
+    ]
+    stages = _value_counts(qs, "sales_stage")
+    cities = _value_counts(qs, "city")
+    ownership = _value_counts(qs, "ownership_type")
+    developers = _value_counts(qs, "developer_name")
+
+    available = {"keywords"}
+    if cities:
+        available.add("city")
+    if _value_counts(qs, "neighbourhood"):
+        available.add("neighbourhood")
+    if developers:
+        available.add("developer_name")
+    if stages:
+        available.add("sales_stage")
+    if occupancy:
+        available.update({"occupancy_year_min", "occupancy_year_max"})
+    if ownership:
+        available.add("common_interest")
+    if ranges["area"]:
+        available.update({"building_area_min", "building_area_max"})
+    if ranges["lot_size"]:
+        available.update({"lot_size_min", "lot_size_max"})
+    if qs.filter(garages__isnull=False).exists():
+        available.add("garages")
+    if ranges["stories"]:
+        available.update({"stories_min", "stories_max"})
+    if qs.exclude(basement="").exists():
+        available.add("basement")
+    if ranges["maintenance_fee"]:
+        available.update({"association_fee_min", "association_fee_max"})
+    return {
+        "property_types": types,
+        "sales_stages": stages,
+        "cities": cities,
+        "neighbourhoods": _value_counts(qs, "neighbourhood"),
+        "developers": developers,
+        "builders": [],
+        "occupancy_years": occupancy,
+        "ownership_types": ownership,
+        "ranges": ranges,
+        "available_fields": sorted(available),
+    }
+
+
+def _assignment_facets(qs) -> dict:
+    types = {
+        ht: qs.order_by().filter(_assignment_home_type_q([ht])).count()
+        for ht in sorted(SUPPORTED_HOME_TYPES)
+    }
+    ranges = {
+        "price": _range(qs, "asking_price"),
+        "bedrooms": _range(qs, "bedrooms"),
+        "bathrooms": _range(qs, "bathrooms"),
+        "area": _range(qs, "interior_area_sqft"),
+        "stories": _range(qs, "storeys"),
+        "maintenance_fee": _range(qs, "maintenance_fees"),
+    }
+    occupancy = [
+        {"value": row["year"], "count": row["count"]}
+        for row in qs.order_by().filter(occupancy_date__isnull=False)
+        .annotate(year=ExtractYear("occupancy_date"))
+        .values("year").annotate(count=Count("id")).order_by("year")
+    ]
+    cities = _value_counts(qs, "city")
+    builders = _value_counts(qs, "builder_name")
+    ownership = _value_counts(qs, "ownership_title")
+
+    available = {"keywords"}
+    if cities:
+        available.add("city")
+    if qs.exclude(postal_code="").exists():
+        available.add("postal_code")
+    if ranges["area"]:
+        available.update({"building_area_min", "building_area_max"})
+    if occupancy:
+        available.update({"occupancy_year_min", "occupancy_year_max"})
+    if builders:
+        available.add("builder_name")
+    if ownership:
+        available.add("common_interest")
+    if qs.filter(precon_property__isnull=False).exists():
+        available.add("precon_property")
+    if qs.filter(_has_value_q("parking")).exists():
+        available.add("has_parking")
+    if qs.filter(_has_value_q("locker")).exists():
+        available.add("has_locker")
+    if ranges["stories"]:
+        available.update({"stories_min", "stories_max"})
+    if ranges["maintenance_fee"]:
+        available.update({"association_fee_min", "association_fee_max"})
+    return {
+        "property_types": types,
+        "sales_stages": [],
+        "cities": cities,
+        "neighbourhoods": [],
+        "developers": [],
+        "builders": builders,
+        "occupancy_years": occupancy,
+        "ownership_types": ownership,
+        "ranges": ranges,
+        "available_fields": sorted(available),
+    }
+
+
+def non_mls_facets(*, inventory_kind: str) -> dict:
+    """Facets for the whole public precon / assignment inventory.
+
+    Drives the dynamic filter UI: option lists come from real data, ``ranges``
+    bound sliders and steppers, and ``available_fields`` lists the schema filter
+    ids that have at least one populated row (the FE hides the rest).
+    Legacy MLS facet keys are kept (empty) so older clients do not break.
+    """
+    txn = (inventory_kind or "").strip().lower()
+    payload = empty_non_mls_facets(inventory_kind=txn)
+    if txn == "precon":
+        qs = filter_precon_queryset({}).order_by()
+        payload.update(_precon_facets(qs))
+    elif txn == "assignment":
+        qs = filter_assignment_queryset({}).order_by()
+        payload.update(_assignment_facets(qs))
+    else:
+        return payload
+    payload["total"] = qs.count()
+    return payload
 
 
 def empty_non_mls_map_aggregates(*, inventory_kind: str, message: str = "") -> dict:

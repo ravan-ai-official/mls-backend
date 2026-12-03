@@ -209,6 +209,18 @@ TRANSACTION_OPTIONS = [
     {"value": "assignment", "label": "Assignments", "params": {"transaction_type": "assignment"}},
 ]
 
+# Level 2: HomeAtlas individual property types (multi-select via `home_type`).
+# Preserves Detached, Semi-Detached, Townhome, and Condo as separate choices
+# rather than collapsing the first three into Realtor.ca's "Residential".
+HOME_TYPE_OPTIONS = [
+    {"value": "detached", "label": "Detached", "realtor_group": "residential"},
+    {"value": "semi", "label": "Semi-Detached", "realtor_group": "residential"},
+    {"value": "townhouse", "label": "Townhome", "realtor_group": "residential"},
+    {"value": "condo", "label": "Condo", "realtor_group": "condo"},
+]
+
+SUPPORTED_HOME_TYPE_VALUES = [opt["value"] for opt in HOME_TYPE_OPTIONS]
+
 _MLS_ONLY_SHEET_FIELDS = [
     "property_type_group",
     "lot_size_min",
@@ -228,6 +240,139 @@ _MLS_ONLY_SHEET_FIELDS = [
     "open_house_only",
     "sold_within_days",
 ]
+
+# Two-level filter configuration (Transaction Type -> Property Type intersection).
+# Every field listed here maps to a real backend-supported filter on Property,
+# PreComProperty, or ListingSubmission.
+_SALE_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
+    "detached": [
+        "garages",
+        "stories_min",
+        "stories_max",
+        "basement",
+        "lot_size_min",
+        "lot_size_max",
+    ],
+    "semi": [
+        "garages",
+        "stories_min",
+        "stories_max",
+        "basement",
+        "lot_size_min",
+        "lot_size_max",
+    ],
+    "townhouse": [
+        "garages",
+        "stories_min",
+        "stories_max",
+        "basement",
+        "lot_size_min",
+        "lot_size_max",
+        "association_fee_min",
+        "association_fee_max",
+    ],
+    "condo": [
+        "garages",
+        "association_fee_min",
+        "association_fee_max",
+    ],
+}
+
+_RENT_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
+    "detached": [
+        "garages",
+        "stories_min",
+        "stories_max",
+        "basement",
+    ],
+    "semi": [
+        "garages",
+        "stories_min",
+        "stories_max",
+        "basement",
+    ],
+    "townhouse": [
+        "garages",
+        "stories_min",
+        "stories_max",
+        "basement",
+        "association_fee_min",
+        "association_fee_max",
+    ],
+    "condo": [
+        "garages",
+        "association_fee_min",
+        "association_fee_max",
+    ],
+}
+
+_PRECON_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
+    "detached": [
+        "garages",
+        "lot_size_min",
+        "lot_size_max",
+        "stories_min",
+        "stories_max",
+        "basement",
+    ],
+    "semi": [
+        "garages",
+        "lot_size_min",
+        "lot_size_max",
+        "stories_min",
+        "stories_max",
+        "basement",
+    ],
+    "townhouse": [
+        "garages",
+        "lot_size_min",
+        "lot_size_max",
+        "stories_min",
+        "stories_max",
+        "basement",
+        "association_fee_min",
+        "association_fee_max",
+    ],
+    "condo": ["garages", "association_fee_min", "association_fee_max"],
+}
+
+_ASSIGNMENT_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
+    "detached": ["stories_min", "stories_max"],
+    "semi": ["stories_min", "stories_max"],
+    "townhouse": [
+        "stories_min",
+        "stories_max",
+        "association_fee_min",
+        "association_fee_max",
+    ],
+    "condo": ["association_fee_min", "association_fee_max"],
+}
+
+# Mirrors the public assignment form (components/sell/form.ts).
+ASSIGNMENT_PROPERTY_TYPES = [
+    "Detached home",
+    "Semi-detached home",
+    "Townhouse",
+    "Condo apartment",
+    "Condo townhouse",
+    "Multiplex",
+    "Vacant land",
+    "Commercial",
+    "Other",
+]
+ASSIGNMENT_OWNERSHIP_TITLES = ["Freehold", "Condo / Strata", "Leasehold", "Other"]
+
+_PRECON_OWNERSHIP_TITLES = ["Freehold", "Condo", "Leasehold"]
+
+_BASEMENT_OPTIONS = [
+    {"value": None, "label": "Any"},
+    {"value": "yes", "label": "Has basement"},
+    {"value": "finished", "label": "Finished"},
+    {"value": "unfinished", "label": "Unfinished"},
+    {"value": "none", "label": "No basement"},
+]
+
+_OCCUPANCY_YEARS = list(range(2025, 2034))
 
 _SALES_STAGE_OPTIONS = [
     {"value": None, "label": "Any"},
@@ -267,8 +412,9 @@ def _price_options(steps: list[int], *, prefix: str = "$") -> list[dict[str, Any
 def get_search_filters_schema() -> dict[str, Any]:
     """Payload for FE to render primary bar + Filters panel (no status tabs)."""
     return {
-        "version": 2,
+        "version": 4,
         "reference": "https://www.realtor.ca/map",
+        "property_types": HOME_TYPE_OPTIONS,
         "ui": {
             "keep_existing_layout": True,
             "eliminate_tabs": True,
@@ -276,15 +422,15 @@ def get_search_filters_schema() -> dict[str, Any]:
                 "Keep the current search layout. Only remove Buy/Rent tabs and "
                 "the secondary For Sale / For Lease / Sold (etc.) tab strip on "
                 "the listings/map search UI. Do NOT hide homepage Explore by "
-                "Property Type. Replace search tabs with dropdowns: Transaction "
-                "Type, Min Price, Max Price, Beds, Baths. Put remaining filters "
-                "in the existing Filters sheet; sheet fields change by "
-                "transaction_type (sale|rent|sold|precon|assignment). "
+                "Property Type. Two-level categorization: Level 1 Transaction "
+                "Type (sale|rent|sold|precon|assignment) -> Level 2 multi-select "
+                "Property Type (home_type: detached|semi|townhouse|condo). "
                 "precon queries PreComProperty; assignment queries approved "
-                "assignment submissions. Drive the sheet from "
-                "sheet_visibility_by_transaction. Save Search persists "
-                "transaction_type (including precon/assignment) in "
-                "filters_json; alerts replay the same filter endpoint."
+                "assignment submissions. Compute visible sheet filters as "
+                "common_filters U Intersection(property_type_filters[t]) for "
+                "selected home_type values (or common_filters alone when none "
+                "selected). Save Search persists transaction_type (including "
+                "precon/assignment) and home_type in filters_json."
             ),
             "remove": [
                 "Buy tab (listings search only)",
@@ -306,6 +452,7 @@ def get_search_filters_schema() -> dict[str, Any]:
             ),
             "primary_controls": [
                 "transaction_type (dropdown)",
+                "home_type (multi-select dropdown)",
                 "price_min (dropdown)",
                 "price_max (dropdown)",
                 "bedrooms (dropdown)",
@@ -315,6 +462,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                 "param": "home_type",
                 "multi_select": True,
                 "encoding": "repeatable_or_csv",
+                "options": HOME_TYPE_OPTIONS,
             },
         },
         "primary_bar": [
@@ -331,6 +479,14 @@ def get_search_filters_schema() -> dict[str, Any]:
                 "label": "Transaction Type",
                 "options": TRANSACTION_OPTIONS,
                 "default": "sale",
+            },
+            {
+                "id": "home_type",
+                "type": "multi_select",
+                "param": "home_type",
+                "label": "Property Type",
+                "options": HOME_TYPE_OPTIONS,
+                "default": [],
             },
             {
                 "id": "price_min",
@@ -382,6 +538,8 @@ def get_search_filters_schema() -> dict[str, Any]:
             "sale": {
                 "show": [
                     "property_type_group",
+                    "city",
+                    "postal_code",
                     "building_area_min",
                     "building_area_max",
                     "lot_size_min",
@@ -390,6 +548,8 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "structure_type",
                     "stories_min",
                     "stories_max",
+                    "garages",
+                    "basement",
                     "common_interest",
                     "association_fee_min",
                     "association_fee_max",
@@ -402,19 +562,41 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "keywords",
                 ],
                 "hide": ["sold_within_days", "sales_stage", "developer_name", "precon_property"],
+                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "common_filters": [
+                    "city",
+                    "postal_code",
+                    "building_area_min",
+                    "building_area_max",
+                    "year_built_min",
+                    "year_built_max",
+                    "listed_since",
+                    "common_interest",
+                    "tax_min",
+                    "tax_max",
+                    "events",
+                    "open_house_only",
+                    "keywords",
+                ],
+                "property_type_filters": _SALE_PROPERTY_TYPE_FILTERS,
                 "price_options": "price_sale",
                 "price_label": "Price",
+                "property_type_applicable": True,
                 "inventory_kind": "mls",
             },
             "rent": {
                 "show": [
                     "property_type_group",
+                    "city",
+                    "postal_code",
                     "building_area_min",
                     "building_area_max",
                     "listed_since",
                     "structure_type",
                     "stories_min",
                     "stories_max",
+                    "garages",
+                    "basement",
                     "common_interest",
                     "association_fee_min",
                     "association_fee_max",
@@ -434,14 +616,32 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "developer_name",
                     "precon_property",
                 ],
+                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "common_filters": [
+                    "city",
+                    "postal_code",
+                    "building_area_min",
+                    "building_area_max",
+                    "year_built_min",
+                    "year_built_max",
+                    "listed_since",
+                    "common_interest",
+                    "events",
+                    "open_house_only",
+                    "keywords",
+                ],
+                "property_type_filters": _RENT_PROPERTY_TYPE_FILTERS,
                 "price_options": "price_rent",
                 "price_label": "Rent",
+                "property_type_applicable": True,
                 "inventory_kind": "mls",
             },
             "sold": {
                 "show": [
                     "sold_within_days",
                     "property_type_group",
+                    "city",
+                    "postal_code",
                     "building_area_min",
                     "building_area_max",
                     "lot_size_min",
@@ -449,7 +649,11 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "structure_type",
                     "stories_min",
                     "stories_max",
+                    "garages",
+                    "basement",
                     "common_interest",
+                    "association_fee_min",
+                    "association_fee_max",
                     "tax_min",
                     "tax_max",
                     "year_built_min",
@@ -457,26 +661,102 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "keywords",
                 ],
                 "hide": ["events", "open_house_only", "listed_since", "sales_stage", "developer_name", "precon_property"],
+                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "common_filters": [
+                    "sold_within_days",
+                    "city",
+                    "postal_code",
+                    "building_area_min",
+                    "building_area_max",
+                    "year_built_min",
+                    "year_built_max",
+                    "common_interest",
+                    "tax_min",
+                    "tax_max",
+                    "keywords",
+                ],
+                "property_type_filters": _SALE_PROPERTY_TYPE_FILTERS,
                 "price_options": "price_sale",
                 "price_label": "Sold Price",
+                "property_type_applicable": True,
                 "inventory_kind": "mls",
             },
             "precon": {
                 "show": [
+                    "city",
+                    "neighbourhood",
+                    "building_area_min",
+                    "building_area_max",
+                    "garages",
+                    "lot_size_min",
+                    "lot_size_max",
+                    "stories_min",
+                    "stories_max",
+                    "basement",
+                    "association_fee_min",
+                    "association_fee_max",
+                    "sales_stage",
+                    "developer_name",
+                    "occupancy_year_min",
+                    "occupancy_year_max",
+                    "common_interest",
+                    "keywords",
+                ],
+                "hide": [
+                    *[
+                        f
+                        for f in _MLS_ONLY_SHEET_FIELDS
+                        if f
+                        not in {
+                            "lot_size_min",
+                            "lot_size_max",
+                            "stories_min",
+                            "stories_max",
+                            "common_interest",
+                            "association_fee_min",
+                            "association_fee_max",
+                        }
+                    ],
+                    "precon_property",
+                    "builder_name",
+                    "has_parking",
+                    "has_locker",
+                ],
+                "property_type_applicable": True,
+                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "common_filters": [
+                    "city",
+                    "neighbourhood",
                     "building_area_min",
                     "building_area_max",
                     "sales_stage",
                     "developer_name",
+                    "occupancy_year_min",
+                    "occupancy_year_max",
+                    "common_interest",
                     "keywords",
                 ],
-                "hide": [*_MLS_ONLY_SHEET_FIELDS, "precon_property"],
+                "property_type_filters": _PRECON_PROPERTY_TYPE_FILTERS,
                 "price_options": "price_sale",
                 "price_label": "Price",
                 "inventory_kind": "precon",
             },
             "assignment": {
                 "show": [
-                    "property_type_group",
+                    "city",
+                    "postal_code",
+                    "building_area_min",
+                    "building_area_max",
+                    "stories_min",
+                    "stories_max",
+                    "common_interest",
+                    "association_fee_min",
+                    "association_fee_max",
+                    "occupancy_year_min",
+                    "occupancy_year_max",
+                    "builder_name",
+                    "has_parking",
+                    "has_locker",
                     "precon_property",
                     "keywords",
                 ],
@@ -484,13 +764,38 @@ def get_search_filters_schema() -> dict[str, Any]:
                     *[
                         f
                         for f in _MLS_ONLY_SHEET_FIELDS
-                        if f != "property_type_group"
+                        if f
+                        not in {
+                            "stories_min",
+                            "stories_max",
+                            "common_interest",
+                            "association_fee_min",
+                            "association_fee_max",
+                        }
                     ],
-                    "building_area_min",
-                    "building_area_max",
                     "sales_stage",
                     "developer_name",
+                    "neighbourhood",
+                    "garages",
+                    "basement",
                 ],
+                "property_type_applicable": True,
+                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "common_filters": [
+                    "city",
+                    "postal_code",
+                    "building_area_min",
+                    "building_area_max",
+                    "occupancy_year_min",
+                    "occupancy_year_max",
+                    "builder_name",
+                    "common_interest",
+                    "precon_property",
+                    "has_parking",
+                    "has_locker",
+                    "keywords",
+                ],
+                "property_type_filters": _ASSIGNMENT_PROPERTY_TYPE_FILTERS,
                 "price_options": "price_sale",
                 "price_label": "Asking Price",
                 "inventory_kind": "assignment",
@@ -751,6 +1056,64 @@ def get_search_filters_schema() -> dict[str, Any]:
                             "placeholder": "Linked preconstruction project id",
                             "visible_when": {"transaction_type": "assignment"},
                         },
+                        {
+                            "id": "neighbourhood",
+                            "type": "text",
+                            "param": "neighbourhood",
+                            "label": "Neighbourhood",
+                            "placeholder": "Neighbourhood",
+                            "visible_when": {"transaction_type": "precon"},
+                        },
+                        {
+                            "id": "occupancy_year_min",
+                            "type": "select",
+                            "param": "occupancy_year_min",
+                            "label": "Occupancy From",
+                            "options": [{"value": None, "label": "Any"}]
+                            + [{"value": n, "label": str(n)} for n in _OCCUPANCY_YEARS],
+                            "visible_when": {"transaction_type": ["precon", "assignment"]},
+                        },
+                        {
+                            "id": "occupancy_year_max",
+                            "type": "select",
+                            "param": "occupancy_year_max",
+                            "label": "Occupancy To",
+                            "options": [{"value": None, "label": "Any"}]
+                            + [{"value": n, "label": str(n)} for n in _OCCUPANCY_YEARS],
+                            "visible_when": {"transaction_type": ["precon", "assignment"]},
+                        },
+                        {
+                            "id": "builder_name",
+                            "type": "text",
+                            "param": "builder_name",
+                            "label": "Builder",
+                            "placeholder": "Builder name",
+                            "visible_when": {"transaction_type": "assignment"},
+                        },
+                        {
+                            "id": "has_parking",
+                            "type": "checkbox",
+                            "param": "has_parking",
+                            "label": "Parking included",
+                            "true_value": "1",
+                            "visible_when": {"transaction_type": "assignment"},
+                        },
+                        {
+                            "id": "has_locker",
+                            "type": "checkbox",
+                            "param": "has_locker",
+                            "label": "Locker included",
+                            "true_value": "1",
+                            "visible_when": {"transaction_type": "assignment"},
+                        },
+                        {
+                            "id": "basement",
+                            "type": "select",
+                            "param": "basement",
+                            "label": "Basement",
+                            "options": _BASEMENT_OPTIONS,
+                            "visible_when": {"transaction_type": "precon"},
+                        },
                     ],
                 },
             ],
@@ -762,6 +1125,17 @@ def get_search_filters_schema() -> dict[str, Any]:
         "option_sets": {
             "price_sale": _price_options(_SALE_PRICE_STEPS),
             "price_rent": _price_options(_RENT_PRICE_STEPS),
+            "assignment_property_types": [
+                {"value": v, "label": v} for v in ASSIGNMENT_PROPERTY_TYPES
+            ],
+            "assignment_ownership_titles": [
+                {"value": v, "label": v} for v in ASSIGNMENT_OWNERSHIP_TITLES
+            ],
+            "precon_ownership_titles": [
+                {"value": v, "label": v} for v in _PRECON_OWNERSHIP_TITLES
+            ],
+            "precon_basement": _BASEMENT_OPTIONS,
+            "occupancy_years": [{"value": n, "label": str(n)} for n in _OCCUPANCY_YEARS],
         },
         "sort": SORT_OPTIONS,
         "query_param_map": {
@@ -769,6 +1143,13 @@ def get_search_filters_schema() -> dict[str, Any]:
             "status_group": "active | sold (set automatically from MLS sale/sold)",
             "sales_stage": "coming_soon|vip_release|now_selling|sold_out (precon)",
             "developer_name": "text (precon)",
+            "neighbourhood": "text (precon)",
+            "builder_name": "text (assignment)",
+            "occupancy_year_min": "year (precon, assignment)",
+            "occupancy_year_max": "year (precon, assignment)",
+            "has_parking": "1 = parking included (assignment)",
+            "has_locker": "1 = locker included (assignment)",
+            "basement": "yes|finished|unfinished|none (precon)",
             "precon_property": "PreComProperty id (assignment)",
             "exclude_stage": "CSV of sales_stage to drop (precon; default sold_out)",
             "price_min": "number",
@@ -805,3 +1186,48 @@ def get_search_filters_schema() -> dict[str, Any]:
             "sort": "newest|price_asc|price_desc|…",
         },
     }
+
+
+def visible_fields_for(
+    transaction_type: str,
+    home_types: list[str] | tuple[str, ...] | None = None,
+    available_fields: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[str]:
+    """Compute visible advanced-sheet fields for ``(transaction_type, home_types)``.
+
+    Formula:
+    - 0 selected property types: ``common_filters`` only.
+    - 1 selected property type: ``common_filters U property_type_filters[t]``.
+    - 2+ selected property types: ``common_filters U Intersection(property_type_filters[t])``.
+
+    When ``available_fields`` (from ``/properties/facets/``) is given, fields
+    with no data are dropped, so an empty inventory never shows dead filters.
+    """
+    schema = get_search_filters_schema()
+    txn = (transaction_type or "sale").strip().lower()
+    vis = schema["sheet_visibility_by_transaction"].get(
+        txn, schema["sheet_visibility_by_transaction"]["sale"]
+    )
+    common: list[str] = list(vis.get("common_filters") or [])
+    prop_map: dict[str, list[str]] = vis.get("property_type_filters") or {}
+
+    selected = [
+        str(ht).strip().lower()
+        for ht in (home_types or [])
+        if str(ht).strip().lower() in prop_map
+    ]
+    if not selected:
+        fields = common
+    else:
+        intersected: set[str] = set(prop_map[selected[0]])
+        for ht in selected[1:]:
+            intersected &= set(prop_map[ht])
+
+        # Preserve deterministic order from the first selected type.
+        ordered_extra = [f for f in prop_map[selected[0]] if f in intersected and f not in common]
+        fields = common + ordered_extra
+
+    if available_fields is not None:
+        allowed = set(available_fields)
+        fields = [f for f in fields if f in allowed]
+    return fields
