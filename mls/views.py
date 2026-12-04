@@ -3418,12 +3418,17 @@ class NewlyListedPropertiesAPIView(APIView):
         page = paginator.get_page((offset // limit) + 1)
 
         serializer = PropertySerializer(page.object_list, many=True, context={'request': request})
+        # Some fresh DDF rows arrive without a listing office; fill those from
+        # AMPRE so "Today's new listings" cards always say who listed them.
+        from .services.listing_offices import fill_listing_brokerage
+
+        results = fill_listing_brokerage(list(serializer.data))
 
         payload = {
             "count": paginator.count,
             "next": offset + limit if page.has_next() else None,
             "previous": offset - limit if offset >= limit else None,
-            "results": serializer.data,
+            "results": results,
             **fallback_meta,
         }
         cache.set(cache_key, payload, LISTING_CACHE_TTL_SECONDS)

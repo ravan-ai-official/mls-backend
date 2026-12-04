@@ -74,26 +74,13 @@ def _cached(key: str, ttl: int, build):
 
 def _with_brokerage_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Add ``listing_brokerage`` (the listing office) to feed rows, so these
-    rails' cards can show it like every other listing card. One bulk lookup by
-    listing key; rows not in the local table keep ``None``. Returns new dicts so
-    cached payloads are never mutated."""
-    keys = [row.get("listing_key") for row in rows if row.get("listing_key")]
-    offices: dict[str, str] = {}
-    if keys:
-        for key, office in Property.objects.filter(listing_key__in=keys).values_list(
-            "listing_key", "list_office_name"
-        ):
-            name = (office or "").strip()
-            if name:
-                offices[key] = name
-    return [
-        {
-            **row,
-            "listing_brokerage": row.get("listing_brokerage")
-            or offices.get(row.get("listing_key") or ""),
-        }
-        for row in rows
-    ]
+    rails' cards can show it like every other listing card. Sold rows are
+    keyed by TRREB number and often aren't in the local catalogue, so this
+    falls back to AMPRE (cached). Returns new dicts so cached payloads are
+    never mutated."""
+    from mls.services.listing_offices import fill_listing_brokerage
+
+    return fill_listing_brokerage(rows)
 
 
 def _with_brokerage(payload: dict[str, Any]) -> dict[str, Any]:
