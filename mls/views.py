@@ -1088,6 +1088,17 @@ class PublicListingSubmissionListAPIView(APIView):
         if project is not None:
             queryset = queryset.filter(precon_property_id=project)
 
+        # Homepage "New assignments" rail: Studio pins first (by position),
+        # then the newest approved. Default order stays newest-first.
+        if (request.query_params.get("ordering") or "").strip().lower() == "featured":
+            queryset = queryset.order_by(
+                F("is_featured").desc(),
+                F("featured_order").asc(nulls_last=True),
+                F("reviewed_at").desc(nulls_last=True),
+                "-submitted_at",
+                "-id",
+            )
+
         page = max(1, _int_param(request, "page") or 1)
         page_size = min(max(1, _int_param(request, "page_size") or 12), self.MAX_PAGE_SIZE)
         total = queryset.count()

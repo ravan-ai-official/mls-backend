@@ -402,6 +402,38 @@ class StudioSubmissionDecisionAPIView(APIView):
         return Response(payload)
 
 
+class StudioSubmissionFeatureAPIView(APIView):
+    """PATCH {is_featured, featured_order}: pin an assignment to the homepage rail."""
+
+    permission_classes = [IsStaffUser]
+
+    def patch(self, request, pk):
+        submission = get_object_or_404(
+            _submission_queryset().filter(purpose=ListingSubmission.Purpose.ASSIGNMENT).exclude(status=Status.DRAFT),
+            pk=pk,
+        )
+        featured = bool(request.data.get("is_featured"))
+        raw_order = request.data.get("featured_order")
+        order = None
+        if featured and raw_order not in (None, ""):
+            try:
+                order = int(raw_order)
+            except (TypeError, ValueError):
+                order = -1
+            if order < 1 or order > 999:
+                return Response(
+                    {"featured_order": ["Use a whole number from 1 to 999, or leave blank."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        submission.is_featured = featured
+        submission.featured_order = order if featured else None
+        submission.save(update_fields=["is_featured", "featured_order", "updated_at"])
+        submission = _submission_queryset().get(pk=pk)
+        payload = StudioSubmissionDetailSerializer(submission).data
+        payload["allowed_decisions"] = sorted(ALLOWED_DECISIONS.get(submission.status, ()))
+        return Response(payload)
+
+
 class StudioSubmissionLinkAPIView(APIView):
     """PATCH {precon_property: id | null}: link an assignment to a project without a decision."""
 

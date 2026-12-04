@@ -55,6 +55,7 @@ from .views_studio import (
     StudioPreconListCreateAPIView,
     StudioSubmissionDecisionAPIView,
     StudioSubmissionDetailAPIView,
+    StudioSubmissionFeatureAPIView,
     StudioSubmissionLinkAPIView,
     StudioSubmissionListAPIView,
 )
@@ -125,6 +126,7 @@ urlpatterns = [
     path('studio/submissions/<int:pk>/', StudioSubmissionDetailAPIView.as_view(), name='studio-submission-detail'),
     path('studio/submissions/<int:pk>/decision/', StudioSubmissionDecisionAPIView.as_view(), name='studio-submission-decision'),
     path('studio/submissions/<int:pk>/precon/', StudioSubmissionLinkAPIView.as_view(), name='studio-submission-link'),
+    path('studio/submissions/<int:pk>/feature/', StudioSubmissionFeatureAPIView.as_view(), name='studio-submission-feature'),
     path('precon-properties/bulk-upload/', PreComPropertyBulkUploadAPIView.as_view(), name='precon-property-bulk-upload'),
     # Before <pk> so "deals" is not parsed as an integer id.
     path('precon-properties/deals/', PreComDealsAPIView.as_view(), name='precon-property-deals'),

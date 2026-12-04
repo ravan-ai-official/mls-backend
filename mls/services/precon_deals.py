@@ -101,13 +101,21 @@ def build_precon_deals(
     )
 
     params = request.query_params
-    has_search_history = _precon_has_search_history(params)
-    # Near-visitor cities: explicit history cities first, else IP.
-    cities = cities_for_request(request)
-    history_cities = _precon_explicit_cities(params)
+    # personalize=0 (homepage "New pre-construction projects"): Studio pins,
+    # then the newest published. No search-history or IP stages.
+    personalize = str(params.get("personalize", "1")).strip().lower() not in {"0", "false", "no"}
+    if personalize:
+        has_search_history = _precon_has_search_history(params)
+        # Near-visitor cities: explicit history cities first, else IP.
+        cities = cities_for_request(request)
+        history_cities = _precon_explicit_cities(params)
+    else:
+        has_search_history = False
+        cities = []
+        history_cities = []
 
     cache_key = (
-        f"precon-deals:v1:{limit}:{int(fill)}:"
+        f"precon-deals:v1:{limit}:{int(fill)}:{int(personalize)}:"
         f"{_cache_digest(params, has_search_history=has_search_history, cities=cities)}"
     )
     cached = cache.get(cache_key)
@@ -169,13 +177,14 @@ def build_precon_deals(
     # Echo cities used for personalization (history or IP), not an empty list
     # when IP alone drove the local stage.
     echoed = history_cities or cities
-    if not echoed:
-        ip_city = ip_city_from_request(request)
-        echoed = [ip_city] if ip_city else []
-    # Prefer canonical parse when the query had cities=.
-    parsed = parse_cities_param(params.get("cities") or params.get("city"))
-    if parsed:
-        echoed = parsed
+    if personalize:
+        if not echoed:
+            ip_city = ip_city_from_request(request)
+            echoed = [ip_city] if ip_city else []
+        # Prefer canonical parse when the query had cities=.
+        parsed = parse_cities_param(params.get("cities") or params.get("city"))
+        if parsed:
+            echoed = parsed
 
     payload = {
         "count": len(results),

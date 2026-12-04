@@ -727,7 +727,7 @@ class PublicListingSubmissionSerializer(serializers.ModelSerializer):
             # Assignment context that is safe to publish; the seller's purchase
             # price, deposit and assignment fee stay private to the reviewer.
             "project_name", "builder_name", "agreement_date", "occupancy_date", "media",
-            "precon_property", "published_at",
+            "precon_property", "published_at", "is_featured",
         ]
 
     published_at = serializers.DateTimeField(source="reviewed_at", read_only=True)

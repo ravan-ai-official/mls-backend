@@ -142,7 +142,7 @@ class StudioSubmissionListSerializer(serializers.ModelSerializer):
             "submitter_type_label", "address_line_1", "city", "project_name", "builder_name",
             "asking_price", "assignment_fee", "contact_name", "contact_email",
             "submitted_at", "reviewed_at", "precon_property", "precon_title",
-            "cover_url", "photo_count",
+            "cover_url", "photo_count", "is_featured", "featured_order",
         ]
 
     def _photos(self, obj):

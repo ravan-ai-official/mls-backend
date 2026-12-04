@@ -1613,6 +1613,10 @@ class ListingSubmission(models.Model):
     # Recorded when the owner submits for review (scope #18).
     submitted_ip = models.GenericIPAddressField(null=True, blank=True)
     submitted_user_agent = models.CharField(max_length=512, blank=True)
+    # Studio pin for the homepage "New assignments" rail: pinned rows lead
+    # (by featured_order, then newest), the newest approved fill the rest.
+    is_featured = models.BooleanField(default=False)
+    featured_order = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
