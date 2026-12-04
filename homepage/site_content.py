@@ -138,7 +138,7 @@ def _default_sections() -> list[dict]:
             "visible": True,
             "content": {
                 "items": [
-                    {"icon": "buy", "label": "Buy", "description": "Browse MLS® listings", "href": "/listings"},
+                    {"icon": "buy", "label": "Buy", "description": "Browse MLS® listings", "href": "/listings?transaction_type=sale"},
                     {"icon": "rent", "label": "Rent", "description": "Find rental homes", "href": "/listings?transaction_type=rent"},
                     {"icon": "precon", "label": "Preconstruction", "description": "Invest early", "href": "/listings?transaction_type=precon"},
                     {"icon": "sell", "label": "Sell", "description": "Request a home valuation", "href": "/sell"},
@@ -313,15 +313,15 @@ def _default_chrome() -> dict:
         "announcement": {
             "items": [
                 {"text": "New pre-construction projects released this week", "label": "View projects", "href": "/listings?transaction_type=precon"},
-                {"text": "MLS® listings updated daily across the GTA", "label": "", "href": ""},
+                {"text": "MLS® listings updated daily across the GTA", "label": "Browse homes", "href": "/listings?transaction_type=sale"},
                 {"text": "Track price movements in your neighbourhood", "label": "See trends", "href": "/market-trends"},
                 {"text": "Free, no-obligation home evaluation", "label": "Get your estimate", "href": "/home-evaluation"},
-                {"text": "VIP pre-construction access before public launch", "label": "", "href": ""},
+                {"text": "VIP pre-construction access before public launch", "label": "Get VIP access", "href": "/listings?transaction_type=precon"},
             ]
         },
         "nav": {
             "links": [
-                _link("Homes", "/listings"),
+                _link("Homes", "/listings?transaction_type=sale"),
                 _link("Preconstruction", "/listings?transaction_type=precon"),
                 _link("Assignments", "/listings?transaction_type=assignment"),
                 _link("Map Search", "/map-search"),
@@ -336,7 +336,7 @@ def _default_chrome() -> dict:
             "bannerEyebrow": "Still looking?",
             "bannerHeading": "Let our team find your perfect home.",
             "bannerLabel": "Browse all homes",
-            "bannerHref": "/listings",
+            "bannerHref": "/listings?transaction_type=sale",
             "blurb": "HomeAtlas is a real estate intelligence platform providing GTA home valuations and market data.",
             "socials": [
                 {"network": "facebook", "href": "https://www.facebook.com/estate4uprec/"},
@@ -344,7 +344,7 @@ def _default_chrome() -> dict:
                 {"network": "youtube", "href": "https://www.youtube.com/channel/UC7g87rmbTk4N8v5n4QAGfWw"},
             ],
             "columns": [
-                {"heading": "Explore", "links": [_link("Buy a home", "/listings"), _link("Rentals", "/listings?transaction_type=rent"), _link("Preconstruction", "/listings?transaction_type=precon"), _link("Assignments", "/listings?transaction_type=assignment"), _link("Map search", "/map-search"), _link("Recently sold", "/recently-sold"), _link("Communities", "/communities")]},
+                {"heading": "Explore", "links": [_link("Buy a home", "/listings?transaction_type=sale"), _link("Rentals", "/listings?transaction_type=rent"), _link("Preconstruction", "/listings?transaction_type=precon"), _link("Assignments", "/listings?transaction_type=assignment"), _link("Map search", "/map-search"), _link("Recently sold", "/recently-sold"), _link("Communities", "/communities")]},
                 {"heading": "Sell", "links": [_link("Home evaluation", "/home-evaluation"), _link("Sell with us", "/sell"), _link("Market trends", "/market-trends")]},
                 {"heading": "Popular searches", "links": [_link("Power of sale", "/homes/power-of-sale"), _link("Detached under $1M", "/homes/detached-under-1m"), _link("Condos under $500K", "/homes/condos-under-500k"), _link("Luxury homes", "/homes/luxury-homes"), _link("Open houses", "/homes/open-houses"), _link("Condos for rent", "/homes/condos-for-rent")]},
                 {"heading": "Company", "links": [_link("Saved homes", "/watched"), _link("Compare homes", "/compare"), _link("Blog", "/blog"), _link("Sitemap", "/site-map")]},
