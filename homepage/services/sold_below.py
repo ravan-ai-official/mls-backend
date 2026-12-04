@@ -26,7 +26,7 @@ MAX_LOSS_PCT = 45.0
 # Same guard for gains (Profitable Investments): unrealistic appreciation.
 MAX_GAIN_PCT = 45.0
 # Profitable Investments: both sales must fall inside this lookback.
-GAIN_LOOKBACK_DAYS = 365
+GAIN_LOOKBACK_DAYS = 730  # Profitable investments: both sales within 24 months
 
 _SPACES = re.compile(r"\s+")
 _UNIT_WORDS = re.compile(r"\b(unit|suite|apt|apartment|#)\s*", re.IGNORECASE)
@@ -126,7 +126,7 @@ def find_repeat_sale_gains(
     *,
     as_of: date | None = None,
 ) -> list[RepeatSaleGain]:
-    """Homes sold 2+ times in the last 12 months where the latest price is higher.
+    """Homes sold 2+ times in the last 24 months where the latest price is higher.
 
     Skips too-quick resales and unrealistically large gains (same odd-case
     filters as repeat-sale losses, inverted for appreciation).

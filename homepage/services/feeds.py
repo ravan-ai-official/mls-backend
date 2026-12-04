@@ -825,7 +825,7 @@ def profitable_investments(
     city: str | None = None,
     cities: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Homes that resold higher within the last 12 months (homepage + view-all)."""
+    """Homes that resold higher within the last 24 months (homepage + view-all)."""
     preferred = [c for c in (cities or ([city] if city else [])) if c]
     fetch_limit = max(limit * 4, limit)
     rows, computed_at = _profitable_from_table(fetch_limit, preferred or None)

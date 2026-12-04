@@ -304,7 +304,7 @@ class SoldBelowPurchase(models.Model):
 class ProfitableInvestment(models.Model):
     """A repeat sale that closed above the home's previous sale price.
 
-    Both sales must fall in the last 12 months. Computed from AMPRE closed
+    Both sales must fall in the last 24 months. Computed from AMPRE closed
     history alongside SoldBelowPurchase; rows are replaced wholesale per city.
     """
 

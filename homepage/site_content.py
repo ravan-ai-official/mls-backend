@@ -174,7 +174,7 @@ def _default_sections() -> list[dict]:
             "content": {
                 "eyebrow": "For investors",
                 "title": "Profitable Investments",
-                "description": "Homes that sold again for more than their previous sale price in the last 12 months.",
+                "description": "Homes that sold again for more than their previous sale price in the last 24 months.",
                 "actionLabel": "View All",
                 "actionHref": "/profitable-investments",
             },

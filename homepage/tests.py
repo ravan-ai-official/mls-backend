@@ -184,8 +184,8 @@ class SoldBelowTests(SimpleTestCase):
     def test_gains_skip_outside_window_quick_resale_and_huge_pct(self):
         as_of = date(2026, 11, 27)
         rows = [
-            # Previous sale outside 12-month window → not "sold twice in last 12 months"
-            self.sale("old1", "1 Pine Rd, Oakville", 800_000, "2025-01-01"),
+            # Previous sale outside the 24-month window → not "sold twice in last 24 months"
+            self.sale("old1", "1 Pine Rd, Oakville", 800_000, "2024-06-01"),
             self.sale("new1", "1 Pine Rd, Oakville", 900_000, "2026-10-01"),
             # Too-quick resale
             self.sale("q1", "2 Pine Rd, Oakville", 800_000, "2026-09-01"),
@@ -195,6 +195,16 @@ class SoldBelowTests(SimpleTestCase):
             self.sale("h2", "3 Pine Rd, Oakville", 900_000, "2026-10-01"),
         ]
         self.assertEqual(find_repeat_sale_gains(rows, as_of=as_of), [])
+
+    def test_gains_count_resales_up_to_24_months_apart(self):
+        as_of = date(2026, 11, 27)
+        rows = [
+            # 20 months between sales: outside the old 12-month window, inside 24.
+            self.sale("a1", "4 Pine Rd, Oakville", 800_000, "2025-02-01"),
+            self.sale("a2", "4 Pine Rd, Oakville", 900_000, "2026-10-01"),
+        ]
+        gains = find_repeat_sale_gains(rows, as_of=as_of)
+        self.assertEqual([gain.listing_key for gain in gains], ["a2"])
 
     def test_complete_sold_below_row_rejects_placeholders(self):
         valid = {
