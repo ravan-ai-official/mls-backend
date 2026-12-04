@@ -161,6 +161,8 @@ class PropertySerializer(serializers.ModelSerializer):
     media = serializers.SerializerMethodField()
     next_open_house = serializers.SerializerMethodField()
     has_livestream = serializers.SerializerMethodField()
+    # Listing office shown on every card (same value as the detail serializer).
+    listing_brokerage = serializers.SerializerMethodField()
     # rooms = RoomSerializer(many=True, read_only=True)
 
     class Meta:
@@ -189,8 +191,13 @@ class PropertySerializer(serializers.ModelSerializer):
             'virtual_tour_url',
             # Admin pin → Featured badge on cards (map, list, rails).
             'is_featured',
+            'listing_brokerage',
             # 'rooms'
         ]
+
+    @extend_schema_field(OpenApiTypes.STR)
+    def get_listing_brokerage(self, obj):
+        return (getattr(obj, "list_office_name", None) or "").strip() or None
 
     @extend_schema_field(OpenApiTypes.OBJECT)
     def get_next_open_house(self, obj):
