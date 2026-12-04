@@ -72,6 +72,37 @@ def _cached(key: str, ttl: int, build):
     return value
 
 
+def _with_brokerage_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add ``listing_brokerage`` (the listing office) to feed rows, so these
+    rails' cards can show it like every other listing card. One bulk lookup by
+    listing key; rows not in the local table keep ``None``. Returns new dicts so
+    cached payloads are never mutated."""
+    keys = [row.get("listing_key") for row in rows if row.get("listing_key")]
+    offices: dict[str, str] = {}
+    if keys:
+        for key, office in Property.objects.filter(listing_key__in=keys).values_list(
+            "listing_key", "list_office_name"
+        ):
+            name = (office or "").strip()
+            if name:
+                offices[key] = name
+    return [
+        {
+            **row,
+            "listing_brokerage": row.get("listing_brokerage")
+            or offices.get(row.get("listing_key") or ""),
+        }
+        for row in rows
+    ]
+
+
+def _with_brokerage(payload: dict[str, Any]) -> dict[str, Any]:
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return payload
+    return {**payload, "results": _with_brokerage_rows(results)}
+
+
 def _gta_q() -> Q:
     q = Q()
     for city in GTA_CITIES:
@@ -275,7 +306,9 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
         }
 
     # v2 busts the empty cache left by the old subtype / rental-comp filters.
-    return _cached(f"home:investor:v2:{limit}:{(city or '').lower()}", INVESTOR_TTL, build)
+    return _with_brokerage(
+        _cached(f"home:investor:v2:{limit}:{(city or '').lower()}", INVESTOR_TTL, build)
+    )
 
 
 # --------------------------------------------------------------------------
@@ -581,6 +614,7 @@ def sold_below_purchase(
         for row in rows
         if _is_complete_sold_below_row(row) and _has_sold_below_image(row)
     ][:limit]
+    results = _with_brokerage_rows(results)
     return {
         "results": results,
         "count": len(results),
@@ -841,6 +875,7 @@ def profitable_investments(
         for row in rows
         if _is_complete_profitable_row(row) and _has_profitable_image(row)
     ][:limit]
+    results = _with_brokerage_rows(results)
     return {
         "results": results,
         "count": len(results),
