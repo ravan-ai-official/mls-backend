@@ -9,13 +9,15 @@ Keep the limits aligned with ``lib/site/validate.ts`` in mls-v3-frontend.
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlparse
 
 SCHEMA_VERSION = 1
 KEYS = ("homepage", "chrome", "seo", "curated")
 CURATED_GROUPS = ("Deals", "By price", "By type", "Rentals", "By city")
 CURATED_TYPES = ("Detached", "Semi-Detached", "Townhome", "Condo", "Luxury")
-CURATED_TRANSACTIONS = ("sale", "rent")
+CURATED_TRANSACTIONS = ("sale", "rent", "sold", "precon", "assignment")
+CURATED_HOME_TYPES = ("detached", "semi", "townhouse", "condo")
 HERO_IMAGE = "/images/hero/hero-bg.jpg"
 
 QUICK_ICONS = {"buy", "rent", "precon", "sell"}
@@ -1022,6 +1024,44 @@ def _curated(document: dict, errors: dict) -> dict:
     return {"pages": cleaned_pages}
 
 
+# Whole-number filters a keyword page may carry (same names as the frontend
+# ListingQuery). Option membership (basement, ownership, ...) is checked in
+# lib/site/validate.ts; here we only keep the shape safe.
+CURATED_INT_KEYS = (
+    "priceMin",
+    "priceMax",
+    "bedsMin",
+    "bathsMin",
+    "sqftMin",
+    "sqftMax",
+    "lotSizeMin",
+    "lotSizeMax",
+    "yearBuiltMin",
+    "yearBuiltMax",
+    "garagesMin",
+    "storiesMin",
+    "storiesMax",
+    "feeMin",
+    "feeMax",
+    "soldWithinDays",
+    "occupancyYearMin",
+    "occupancyYearMax",
+    "preconPropertyId",
+)
+CURATED_TEXT_KEYS = {
+    "buildingType": 40,
+    "ownership": 40,
+    "basement": 20,
+    "neighbourhood": 80,
+    "developerName": 80,
+    "builderName": 80,
+    "salesStage": 40,
+}
+CURATED_BOOL_KEYS = ("openHouse", "livestream", "hasParking", "hasLocker")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_POSTAL_RE = re.compile(r"^[A-Za-z]\d[A-Za-z](?: ?\d[A-Za-z]\d)?$")
+
+
 def _curated_query(query: dict, path: str, errors: dict) -> dict:
     status = query.get("status")
     status_text = ""
@@ -1034,7 +1074,7 @@ def _curated_query(query: dict, path: str, errors: dict) -> dict:
     elif transaction in CURATED_TRANSACTIONS:
         transaction_out = transaction
     else:
-        _err(errors, f"{path}.transaction", "Choose sale or rent.")
+        _err(errors, f"{path}.transaction", "Choose a transaction type.")
         transaction_out = None
 
     type_value = query.get("type")
@@ -1045,6 +1085,23 @@ def _curated_query(query: dict, path: str, errors: dict) -> dict:
     else:
         _err(errors, f"{path}.type", "Pick a property type.")
         type_out = None
+
+    home_types_raw = query.get("homeTypes")
+    if isinstance(home_types_raw, str):
+        home_types_raw = home_types_raw.split(",")
+    home_types: list[str] = []
+    if isinstance(home_types_raw, list):
+        for value in home_types_raw:
+            key = value.strip().lower() if isinstance(value, str) else ""
+            if not key:
+                continue
+            if key not in CURATED_HOME_TYPES:
+                _err(errors, f"{path}.homeTypes", "Pick detached, semi, townhouse or condo.")
+                continue
+            if key not in home_types:
+                home_types.append(key)
+    elif home_types_raw not in (None, ""):
+        _err(errors, f"{path}.homeTypes", "Home types must be a list.")
 
     def _opt_int(key: str, minimum: int = 0) -> int | None:
         value = query.get(key)
@@ -1079,12 +1136,28 @@ def _curated_query(query: dict, path: str, errors: dict) -> dict:
     elif keywords_raw not in (None, ""):
         _err(errors, f"{path}.keywords", "Keywords must be a list.")
 
+    postal_raw = query.get("postalCodes")
+    if isinstance(postal_raw, str):
+        postal_raw = postal_raw.split(",")
+    postal_codes: list[str] = []
+    if isinstance(postal_raw, list):
+        for code in postal_raw:
+            cleaned = " ".join(code.split()).upper() if isinstance(code, str) else ""
+            if not cleaned:
+                continue
+            if not _POSTAL_RE.match(cleaned):
+                _err(errors, f"{path}.postalCodes", f"Invalid postal code: {cleaned[:10]}")
+                continue
+            if cleaned not in postal_codes:
+                postal_codes.append(cleaned)
+        if len(postal_codes) > 20:
+            _err(errors, f"{path}.postalCodes", "Use at most 20 postal codes.")
+            postal_codes = postal_codes[:20]
+    elif postal_raw not in (None, ""):
+        _err(errors, f"{path}.postalCodes", "Postal codes must be a list.")
+
     city = query.get("city")
     city_out = _text(city, f"{path}.city", errors, 80, required=False) if city not in (None, "") else None
-
-    open_house = query.get("openHouse")
-    if not isinstance(open_house, bool):
-        open_house = False
 
     out: dict = {}
     if status_text:
@@ -1093,25 +1166,35 @@ def _curated_query(query: dict, path: str, errors: dict) -> dict:
         out["transaction"] = transaction_out
     if type_out:
         out["type"] = type_out
-    price_min = _opt_int("priceMin")
-    price_max = _opt_int("priceMax")
-    beds_min = _opt_int("bedsMin")
-    sqft_min = _opt_int("sqftMin")
-    sqft_max = _opt_int("sqftMax")
-    if price_min is not None:
-        out["priceMin"] = price_min
-    if price_max is not None:
-        out["priceMax"] = price_max
-    if beds_min is not None:
-        out["bedsMin"] = beds_min
-    if sqft_min is not None:
-        out["sqftMin"] = sqft_min
-    if sqft_max is not None:
-        out["sqftMax"] = sqft_max
+    if home_types:
+        out["homeTypes"] = home_types
+    for key in CURATED_INT_KEYS:
+        number = _opt_int(key)
+        if number is not None:
+            out[key] = number
     if city_out:
         out["city"] = city_out
+    for key, max_len in CURATED_TEXT_KEYS.items():
+        value = query.get(key)
+        if value in (None, ""):
+            continue
+        text = _text(value, f"{path}.{key}", errors, max_len, required=False)
+        if text:
+            out[key] = text
+    listed_since = query.get("listedSince")
+    if listed_since not in (None, ""):
+        if isinstance(listed_since, str) and _DATE_RE.match(listed_since):
+            out["listedSince"] = listed_since
+        else:
+            _err(errors, f"{path}.listedSince", "Use a YYYY-MM-DD date.")
+    if postal_codes:
+        out["postalCodes"] = postal_codes
     if keywords:
         out["keywords"] = keywords
-    if open_house:
-        out["openHouse"] = True
+    for key in CURATED_BOOL_KEYS:
+        if query.get(key) is True:
+            out[key] = True
+    # Open house and livestream are either/or on the public page.
+    if out.get("livestream"):
+        out.pop("openHouse", None)
     return out
