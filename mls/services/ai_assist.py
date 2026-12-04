@@ -400,7 +400,7 @@ def site_context(question: str) -> dict:
                 {
                     "title": project.content.title,
                     "address": (project.address or "")[:120],
-                    "href": f"/preconstruction/{project.pk}-{project.content.slug}",
+                    "href": f"/property/precon-{project.pk}-{project.content.slug}",
                 }
                 for project in projects
             ]
@@ -424,7 +424,7 @@ def site_context(question: str) -> dict:
                 {
                     "address": f"{row.address_line_1}, {row.city}",
                     "asking_price": float(row.asking_price) if row.asking_price is not None else None,
-                    "href": f"/assignments/{row.pk}",
+                    "href": f"/property/assignment-{row.pk}",
                 }
                 for row in assignments
             ]

@@ -32,7 +32,7 @@ class DecisionEmailTests(SimpleTestCase):
     def test_approved_assignment_links_to_public_page(self):
         subject, body = notes.build_decision_email(submission(status=Status.APPROVED))
         self.assertIn("live", subject)
-        self.assertIn("https://estate4u.test/assignments/7", body)
+        self.assertIn("https://estate4u.test/property/assignment-7", body)
 
     def test_needs_changes_includes_note_and_account_link(self):
         _, body = notes.build_decision_email(

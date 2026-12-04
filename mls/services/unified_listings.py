@@ -196,7 +196,7 @@ def normalize_precon(obj: PreComProperty) -> dict[str, Any]:
         "sales_stage": obj.sales_stage or "",
         "featured_image_url": _featured_image_url(obj),
         "is_featured": bool(obj.is_featured),
-        "detail_path": f"/preconstruction/{slug or obj.id}",
+        "detail_path": f"/property/precon-{obj.id}-{slug}" if slug else f"/property/precon-{obj.id}",
         "standard_status": "Active",
     }
 
@@ -248,7 +248,7 @@ def normalize_assignment(obj: ListingSubmission, *, request=None) -> dict[str, A
         "occupancy_date": obj.occupancy_date.isoformat() if obj.occupancy_date else None,
         "precon_property": obj.precon_property_id,
         "featured_image_url": _assignment_photo_url(obj, request=request),
-        "detail_path": f"/assignments/{obj.id}",
+        "detail_path": f"/property/assignment-{obj.id}",
         "latitude": None,
         "longitude": None,
         "standard_status": "Active",

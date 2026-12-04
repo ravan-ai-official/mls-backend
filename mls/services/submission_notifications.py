@@ -40,7 +40,7 @@ def _public_url(submission: ListingSubmission) -> str:
         return ""
     if submission.status == Status.APPROVED:
         if submission.purpose == ListingSubmission.Purpose.ASSIGNMENT:
-            return f"{base}/assignments/{submission.pk}"
+            return f"{base}/property/assignment-{submission.pk}"
         return ""
     # Anything the owner has to act on is edited from their account.
     return f"{base}/watched?tab=listings"

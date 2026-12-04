@@ -358,7 +358,7 @@ class StudioActivityAPIView(APIView):
                     "detail": " · ".join(detail_bits),
                     "project_id": row.project_id,
                     "address": address or None,
-                    "href": f"/preconstruction/{row.project_id}" if row.project_id else None,
+                    "href": f"/property/precon-{row.project_id}" if row.project_id else None,
                     "user_email": _email(row.user),
                 }
             )
