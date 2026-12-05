@@ -495,6 +495,29 @@ def _obj(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+CITY_ORDER_MAX = 8
+
+
+def _city_order(value, path: str, errors: dict) -> list[str]:
+    """Optional: city names that lead the homepage Trending communities rail,
+    in order. Missing means fully automatic (most active listings first)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        _err(errors, path, "Choose the communities as a list.")
+        return []
+    if len(value) > CITY_ORDER_MAX:
+        _err(errors, path, f"Order at most {CITY_ORDER_MAX} communities; the homepage shows {CITY_ORDER_MAX}.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for index, city in enumerate(value[:CITY_ORDER_MAX]):
+        name = _text(city, f"{path}.{index}", errors, 60)
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            cleaned.append(name)
+    return cleaned
+
+
 def _rail(content: dict, path: str, errors: dict, *, description: bool = False, caption: bool = False) -> dict:
     cleaned = {
         "eyebrow": _text(content.get("eyebrow"), f"{path}.eyebrow", errors, 40),
@@ -567,7 +590,11 @@ def _section_content(section_id: str, content: dict, path: str, errors: dict) ->
     if section_id == "quickActions":
         items = _items(content.get("items"), f"{path}.items", errors, 2, 6)
         return {"items": [_card(item, f"{path}.items.{i}", errors, icon=QUICK_ICONS) for i, item in enumerate(items[:6])]}
-    if section_id in {"trendingCommunities", "newPrecon", "newAssignments", "todaysNew"}:
+    if section_id == "trendingCommunities":
+        rail = _rail(content, path, errors)
+        rail["cityOrder"] = _city_order(content.get("cityOrder"), f"{path}.cityOrder", errors)
+        return rail
+    if section_id in {"newPrecon", "newAssignments", "todaysNew"}:
         return _rail(content, path, errors)
     if section_id == "featuredListings":
         rail = _rail(content, path, errors, description=True)
