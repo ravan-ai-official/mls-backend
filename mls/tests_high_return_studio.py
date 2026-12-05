@@ -49,6 +49,13 @@ class StudioHighReturnTests(TestCase):
         self.assertEqual(len(pins), 1)
         self.assertEqual(pins[0]["listing_key"], "HR-1")
 
+    def test_search_matches_board_mls_number(self):
+        Property.objects.filter(listing_key="HR-1").update(listing_id="W9876543")
+        for url in (URL, "/api/mls/studio/featured/"):
+            results = self.client.get(url, {"q": "w9876543"}).json()["results"]
+            self.assertEqual([row["listing_key"] for row in results], ["HR-1"], url)
+            self.assertEqual(results[0]["mls_number"], "W9876543", url)
+
     def test_requires_staff(self):
         anon = APIClient()
         self.assertEqual(anon.get(URL).status_code, 401)

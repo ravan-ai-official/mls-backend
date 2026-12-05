@@ -18,6 +18,8 @@ from .models import Property
 def _row(prop: Property) -> dict:
     return {
         "listing_key": prop.listing_key,
+        # Board MLS® number shown on the public listing page (TRREB "W1234567").
+        "mls_number": (prop.listing_id or "").strip() or prop.listing_key,
         "address": prop.unparsed_address or "",
         "city": prop.city or "",
         "list_price": str(prop.list_price) if prop.list_price is not None else None,
@@ -55,6 +57,7 @@ class StudioHighReturnAPIView(APIView):
                 Property.objects.filter(
                     Q(unparsed_address__icontains=query)
                     | Q(city__icontains=query)
+                    | Q(listing_id__icontains=query)
                     | Q(listing_key__icontains=query)
                 )
                 .order_by("-list_price")[:20]
