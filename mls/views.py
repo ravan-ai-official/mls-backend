@@ -72,6 +72,7 @@ from .serializers import (
 )
 from mls.services.map_aggregates import get_resolution_for_zoom
 from mls.services.query_helpers import (
+    bbox_q,
     HOME_TYPE_Q,
     apply_structure_filters,
     city_match_q,
@@ -407,14 +408,13 @@ def _apply_common_filters(
             city_candidates=city_candidates,
         )
     if all(k in params for k in ["latitude_min", "latitude_max", "longitude_min", "longitude_max"]):
-        qs = qs.annotate(
-            lat_float=Cast("latitude", FloatField()),
-            lng_float=Cast("longitude", FloatField())
-        ).filter(
-            lat_float__gte=float(params.get("latitude_min")),
-            lat_float__lte=float(params.get("latitude_max")),
-            lng_float__gte=float(params.get("longitude_min")),
-            lng_float__lte=float(params.get("longitude_max")),
+        qs = qs.filter(
+            bbox_q(
+                params.get("latitude_min"),
+                params.get("latitude_max"),
+                params.get("longitude_min"),
+                params.get("longitude_max"),
+            )
         )
     if params.get("building_area_min"):
         qs = qs.filter(building_area_total__gte=float(params.get("building_area_min")))
@@ -1879,14 +1879,16 @@ class MapAggregatesAPIView(APIView):
             filtered_qs = _apply_map_filters_to_queryset(
                 filtered_qs, request.query_params, allow_delisted=allow_delisted
             )
-            filtered_qs = filtered_qs.annotate(
+            filtered_qs = filtered_qs.filter(
+                bbox_q(
+                    bbox["latitude_min"],
+                    bbox["latitude_max"],
+                    bbox["longitude_min"],
+                    bbox["longitude_max"],
+                )
+            ).annotate(
                 lat_float=Cast("latitude", FloatField()),
                 lng_float=Cast("longitude", FloatField()),
-            ).filter(
-                lat_float__gte=bbox["latitude_min"],
-                lat_float__lte=bbox["latitude_max"],
-                lng_float__gte=bbox["longitude_min"],
-                lng_float__lte=bbox["longitude_max"],
             )
             cell_buckets: dict[str, dict] = {}
 

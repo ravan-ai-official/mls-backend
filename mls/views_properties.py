@@ -11,15 +11,14 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import serializers
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, OpenApiTypes, extend_schema, inline_serializer
-from django.db.models import FloatField
 from django.db.models import Q
-from django.db.models.functions import Cast
 
 from .models import Property, SearchEvent
 from .serializers import PropertySerializer
 from .services.listing_embeddings import rank_ids
 from .services.query_helpers import (
     apply_structure_filters,
+    bbox_q,
     price_field_for,
     _apply_fallback_pipeline,
     _apply_open_house_filters,
@@ -279,14 +278,13 @@ class PropertyFilterView(APIView):
             qs = qs.filter(home_q)
 
         if all(k in request.GET for k in ["lat_min", "lat_max", "lng_min", "lng_max"]):
-            qs = qs.annotate(
-                lat_float=Cast("latitude", FloatField()),
-                lng_float=Cast("longitude", FloatField())
-            ).filter(
-                lat_float__gte=float(request.GET.get("lat_min")),
-                lat_float__lte=float(request.GET.get("lat_max")),
-                lng_float__gte=float(request.GET.get("lng_min")),
-                lng_float__lte=float(request.GET.get("lng_max")),
+            qs = qs.filter(
+                bbox_q(
+                    request.GET.get("lat_min"),
+                    request.GET.get("lat_max"),
+                    request.GET.get("lng_min"),
+                    request.GET.get("lng_max"),
+                )
             )
         if request.GET.get("sold_days"):
             days = int(request.GET.get("sold_days"))

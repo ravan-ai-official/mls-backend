@@ -2,11 +2,33 @@ import hashlib
 import json
 import re
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 from difflib import get_close_matches
 
-from django.db.models import FloatField, Q, Value
-from django.db.models.functions import Cast, Coalesce, Replace, Trim, Upper
+from django.db.models import Q, Value
+from django.db.models.functions import Coalesce, Replace, Trim, Upper
 from django.utils import timezone
+
+
+def bbox_q(lat_min, lat_max, lng_min, lng_max) -> Q:
+    """Viewport filter on the raw DecimalFields.
+
+    Casting latitude/longitude to float in SQL (the old approach) hid both
+    columns from every index, so each map/bbox search scanned the whole table.
+    Comparing the decimals directly is the same test and can use the
+    (latitude, longitude) index. Raises ValueError on a bad number, like the
+    float() calls it replaces.
+    """
+    try:
+        bounds = [Decimal(str(float(value))) for value in (lat_min, lat_max, lng_min, lng_max)]
+    except (InvalidOperation, TypeError) as error:
+        raise ValueError(str(error)) from error
+    return Q(
+        latitude__gte=bounds[0],
+        latitude__lte=bounds[1],
+        longitude__gte=bounds[2],
+        longitude__lte=bounds[3],
+    )
 
 
 MAP_FILTER_KEYS = {
@@ -507,14 +529,13 @@ def _apply_common_filters(
             city_candidates=city_candidates,
         )
     if all(k in params for k in ["latitude_min", "latitude_max", "longitude_min", "longitude_max"]):
-        qs = qs.annotate(
-            lat_float=Cast("latitude", FloatField()),
-            lng_float=Cast("longitude", FloatField()),
-        ).filter(
-            lat_float__gte=float(params.get("latitude_min")),
-            lat_float__lte=float(params.get("latitude_max")),
-            lng_float__gte=float(params.get("longitude_min")),
-            lng_float__lte=float(params.get("longitude_max")),
+        qs = qs.filter(
+            bbox_q(
+                params.get("latitude_min"),
+                params.get("latitude_max"),
+                params.get("longitude_min"),
+                params.get("longitude_max"),
+            )
         )
     # Square footage uses effective living area (above-grade → living → building).
     if params.get("building_area_min") or params.get("building_area_max"):
