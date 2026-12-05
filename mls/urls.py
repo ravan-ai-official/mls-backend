@@ -49,6 +49,7 @@ from .views_precon import (
 from .views_search import SearchSuggestAPIView
 from .views_featured_studio import StudioFeaturedAPIView
 from .views_high_return_studio import StudioHighReturnAPIView
+from homepage.studio_rail_pins import StudioRailPinsAPIView
 from .views_studio import (
     StudioPreconAssetUploadAPIView,
     StudioPreconDetailAPIView,
@@ -109,6 +110,7 @@ urlpatterns = [
     path('studio/activity/', StudioActivityAPIView.as_view(), name='studio-activity'),
     path('studio/featured/', StudioFeaturedAPIView.as_view(), name='studio-featured'),
     path('studio/high-return/', StudioHighReturnAPIView.as_view(), name='studio-high-return'),
+    path('studio/rail-pins/<slug:rail>/', StudioRailPinsAPIView.as_view(), name='studio-rail-pins'),
     path('push/vapid/', PushVapidAPIView.as_view(), name='push-vapid'),
     path('push/subscribe/', PushSubscribeAPIView.as_view(), name='push-subscribe'),
     path('properties/featured-properties/', FeaturedPropertiesAPIView.as_view(), name='featured_properties'),

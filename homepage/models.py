@@ -331,6 +331,36 @@ class ProfitableInvestment(models.Model):
         return self.address
 
 
+class HomepageRailPin(models.Model):
+    """A staff pin on a computed homepage rail (Sold below / Profitable).
+
+    Those rails are rebuilt wholesale from sold history, so a flag on their
+    rows would vanish on the next run. Pins live here instead, with a copy of
+    the card (``snapshot``) taken when pinned, and always lead the rail ahead
+    of the computed ranking, regardless of the visitor's city.
+    """
+
+    class Rail(models.TextChoices):
+        SOLD_BELOW = "sold-below", "Sold below last purchase"
+        PROFITABLE = "profitable", "Profitable investments"
+
+    rail = models.CharField(max_length=24, choices=Rail.choices, db_index=True)
+    listing_key = models.CharField(max_length=64)
+    order = models.PositiveSmallIntegerField(null=True, blank=True, help_text="1 shows first.")
+    snapshot = models.JSONField(default=dict, help_text="Card fields copied when the row was pinned.")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["rail", "order", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["rail", "listing_key"], name="homepage_rail_pin_unique"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.rail}: {self.snapshot.get('address') or self.listing_key}"
+
+
 class MarketSnapshot(models.Model):
     """Latest computed GTA (or per-city) market figures, one row per scope."""
 

@@ -333,6 +333,27 @@ def market_deals(limit: int = 4) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
+def rail_pin_rows(rail: str) -> list[dict[str, Any]]:
+    """Staff-pinned cards for a computed rail, in pin order (see HomepageRailPin)."""
+    from django.db.models import F
+
+    from homepage.models import HomepageRailPin
+
+    pins = HomepageRailPin.objects.filter(rail=rail).order_by(F("order").asc(nulls_last=True), "-created_at")
+    return [{**(pin.snapshot or {}), "listing_key": pin.listing_key} for pin in pins]
+
+
+def _lead_with_pins(
+    pinned: list[dict[str, Any]], ranked: list[dict[str, Any]], limit: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Pinned rows first (admin priority over the ranking), then ranked fill."""
+    pinned = pinned[:limit]
+    keys = {row["listing_key"] for row in pinned}
+    fill = [row for row in ranked if row.get("listing_key") not in keys]
+    rows = [{**row, "source": "pinned"} for row in pinned] + fill
+    return rows[:limit], len(pinned)
+
+
 def _sold_below_row(
     *,
     listing_key: str,
@@ -596,15 +617,25 @@ def sold_below_purchase(
             computed_at = computed_at or timezone.now().isoformat()
     rows = _attach_sold_below_photos(rows)
     # Only return cards the homepage can actually show (sale facts + a photo).
-    results = [
+    ranked = [
         row
         for row in rows
         if _is_complete_sold_below_row(row) and _has_sold_below_image(row)
-    ][:limit]
+    ]
+    pinned = [
+        row
+        for row in _attach_sold_below_photos(rail_pin_rows("sold-below"))
+        if _is_complete_sold_below_row(row)
+    ]
+    results, pinned_count = _lead_with_pins(pinned, ranked, limit)
+    if pinned_count:
+        computed_at = computed_at or timezone.now().isoformat()
+        source = f"pinned+{source}"
     results = _with_brokerage_rows(results)
     return {
         "results": results,
         "count": len(results),
+        "pinned_count": pinned_count,
         "empty": len(results) == 0,
         "computed_at": computed_at if results else None,
         "source": source if results else "none",
@@ -857,15 +888,25 @@ def profitable_investments(
             source = f"{source}+ampre" if rows else "ampre"
             computed_at = computed_at or timezone.now().isoformat()
     rows = _attach_profitable_photos(rows)
-    results = [
+    ranked = [
         row
         for row in rows
         if _is_complete_profitable_row(row) and _has_profitable_image(row)
-    ][:limit]
+    ]
+    pinned = [
+        row
+        for row in _attach_profitable_photos(rail_pin_rows("profitable"))
+        if _is_complete_profitable_row(row)
+    ]
+    results, pinned_count = _lead_with_pins(pinned, ranked, limit)
+    if pinned_count:
+        computed_at = computed_at or timezone.now().isoformat()
+        source = f"pinned+{source}"
     results = _with_brokerage_rows(results)
     return {
         "results": results,
         "count": len(results),
+        "pinned_count": pinned_count,
         "empty": len(results) == 0,
         "computed_at": computed_at if results else None,
         "source": source if results else "none",
