@@ -333,6 +333,7 @@ class StudioActivityAPIView(APIView):
                     "status": snap["status"],
                     "href": snap["href"],
                     "user_email": _email(row.user),
+                    "user_id": row.user_id,
                 }
             )
         for row in precon_qs.select_related("user", "project__content").order_by("-created_at")[:15]:
@@ -360,6 +361,7 @@ class StudioActivityAPIView(APIView):
                     "address": address or None,
                     "href": f"/property/precon-{row.project_id}" if row.project_id else None,
                     "user_email": _email(row.user),
+                    "user_id": row.user_id,
                 }
             )
         for row in search_qs.select_related("user").order_by("-created_at")[:12]:
@@ -386,6 +388,7 @@ class StudioActivityAPIView(APIView):
                     "city": row.city or None,
                     "result_count": row.result_count,
                     "user_email": _email(row.user),
+                    "user_id": row.user_id,
                 }
             )
         for row in assist_qs.select_related("user").order_by("-created_at")[:10]:
@@ -403,6 +406,7 @@ class StudioActivityAPIView(APIView):
                     "label": row.question,
                     "detail": " · ".join(detail_bits) if detail_bits else "AI assistant",
                     "user_email": _email(row.user),
+                    "user_id": row.user_id,
                 }
             )
         for row in inquiry_rows:
@@ -442,6 +446,7 @@ class StudioActivityAPIView(APIView):
                     "intent": row.intent,
                     "message": (row.message or "").strip()[:280] or None,
                     "user_email": row.email,
+                    "user_id": row.user_id,
                 }
             )
         timeline.sort(key=lambda item: item["at"], reverse=True)

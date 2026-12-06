@@ -12,6 +12,11 @@ from .views_estate import (
 )
 from .views_ai import AIAssistAPIView, AISearchParseAPIView
 from .views_activity import PreconActivityAPIView, StudioActivityAPIView
+from .views_user_activity import (
+    StudioUserDirectoryAPIView,
+    StudioUserProfileAPIView,
+    StudioUserTimelineAPIView,
+)
 from .views_push import PushSubscribeAPIView, PushVapidAPIView
 from .views_properties import PropertyFilterView
 from .views_schools import SchoolsNearAPIView, SchoolsSearchAPIView, TopSchoolsAPIView
@@ -109,6 +114,9 @@ urlpatterns = [
     path('ai/assist/', AIAssistAPIView.as_view(), name='ai-assist'),
     path('activity/precon/', PreconActivityAPIView.as_view(), name='precon-activity'),
     path('studio/activity/', StudioActivityAPIView.as_view(), name='studio-activity'),
+    path('studio/users/', StudioUserDirectoryAPIView.as_view(), name='studio-users'),
+    path('studio/users/<int:pk>/', StudioUserProfileAPIView.as_view(), name='studio-user-profile'),
+    path('studio/users/<int:pk>/timeline/', StudioUserTimelineAPIView.as_view(), name='studio-user-timeline'),
     path('studio/featured/', StudioFeaturedAPIView.as_view(), name='studio-featured'),
     path('studio/high-return/', StudioHighReturnAPIView.as_view(), name='studio-high-return'),
     path('studio/rail-pins/<slug:rail>/', StudioRailPinsAPIView.as_view(), name='studio-rail-pins'),

@@ -1,3 +1,4 @@
+from django.contrib.auth.models import update_last_login
 import logging
 import requests
 from django.contrib.auth import get_user_model, authenticate
@@ -70,6 +71,13 @@ def _facebook_allowed_redirect_uris():
 
 
 def get_tokens_for_user(user):
+    # Every sign-in route (password, Google, Facebook, OTP) issues tokens here,
+    # so this is where "last sign-in" is recorded for Studio user tracking.
+    # SimpleJWT does not update last_login on its own.
+    try:
+        update_last_login(None, user)
+    except Exception:  # never block a sign-in on bookkeeping
+        pass
     refresh = RefreshToken.for_user(user)
     return {
         'refresh': str(refresh),

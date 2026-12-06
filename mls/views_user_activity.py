@@ -1,0 +1,754 @@
+"""Staff user tracking for the Studio: a user directory and a per-user profile.
+
+``/studio/activity/`` is a site-wide report with the latest 40 events. These
+endpoints follow ONE person: who they are, how engaged they are, what they are
+looking for (cities, prices, home types), the devices they use, what they
+saved, the leads they sent, and every event they left, paginated.
+
+Everything is read-only and staff-only. Events come from the tables the site
+already writes (listing views, searches, pre-con clicks, assistant questions,
+favourites, saved searches, alerts, inquiries, submissions).
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from datetime import datetime, timedelta
+from statistics import median
+
+from django.contrib.auth import get_user_model
+from django.db.models import Count, IntegerField, Max, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce, TruncDate
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from mls.models import (
+    AIAssistLog,
+    AISearchLog,
+    ListingSubmission,
+    ListingViewEvent,
+    PreconActivityEvent,
+    PropertyInquiry,
+    SavedSearch,
+    SearchEvent,
+    UserFavorite,
+)
+from mls.views_activity import _email, _property_snapshot, _props_by_key
+from vlog.permissions import IsStaffUser
+
+try:
+    from homepage.models import NearbyAlert, NewsletterSubscriber
+except Exception:  # pragma: no cover - homepage app is part of this project
+    NearbyAlert = None
+    NewsletterSubscriber = None
+
+User = get_user_model()
+
+TIMELINE_KINDS = {
+    "listing_view", "favorite", "saved_search", "search", "ai_search", "ai_assist",
+    "precon_view", "precon_floor_plans", "precon_pricing", "precon_contact",
+    "inquiry", "submission", "alert", "newsletter", "signup",
+}
+# Studio filter chips → the kinds they cover.
+KIND_GROUPS = {
+    "views": {"listing_view", "precon_view"},
+    "saves": {"favorite", "saved_search", "alert", "newsletter"},
+    "searches": {"search", "ai_search", "ai_assist"},
+    "precon": {"precon_view", "precon_floor_plans", "precon_pricing", "precon_contact"},
+    "leads": {"inquiry", "submission", "precon_contact"},
+}
+
+
+class UserDirectoryPagination(PageNumberPagination):
+    page_size = 25
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+def _window(raw, default=90, cap=365) -> int:
+    try:
+        days = int(raw)
+    except (TypeError, ValueError):
+        days = default
+    return max(1, min(days, cap))
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _providers(user) -> list[str]:
+    providers = []
+    if getattr(user, "google_id", None):
+        providers.append("google")
+    if getattr(user, "facebook_id", None):
+        providers.append("facebook")
+    if user.has_usable_password():
+        providers.append("email")
+    return providers
+
+
+def _account(user) -> dict:
+    return {
+        "id": user.pk,
+        "email": user.email,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "name": user.full_name or user.email,
+        "phone": user.phone or None,
+        "phone_verified": bool(getattr(user, "phone_verified", False)),
+        # is_active stays False until the email address is verified.
+        "email_verified": bool(user.is_active),
+        "is_staff": bool(user.is_staff),
+        "avatar_url": getattr(user, "avatar_url", None) or None,
+        "providers": _providers(user),
+        "date_joined": _iso(user.date_joined),
+        "last_login": _iso(user.last_login),
+        "crm_linked": bool(getattr(user, "ghl_contact_id", None)),
+    }
+
+
+def _latest(model, field="created_at"):
+    return Subquery(
+        model.objects.filter(user=OuterRef("pk")).order_by(f"-{field}").values(field)[:1]
+    )
+
+
+def _count_since(model, since):
+    return Coalesce(
+        Subquery(
+            model.objects.filter(user=OuterRef("pk"), created_at__gte=since)
+            .values("user")
+            .annotate(n=Count("id"))
+            .values("n")[:1],
+            output_field=IntegerField(),
+        ),
+        0,
+    )
+
+
+def _count_all(model):
+    return Coalesce(
+        Subquery(
+            model.objects.filter(user=OuterRef("pk")).values("user").annotate(n=Count("id")).values("n")[:1],
+            output_field=IntegerField(),
+        ),
+        0,
+    )
+
+
+# --------------------------------------------------------------------------
+# Directory
+# --------------------------------------------------------------------------
+
+
+class StudioUserDirectoryAPIView(APIView):
+    """GET /api/mls/studio/users/?q=&sort=active|recent|joined|views&segment=&page=
+
+    One row per account with last sign-in, last activity and 30-day engagement.
+    ``segment``: ``active7`` (did something in 7 days), ``new7`` (joined in 7
+    days), ``leads`` (sent an inquiry), ``dormant`` (nothing in 30 days).
+    """
+
+    permission_classes = [IsStaffUser]
+
+    def get(self, request):
+        params = request.query_params
+        now = timezone.now()
+        since30 = now - timedelta(days=30)
+        since7 = now - timedelta(days=7)
+
+        qs = User.objects.all()
+        query = (params.get("q") or "").strip()[:120]
+        if query:
+            filters = (
+                Q(email__icontains=query)
+                | Q(first_name__icontains=query)
+                | Q(last_name__icontains=query)
+                | Q(phone__icontains=query)
+            )
+            if query.isdigit():
+                filters |= Q(pk=int(query))
+            qs = qs.filter(filters)
+
+        qs = qs.annotate(
+            last_view_at=_latest(ListingViewEvent),
+            last_search_at=_latest(SearchEvent),
+            last_precon_at=_latest(PreconActivityEvent),
+            last_assist_at=_latest(AIAssistLog),
+            last_favorite_at=_latest(UserFavorite),
+            last_inquiry_at=_latest(PropertyInquiry),
+            views_30d=_count_since(ListingViewEvent, since30),
+            searches_30d=_count_since(SearchEvent, since30),
+            favorites_total=_count_all(UserFavorite),
+            saved_searches_total=_count_all(SavedSearch),
+            inquiries_total=_count_all(PropertyInquiry),
+        )
+
+        # Users who did anything in a window, for segments and the summary.
+        def active_ids(since):
+            ids = set()
+            for model in (ListingViewEvent, SearchEvent, PreconActivityEvent, AIAssistLog, UserFavorite, PropertyInquiry):
+                ids.update(
+                    model.objects.filter(created_at__gte=since, user__isnull=False)
+                    .values_list("user_id", flat=True)
+                    .distinct()
+                )
+            return ids
+
+        active7 = active_ids(since7)
+        active30 = active_ids(since30)
+
+        segment = params.get("segment") or ""
+        if segment == "active7":
+            qs = qs.filter(pk__in=active7)
+        elif segment == "new7":
+            qs = qs.filter(date_joined__gte=since7)
+        elif segment == "leads":
+            qs = qs.filter(inquiries_total__gt=0)
+        elif segment == "dormant":
+            qs = qs.exclude(pk__in=active30)
+
+        sort = params.get("sort") or "recent"
+        if sort == "joined":
+            qs = qs.order_by("-date_joined", "-pk")
+        elif sort == "views":
+            qs = qs.order_by("-views_30d", "-date_joined")
+        elif sort == "login":
+            qs = qs.order_by(models_nulls_last("last_login"), "-date_joined")
+        else:  # "recent": most recently viewed a listing, then newest accounts
+            qs = qs.order_by(models_nulls_last("last_view_at"), "-date_joined")
+
+        paginator = UserDirectoryPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        rows = []
+        for user in page:
+            seen = [
+                value
+                for value in (
+                    user.last_view_at, user.last_search_at, user.last_precon_at,
+                    user.last_assist_at, user.last_favorite_at, user.last_inquiry_at,
+                )
+                if value
+            ]
+            rows.append(
+                {
+                    **_account(user),
+                    "last_active_at": _iso(max(seen)) if seen else None,
+                    "views_30d": user.views_30d,
+                    "searches_30d": user.searches_30d,
+                    "favorites_total": user.favorites_total,
+                    "saved_searches_total": user.saved_searches_total,
+                    "inquiries_total": user.inquiries_total,
+                }
+            )
+        response = paginator.get_paginated_response(rows)
+        response.data["summary"] = {
+            "total": User.objects.count(),
+            "new_7d": User.objects.filter(date_joined__gte=since7).count(),
+            "active_7d": len(active7),
+            "active_30d": len(active30),
+            "with_leads": PropertyInquiry.objects.filter(user__isnull=False).values("user").distinct().count(),
+        }
+        return response
+
+
+def models_nulls_last(field: str):
+    from django.db.models import F
+
+    return F(field).desc(nulls_last=True)
+
+
+# --------------------------------------------------------------------------
+# Profile
+# --------------------------------------------------------------------------
+
+_BROWSERS = (
+    ("Edge", r"Edg/"), ("Opera", r"OPR/"), ("Samsung Internet", r"SamsungBrowser"),
+    ("Chrome", r"Chrome/|CriOS"), ("Firefox", r"Firefox/|FxiOS"), ("Safari", r"Safari/"),
+)
+_SYSTEMS = (
+    ("iPhone", r"iPhone"), ("iPad", r"iPad"), ("Android", r"Android"), ("Windows", r"Windows"),
+    ("macOS", r"Mac OS X|Macintosh"), ("Linux", r"Linux"),
+)
+
+
+def describe_user_agent(ua: str) -> dict:
+    """Browser / OS / device class from a user-agent string (best effort)."""
+    ua = ua or ""
+    browser = next((name for name, pattern in _BROWSERS if re.search(pattern, ua)), "Unknown browser")
+    system = next((name for name, pattern in _SYSTEMS if re.search(pattern, ua)), "Unknown OS")
+    if re.search(r"iPad|Tablet", ua):
+        device = "Tablet"
+    elif re.search(r"Mobi|iPhone|Android", ua):
+        device = "Mobile"
+    elif ua:
+        device = "Desktop"
+    else:
+        device = "Unknown"
+    return {"browser": browser, "os": system, "device": device}
+
+
+def _filter_label(filters: dict) -> str:
+    if not isinstance(filters, dict):
+        return ""
+    bits = []
+    for key in ("city", "transaction_type", "property_type", "home_type", "beds", "min_price", "max_price",
+                "price_min", "price_max", "q", "search"):
+        value = filters.get(key)
+        if value in (None, "", []):
+            continue
+        if isinstance(value, list):
+            value = ", ".join(str(v) for v in value[:3])
+        label = key.replace("_", " ")
+        bits.append(f"{label}: {value}")
+    return " · ".join(bits[:6])
+
+
+class StudioUserProfileAPIView(APIView):
+    """GET /api/mls/studio/users/<id>/?days=90 — everything about one account."""
+
+    permission_classes = [IsStaffUser]
+
+    def get(self, request, pk):
+        user = User.objects.filter(pk=pk).first()
+        if user is None:
+            return Response({"error": "User not found."}, status=404)
+        days = _window(request.query_params.get("days"))
+        now = timezone.now()
+        since = now - timedelta(days=days)
+
+        views = ListingViewEvent.objects.filter(user=user)
+        views_w = views.filter(created_at__gte=since)
+        precon = PreconActivityEvent.objects.filter(user=user)
+        precon_w = precon.filter(created_at__gte=since)
+        searches = SearchEvent.objects.filter(user=user)
+        searches_w = searches.filter(created_at__gte=since)
+        ai_w = AISearchLog.objects.filter(user=user, created_at__gte=since)
+        assist = AIAssistLog.objects.filter(user=user)
+        assist_w = assist.filter(created_at__gte=since)
+        inquiries = PropertyInquiry.objects.filter(user=user)
+        favorites = UserFavorite.objects.filter(user=user)
+        saved = SavedSearch.objects.filter(user=user)
+        submissions = ListingSubmission.objects.filter(submitted_by=user).exclude(status=ListingSubmission.Status.DRAFT)
+        alerts = NearbyAlert.objects.filter(user=user) if NearbyAlert is not None else None
+
+        # --- engagement ---------------------------------------------------
+        daily_counter: Counter = Counter()
+        for qs in (views_w, precon_w, searches_w, assist_w, ai_w):
+            for row in qs.annotate(day=TruncDate("created_at")).values("day").annotate(n=Count("id")):
+                if row["day"]:
+                    daily_counter[row["day"].isoformat()] += row["n"]
+        daily = []
+        for offset in range(days - 1, -1, -1):
+            day = (now - timedelta(days=offset)).date().isoformat()
+            daily.append({"date": day, "count": daily_counter.get(day, 0)})
+
+        first_seen_candidates = [
+            qs.order_by("created_at").values_list("created_at", flat=True).first()
+            for qs in (views, precon, searches, assist)
+        ]
+        last_seen_candidates = [
+            qs.aggregate(m=Max("created_at"))["m"] for qs in (views, precon, searches, assist, favorites, inquiries)
+        ]
+        first_seen = min((v for v in first_seen_candidates if v), default=None)
+        last_seen = max((v for v in last_seen_candidates if v), default=None)
+
+        sessions = set()
+        for qs in (views_w, precon_w, searches_w):
+            sessions.update(v for v in qs.exclude(session_key="").values_list("session_key", flat=True).distinct())
+
+        stats = {
+            "window_days": days,
+            "listing_views": views_w.count(),
+            "unique_listings": views_w.values("listing_key").distinct().count(),
+            "precon_views": precon_w.filter(event=PreconActivityEvent.EVENT_VIEW).count(),
+            "precon_clicks": precon_w.exclude(event=PreconActivityEvent.EVENT_VIEW).count(),
+            "searches": searches_w.count() + ai_w.count(),
+            "ai_questions": assist_w.count(),
+            "inquiries": inquiries.count(),
+            "favorites": favorites.count(),
+            "saved_searches": saved.count(),
+            "alerts": alerts.count() if alerts is not None else 0,
+            "submissions": submissions.count(),
+            "active_days": sum(1 for row in daily if row["count"]),
+            "sessions": len(sessions),
+            "first_seen_at": _iso(first_seen),
+            "last_seen_at": _iso(last_seen),
+        }
+
+        # --- most viewed listings + interests -------------------------------
+        top_rows = list(
+            views_w.values("listing_key")
+            .annotate(views=Count("id"), last=Max("created_at"))
+            .order_by("-views", "-last")[:10]
+        )
+        all_keys = list(views_w.values_list("listing_key", flat=True).distinct()[:400])
+        props = _props_by_key(all_keys + [f.property_key for f in favorites[:50]])
+
+        top_listings = []
+        for row in top_rows:
+            snap = _property_snapshot(props.get(row["listing_key"]), row["listing_key"])
+            top_listings.append({**snap, "views": row["views"], "last_viewed_at": _iso(row["last"])})
+
+        cities: Counter = Counter()
+        types: Counter = Counter()
+        beds: Counter = Counter()
+        prices: list[float] = []
+        for key in all_keys:
+            snap = _property_snapshot(props.get(key), key)
+            if snap["city"]:
+                cities[snap["city"]] += 1
+            if snap["property_type"]:
+                types[snap["property_type"]] += 1
+            if snap["beds"] is not None:
+                beds[str(snap["beds"])] += 1
+            if snap["price"]:
+                prices.append(snap["price"])
+        for row in searches_w.exclude(city="").values("city").annotate(n=Count("id")):
+            cities[row["city"]] += row["n"]
+
+        interests = {
+            "cities": [{"label": k, "count": v} for k, v in cities.most_common(6)],
+            "property_types": [{"label": k, "count": v} for k, v in types.most_common(5)],
+            "beds": [{"label": k, "count": v} for k, v in sorted(beds.items(), key=lambda kv: kv[0])],
+            "price": (
+                {
+                    "min": min(prices),
+                    "median": median(prices),
+                    "max": max(prices),
+                    "sample": len(prices),
+                }
+                if prices
+                else None
+            ),
+            "top_queries": [
+                {"label": row["query"], "count": row["n"]}
+                for row in searches_w.exclude(query="").values("query").annotate(n=Count("id")).order_by("-n")[:6]
+            ],
+        }
+
+        # --- devices / locations -------------------------------------------
+        device_rows: dict[str, dict] = {}
+        ip_rows: dict[str, dict] = {}
+        for qs in (views, precon):
+            for row in (
+                qs.exclude(user_agent="")
+                .values("user_agent")
+                .annotate(n=Count("id"), last=Max("created_at"))
+                .order_by("-last")[:20]
+            ):
+                described = describe_user_agent(row["user_agent"])
+                key = f"{described['device']}|{described['os']}|{described['browser']}"
+                bucket = device_rows.setdefault(key, {**described, "events": 0, "last_seen_at": None})
+                bucket["events"] += row["n"]
+                if not bucket["last_seen_at"] or row["last"].isoformat() > bucket["last_seen_at"]:
+                    bucket["last_seen_at"] = row["last"].isoformat()
+            for row in (
+                qs.exclude(ip_address__isnull=True)
+                .values("ip_address")
+                .annotate(n=Count("id"), last=Max("created_at"))
+                .order_by("-last")[:10]
+            ):
+                bucket = ip_rows.setdefault(row["ip_address"], {"ip": row["ip_address"], "events": 0, "last_seen_at": None})
+                bucket["events"] += row["n"]
+                if not bucket["last_seen_at"] or row["last"].isoformat() > bucket["last_seen_at"]:
+                    bucket["last_seen_at"] = row["last"].isoformat()
+        devices = sorted(device_rows.values(), key=lambda d: d["last_seen_at"] or "", reverse=True)[:8]
+        ips = sorted(ip_rows.values(), key=lambda d: d["last_seen_at"] or "", reverse=True)[:8]
+
+        # --- saved things and leads ----------------------------------------
+        favorite_rows = []
+        for fav in favorites.order_by("-created_at")[:50]:
+            snap = _property_snapshot(props.get(fav.property_key), fav.property_key)
+            stored = fav.property_snapshot_json if isinstance(fav.property_snapshot_json, dict) else {}
+            if snap["address"] in (fav.property_key, "Unknown listing") and stored:
+                snap["address"] = str(stored.get("address") or stored.get("title") or snap["address"])
+            favorite_rows.append({**snap, "saved_at": _iso(fav.created_at)})
+
+        saved_rows = [
+            {
+                "id": row.id,
+                "name": row.name,
+                "summary": _filter_label(row.filters_json),
+                "filters": row.filters_json if isinstance(row.filters_json, dict) else {},
+                "alert_cadence": row.alert_cadence,
+                "alert_label": row.get_alert_cadence_display(),
+                "last_result_count": row.last_result_count,
+                "last_alert_sent_at": _iso(row.last_alert_sent_at),
+                "created_at": _iso(row.created_at),
+            }
+            for row in saved.order_by("-updated_at")[:30]
+        ]
+
+        alert_rows = (
+            [
+                {
+                    "id": row.id,
+                    "label": row.label,
+                    "radius_km": float(row.radius_km),
+                    "is_active": row.is_active,
+                    "created_at": _iso(row.created_at),
+                    "last_notified_at": _iso(row.last_notified_at),
+                }
+                for row in alerts.order_by("-created_at")[:20]
+            ]
+            if alerts is not None
+            else []
+        )
+
+        inquiry_props = _props_by_key([row.listing_key for row in inquiries[:30] if row.listing_key])
+        inquiry_rows = []
+        for row in inquiries.select_related("project").order_by("-created_at")[:30]:
+            snap = _property_snapshot(inquiry_props.get(row.listing_key), row.listing_key) if row.listing_key else None
+            project = getattr(row, "project", None) if row.project_id else None
+            inquiry_rows.append(
+                {
+                    "id": row.id,
+                    "created_at": _iso(row.created_at),
+                    "intent": row.intent,
+                    "intent_label": row.get_intent_display(),
+                    "message": (row.message or "").strip()[:600],
+                    "phone": row.phone or None,
+                    "email": row.email,
+                    "subject": (
+                        snap["address"]
+                        if snap
+                        else (getattr(project, "title", None) or getattr(project, "address", None) or "General inquiry")
+                    ),
+                    "href": snap["href"] if snap else None,
+                }
+            )
+
+        submission_rows = [
+            {
+                "id": row.id,
+                "title": (row.project_name or "").strip() or row.address_line_1,
+                "purpose": row.purpose,
+                "purpose_label": row.get_purpose_display(),
+                "status": row.status,
+                "status_label": row.get_status_display(),
+                "submitted_at": _iso(row.submitted_at),
+            }
+            for row in submissions.order_by("-submitted_at")[:20]
+        ]
+
+        newsletter = None
+        if NewsletterSubscriber is not None:
+            sub = NewsletterSubscriber.objects.filter(Q(user=user) | Q(email__iexact=user.email)).first()
+            if sub:
+                newsletter = {
+                    "subscribed_at": _iso(sub.created_at),
+                    "unsubscribed_at": _iso(sub.unsubscribed_at),
+                    "source": sub.source,
+                }
+
+        return Response(
+            {
+                "account": _account(user),
+                "stats": stats,
+                "daily": daily,
+                "interests": interests,
+                "devices": devices,
+                "ips": ips,
+                "top_listings": top_listings,
+                "favorites": favorite_rows,
+                "saved_searches": saved_rows,
+                "alerts": alert_rows,
+                "inquiries": inquiry_rows,
+                "submissions": submission_rows,
+                "newsletter": newsletter,
+            }
+        )
+
+
+# --------------------------------------------------------------------------
+# Timeline
+# --------------------------------------------------------------------------
+
+
+def build_user_timeline(user, *, before: datetime | None, limit: int, kinds: set[str] | None, skip: int = 0):
+    """Merge every event source for ``user``, newest first, ``limit`` rows.
+
+    The cursor is (``before``, ``skip``): rows at or before ``before``, minus the
+    ``skip`` rows exactly AT ``before`` that the previous page already showed.
+    Timestamps tie (coarse clocks, several writes per request), so a plain
+    "older than" cursor would silently drop the tied rows. Every source and the
+    merge sort by (time, kind, id) descending, so tied rows keep one order.
+    """
+    want = (lambda kind: kind in kinds) if kinds else (lambda kind: True)
+    items: list[dict] = []
+    take = limit + skip + 1
+
+    def older(qs, field="created_at"):
+        if before is not None:
+            qs = qs.filter(**{f"{field}__lte": before})
+        return qs.order_by(f"-{field}", "-pk")[:take]
+
+    if want("listing_view"):
+        rows = list(older(ListingViewEvent.objects.filter(user=user)))
+        props = _props_by_key([r.listing_key for r in rows])
+        for row in rows:
+            snap = _property_snapshot(props.get(row.listing_key), row.listing_key)
+            device = describe_user_agent(row.user_agent)
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "listing_view", "label": snap["address"], "detail": snap["detail"],
+                **{k: snap[k] for k in ("listing_key", "mls", "address", "city", "price", "beds", "baths", "href")},
+                "device": f"{device['device']} · {device['browser']}" if row.user_agent else None,
+            })
+
+    if want("favorite"):
+        rows = list(older(UserFavorite.objects.filter(user=user)))
+        props = _props_by_key([r.property_key for r in rows])
+        for row in rows:
+            snap = _property_snapshot(props.get(row.property_key), row.property_key)
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "favorite", "label": snap["address"], "detail": snap["detail"],
+                "href": snap["href"], "price": snap["price"], "city": snap["city"],
+            })
+
+    if want("saved_search"):
+        for row in older(SavedSearch.objects.filter(user=user)):
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "saved_search", "label": row.name,
+                "detail": " · ".join(filter(None, [_filter_label(row.filters_json), f"Alerts: {row.get_alert_cadence_display()}"])),
+            })
+
+    if want("search"):
+        for row in older(SearchEvent.objects.filter(user=user)):
+            bits = [row.city] if row.city else []
+            bits.append(f"{row.result_count} result{'s' if row.result_count != 1 else ''}")
+            label = _filter_label(row.filters_json)
+            if label:
+                bits.append(label)
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "search", "label": (row.query or "").strip() or "Browse search",
+                "detail": " · ".join(bits), "city": row.city or None, "result_count": row.result_count,
+            })
+
+    if want("ai_search"):
+        for row in older(AISearchLog.objects.filter(user=user)):
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "ai_search", "label": row.query,
+                "detail": _filter_label(row.filters) or "Smart search",
+            })
+
+    if want("ai_assist"):
+        for row in older(AIAssistLog.objects.filter(user=user)):
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "ai_assist", "label": row.question,
+                "detail": (row.answer or "").strip()[:200] or "Assistant",
+                "message": None,
+            })
+
+    precon_kinds = {"precon_view", "precon_floor_plans", "precon_pricing", "precon_contact"}
+    if precon_kinds & (kinds or precon_kinds):
+        for row in older(PreconActivityEvent.objects.filter(user=user).select_related("project__content")):
+            kind = f"precon_{row.event}"
+            if not want(kind):
+                continue
+            project = row.project
+            content = getattr(project, "content", None)
+            title = ((getattr(content, "title", None) or "").strip()
+                     or (getattr(project, "address", None) or "").strip() or f"Project {row.project_id}")
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": kind, "label": title,
+                "detail": " · ".join(filter(None, [(getattr(project, "address", None) or "").strip(),
+                                                   (getattr(project, "developer_name", None) or "").strip()])) or "Pre-construction",
+                "href": f"/property/precon-{row.project_id}", "project_id": row.project_id,
+            })
+
+    if want("inquiry"):
+        rows = list(older(PropertyInquiry.objects.filter(user=user).select_related("project")))
+        props = _props_by_key([r.listing_key for r in rows if r.listing_key])
+        for row in rows:
+            snap = _property_snapshot(props.get(row.listing_key), row.listing_key) if row.listing_key else None
+            project = getattr(row, "project", None) if row.project_id else None
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "inquiry",
+                "label": snap["address"] if snap else (getattr(project, "title", None) or "General inquiry"),
+                "detail": " · ".join(filter(None, [f"Intent: {row.get_intent_display()}", snap["detail"] if snap else None, row.phone])),
+                "href": snap["href"] if snap else None, "intent": row.intent,
+                "message": (row.message or "").strip()[:400] or None,
+            })
+
+    if want("submission"):
+        qs = ListingSubmission.objects.filter(submitted_by=user, submitted_at__isnull=False)
+        for row in older(qs, "submitted_at"):
+            items.append({
+                "at": row.submitted_at, "_id": row.pk, "kind": "submission",
+                "label": (row.project_name or "").strip() or row.address_line_1,
+                "detail": f"{row.get_purpose_display()} · {row.get_status_display()}",
+                "href": f"/studio/assignments/{row.id}", "internal": True,
+            })
+
+    if want("alert") and NearbyAlert is not None:
+        for row in older(NearbyAlert.objects.filter(user=user)):
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "alert", "label": row.label,
+                "detail": f"Neighbour sales within {row.radius_km} km" + ("" if row.is_active else " · turned off"),
+            })
+
+    if want("newsletter") and NewsletterSubscriber is not None:
+        for row in older(NewsletterSubscriber.objects.filter(Q(user=user) | Q(email__iexact=user.email))):
+            items.append({
+                "at": row.created_at, "_id": row.pk, "kind": "newsletter", "label": "Subscribed to the newsletter",
+                "detail": f"From {row.source}" + (" · unsubscribed" if row.unsubscribed_at else ""),
+            })
+
+    if want("signup") and (before is None or user.date_joined <= before):
+        items.append({
+            "at": user.date_joined, "_id": 0, "kind": "signup", "label": "Created an account",
+            "detail": " · ".join(p.capitalize() for p in _providers(user)) or None,
+        })
+
+    items.sort(key=lambda item: (item["at"], item["kind"], item["_id"]), reverse=True)
+    if before is not None and skip:
+        tied = [item for item in items if item["at"] == before]
+        shown = {id(item) for item in tied[:skip]}
+        items = [item for item in items if id(item) not in shown]
+    page = items[:limit]
+    has_more = len(items) > limit
+    next_cursor = None
+    if has_more and page:
+        last_at = page[-1]["at"]
+        tied_here = sum(1 for item in page if item["at"] == last_at)
+        carried = skip if before is not None and last_at == before else 0
+        next_cursor = f"{last_at.isoformat()}~{tied_here + carried}"
+    for item in page:
+        item["at"] = item["at"].isoformat()
+        item.pop("_id", None)
+    return {"results": page, "next_before": next_cursor}
+
+
+class StudioUserTimelineAPIView(APIView):
+    """GET /api/mls/studio/users/<id>/timeline/?before=ISO&limit=50&kind=views"""
+
+    permission_classes = [IsStaffUser]
+
+    def get(self, request, pk):
+        user = User.objects.filter(pk=pk).first()
+        if user is None:
+            return Response({"error": "User not found."}, status=404)
+        params = request.query_params
+        # Cursor "<iso>~<n>" from next_before; a bare ISO time also works.
+        raw_cursor = (params.get("before") or "").strip()
+        stamp, _, raw_skip = raw_cursor.partition("~")
+        before = parse_datetime(stamp) if stamp else None
+        if before is not None and timezone.is_naive(before):
+            before = timezone.make_aware(before)
+        try:
+            skip = max(0, min(int(raw_skip or 0), 1000)) if before is not None else 0
+        except ValueError:
+            skip = 0
+        try:
+            limit = max(10, min(int(params.get("limit") or 50), 100))
+        except (TypeError, ValueError):
+            limit = 50
+        group = (params.get("kind") or "").strip()
+        kinds = KIND_GROUPS.get(group) or ({group} if group in TIMELINE_KINDS else None)
+        return Response(build_user_timeline(user, before=before, limit=limit, kinds=kinds, skip=skip))
