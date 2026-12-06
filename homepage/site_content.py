@@ -36,6 +36,7 @@ SECTION_IDS = (
     "propertyTypes",
     "newPrecon",
     "newAssignments",
+    "brokerageListings",
     "todaysNew",
     "highReturn",
     "marketDeals",
@@ -167,6 +168,7 @@ def _default_sections() -> list[dict]:
         },
         {"id": "newPrecon", "visible": True, "content": {"eyebrow": "Invest ahead", "title": "New Preconstruction Projects", "actionLabel": "View All Projects", "actionHref": "/listings?transaction_type=precon"}},
         {"id": "newAssignments", "visible": True, "content": {"eyebrow": "Exclusive", "title": "New Assignments", "actionLabel": "View all", "actionHref": "/listings?transaction_type=assignment"}},
+        {"id": "brokerageListings", "visible": True, "content": {"eyebrow": "Exclusive to HomeAtlas", "title": "Brokerage Listings", "actionLabel": "View all", "actionHref": "/brokerage-listings"}},
         {"id": "todaysNew", "visible": True, "content": {"eyebrow": "Live", "title": "Today's New Listings", "actionLabel": "View All", "actionHref": "/todays-new"}},
         {"id": "highReturn", "visible": True, "content": {"eyebrow": "For investors", "title": "High Return Properties", "description": "Top rental yield opportunities in the GTA — strong cash flow potential", "caption": "Estimated from asking rents of comparable rentals; excludes financing.", "actionLabel": "View All", "actionHref": "/high-return"}},
         {"id": "marketDeals", "visible": True, "content": {"eyebrow": "Below-Market Deals", "title": "GTA Market Deals", "caption": "Largest recent price reductions on active GTA listings"}},
@@ -598,7 +600,7 @@ def _section_content(section_id: str, content: dict, path: str, errors: dict) ->
         rail = _rail(content, path, errors)
         rail["cityOrder"] = _city_order(content.get("cityOrder"), f"{path}.cityOrder", errors)
         return rail
-    if section_id in {"newPrecon", "newAssignments", "todaysNew"}:
+    if section_id in {"newPrecon", "newAssignments", "brokerageListings", "todaysNew"}:
         return _rail(content, path, errors)
     if section_id == "featuredListings":
         rail = _rail(content, path, errors, description=True)
