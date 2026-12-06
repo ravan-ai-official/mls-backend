@@ -223,6 +223,27 @@ class SubmissionEditTests(SimpleTestCase):
         self.assertIn("assignment_fee", response.data)
         subject.save.assert_not_called()
 
+    def test_edits_garage_lot_size_and_signing_amount(self):
+        response, subject = self.patch({"garage": "2-car attached", "lot_size": "40 x 110 ft", "signing_amount": "5000"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(subject.garage, "2-car attached")
+        self.assertEqual(subject.lot_size, "40 x 110 ft")
+        self.assertEqual(str(subject.signing_amount), "5000.00")
+
+    def test_rejects_negative_signing_amount(self):
+        response, subject = self.patch({"signing_amount": "-1"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("signing_amount", response.data)
+        subject.save.assert_not_called()
+
+    def test_public_serializer_shows_new_fields(self):
+        from mls.serializers import ListingSubmissionSerializer, PublicListingSubmissionSerializer
+
+        for fields in (PublicListingSubmissionSerializer.Meta.fields, ListingSubmissionSerializer.Meta.fields):
+            for name in ("garage", "lot_size", "signing_amount"):
+                self.assertIn(name, fields)
+        self.assertNotIn("original_purchase_price", PublicListingSubmissionSerializer.Meta.fields)
+
     def test_empty_body_saves_nothing(self):
         response, subject = self.patch({})
         self.assertEqual(response.status_code, 200)

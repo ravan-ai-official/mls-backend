@@ -12,6 +12,82 @@ from mls.services.ddf.converters import (
 )
 
 
+_PROVINCE_CODES = {
+    "alberta": "AB",
+    "british columbia": "BC",
+    "manitoba": "MB",
+    "new brunswick": "NB",
+    "newfoundland & labrador": "NL",
+    "newfoundland and labrador": "NL",
+    "northwest territories": "NT",
+    "nova scotia": "NS",
+    "nunavut": "NU",
+    "ontario": "ON",
+    "prince edward island": "PE",
+    "quebec": "QC",
+    "saskatchewan": "SK",
+    "yukon": "YT",
+}
+_POSTAL_RE = re.compile(r"^([A-Za-z]\d[A-Za-z])\s*(\d[A-Za-z]\d)$")
+
+
+def format_postal_code(value) -> str:
+    """'L6X5E7' → 'L6X 5E7'. Anything that is not a Canadian code is kept."""
+    text = safe_str(value)
+    match = _POSTAL_RE.match(text)
+    if not match:
+        return text
+    return f"{match.group(1)} {match.group(2)}".upper()
+
+
+def _smart_title(text: str) -> str:
+    """Title-case ALL-CAPS words ("ALBRIGHT"); leave mixed case (McDonald),
+    numbered words (2ND) and short codes like directions (NW) alone."""
+    if not text:
+        return text
+    return " ".join(
+        word.capitalize()
+        if word.isupper() and len(word) > 2 and not any(ch.isdigit() for ch in word)
+        else word
+        for word in text.split()
+    )
+
+
+def clean_city(value) -> str:
+    """DDF City often carries the community: 'Brampton (Fletcher's Creek)'."""
+    return re.sub(r"\s*\(.*\)\s*$", "", safe_str(value)).strip()
+
+
+def build_full_address(data) -> str:
+    """
+    '222 Albright Road, Brampton, ON L6X 5E7' from DDF address parts.
+
+    DDF UnparsedAddress is street-only and often upper-case ("222 ALBRIGHT
+    ROAD"), unlike TRREB's full form, so cards and the detail heading looked
+    different depending on which feed wrote the row.
+    """
+    number = safe_str(data.get("StreetNumber"))
+    name = safe_str(data.get("StreetName"))
+    if not (number and name):
+        return _smart_title(safe_str(data.get("UnparsedAddress")))
+    street = " ".join(
+        part
+        for part in (
+            safe_str(data.get("StreetDirPrefix")),
+            name,
+            safe_str(data.get("StreetSuffix")),
+            safe_str(data.get("StreetDirSuffix")),
+        )
+        if part
+    )
+    unit = safe_str(data.get("UnitNumber")).lstrip("#")
+    line = f"{unit}-{number} {_smart_title(street)}" if unit else f"{number} {_smart_title(street)}"
+    province_raw = safe_str(data.get("StateOrProvince"))
+    province = _PROVINCE_CODES.get(province_raw.lower(), province_raw)
+    tail = " ".join(p for p in (province, format_postal_code(data.get("PostalCode"))) if p)
+    return ", ".join(p for p in (line, clean_city(data.get("City")), tail) if p)
+
+
 def _year_from_approximate_age(raw) -> int | None:
     """RESO ApproximateAge is often age-in-years; convert to a calendar year."""
     age = safe_int(raw)
@@ -220,8 +296,8 @@ def map_property_defaults(data):
         "list_agent_key": safe_str(data.get("ListAgentKey")),
 
         # Address and location
-        "unparsed_address": safe_str(data.get("UnparsedAddress")),
-        "postal_code": safe_str(data.get("PostalCode")),
+        "unparsed_address": build_full_address(data),
+        "postal_code": format_postal_code(data.get("PostalCode")),
         "subdivision_name": safe_str(data.get("SubdivisionName")),
         "state_or_province": safe_str(data.get("StateOrProvince")),
         "street_dir_prefix": safe_str(data.get("StreetDirPrefix")),

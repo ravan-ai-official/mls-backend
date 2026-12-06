@@ -1570,6 +1570,9 @@ class ListingSubmission(models.Model):
     floors = models.CharField(max_length=80, blank=True)
     parking = models.CharField(max_length=120, blank=True)
     locker = models.CharField(max_length=120, blank=True)
+    # Free text, e.g. "2-car attached" / "40 x 110 ft".
+    garage = models.CharField(max_length=120, blank=True)
+    lot_size = models.CharField(max_length=120, blank=True)
     maintenance_fees = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     interior_area_sqft = models.PositiveIntegerField(null=True, blank=True)
     asking_price = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
@@ -1593,6 +1596,8 @@ class ListingSubmission(models.Model):
     original_purchase_price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     deposit_paid = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     assignment_fee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # Paid by the assignee when the assignment agreement is signed.
+    signing_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     consent_to_advertise = models.BooleanField(default=False)
 
     contact_name = models.CharField(max_length=255)

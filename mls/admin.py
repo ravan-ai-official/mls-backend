@@ -913,12 +913,13 @@ class ListingSubmissionAdmin(admin.ModelAdmin):
         ("Property", {"fields": (
             "address_line_1", "address_line_2", "city", "province", "postal_code", "country",
             "property_type", "ownership_title", "bedrooms", "bathrooms", "storeys", "floors",
-            "parking", "locker", "maintenance_fees", "interior_area_sqft", "asking_price",
-            "available_from", "description",
+            "parking", "locker", "garage", "lot_size", "maintenance_fees", "interior_area_sqft",
+            "asking_price", "available_from", "description",
         )}),
         ("Assignment", {"classes": ("collapse",), "fields": (
             "project_name", "builder_name", "precon_property", "agreement_date", "occupancy_date",
-            "original_purchase_price", "deposit_paid", "assignment_fee", "consent_to_advertise",
+            "original_purchase_price", "deposit_paid", "assignment_fee", "signing_amount",
+            "consent_to_advertise",
         )}),
         ("Private contact and declarations", {"fields": (
             "contact_name", "contact_email", "contact_phone", "ownership_confirmed",

@@ -216,17 +216,30 @@ if os.environ.get("SOLD_TRENDS_WARM_BEAT_ENABLED", "0") == "1":
 # DDF rolling cache + AMPRE off-market sync. Required for HouseSigma-parity
 # status/price: without these, Active rows go stale and Terminated never lands.
 #
-# Both default to daily (24h). Set *_HOUR_UTC / *_MINUTE_UTC to change the
-# time of day, or override the whole schedule with *_CRON_HOUR / *_CRON_MINUTE
-# (accept crontab strings like "*/6" or "0,12") for sub-daily cadences.
+# DDF runs hourly by default (incremental from its stored watermark, so a
+# missed run self-heals), with open houses refreshed hourly on their own and
+# a daily reconcile that retires listings DDF no longer carries. Override with
+# DDF_SYNC_CRON_HOUR / DDF_SYNC_CRON_MINUTE (crontab strings like "*/2").
+# AMPRE defaults to daily; *_HOUR_UTC / *_MINUTE_UTC or *_CRON_* change it.
 if os.environ.get("DDF_SYNC_BEAT_ENABLED", "0") == "1":
     CELERY_BEAT_SCHEDULE = {
         **globals().get("CELERY_BEAT_SCHEDULE", {}),
         "sync-ddf-listing-cache": {
             "task": "mls.tasks.sync_ddf_listing_cache",
             "schedule": crontab(
-                hour=os.environ.get("DDF_SYNC_CRON_HOUR", os.environ.get("DDF_SYNC_HOUR_UTC", "6")),
-                minute=os.environ.get("DDF_SYNC_CRON_MINUTE", os.environ.get("DDF_SYNC_MINUTE_UTC", "0")),
+                hour=os.environ.get("DDF_SYNC_CRON_HOUR", "*"),
+                minute=os.environ.get("DDF_SYNC_CRON_MINUTE", "10"),
+            ),
+        },
+        "refresh-ddf-open-houses": {
+            "task": "mls.tasks.refresh_ddf_open_houses",
+            "schedule": crontab(minute=os.environ.get("DDF_OPEN_HOUSE_CRON_MINUTE", "40")),
+        },
+        "reconcile-ddf-listings": {
+            "task": "mls.tasks.reconcile_ddf_listings",
+            "schedule": crontab(
+                hour=os.environ.get("DDF_RECONCILE_CRON_HOUR", "8"),
+                minute=os.environ.get("DDF_RECONCILE_CRON_MINUTE", "30"),
             ),
         },
     }

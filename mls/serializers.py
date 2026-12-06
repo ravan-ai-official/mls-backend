@@ -8,6 +8,7 @@ from django.db.models import Prefetch, prefetch_related_objects
 from django.db.models.functions import Trim
 from django.db.models.manager import BaseManager
 from django.utils import timezone
+from zoneinfo import ZoneInfo
 from mls.models import (
     Property,
     CommunityListing,
@@ -97,6 +98,18 @@ class RoomSerializer(serializers.ModelSerializer):
 # `to_attr` names for the batched lookups below. PropertySerializer reads
 # them when present and falls back to per-row queries when absent, so single
 # serialisation (detail, nested) is unchanged.
+# DDF OpenHouseDate / StartTime / EndTime are wall-clock times in the
+# listing's local zone. Every listing we sync is in Ontario, and the server
+# runs in UTC, so combining them with the server zone shifted a 1:30 PM
+# open house to 8:30 AM in the browser.
+LISTING_TZ = ZoneInfo("America/Toronto")
+
+
+def listing_today():
+    """Today's date where the listings are (not on the UTC server clock)."""
+    return timezone.now().astimezone(LISTING_TZ).date()
+
+
 PRIMARY_MEDIA_ATTR = "primary_media"
 NEXT_OPEN_HOUSE_ATTR = "next_open_houses"
 LIVESTREAM_OPEN_HOUSE_ATTR = "livestream_open_houses"
@@ -116,7 +129,7 @@ def prefetch_property_summaries(properties):
     """
     if not properties:
         return
-    today = timezone.localdate()
+    today = listing_today()
     prefetch_related_objects(
         properties,
         Prefetch(
@@ -205,20 +218,16 @@ class PropertySerializer(serializers.ModelSerializer):
         from datetime import datetime as _dt, time as _time
         events = getattr(obj, NEXT_OPEN_HOUSE_ATTR, None)
         if events is None:
-            today = _tz.localdate()
-            events = obj.open_houses.filter(date__gte=today).order_by("date", "start_time")[:1]
+            events = obj.open_houses.filter(
+                date__gte=listing_today()
+            ).order_by("date", "start_time")[:1]
         event = next(iter(events), None)
         if not event or not event.date:
             return None
         start_time = event.start_time or _time(0, 0)
         end_time = event.end_time or _time(23, 59)
-        tz = _tz.get_current_timezone()
-        try:
-            start_dt = _tz.make_aware(_dt.combine(event.date, start_time), tz)
-            end_dt = _tz.make_aware(_dt.combine(event.date, end_time), tz)
-        except Exception:
-            start_dt = _dt.combine(event.date, start_time)
-            end_dt = _dt.combine(event.date, end_time)
+        start_dt = _dt.combine(event.date, start_time, tzinfo=LISTING_TZ)
+        end_dt = _dt.combine(event.date, end_time, tzinfo=LISTING_TZ)
         url = (getattr(event, "livestream_url", None) or "").strip() or None
         return {
             "start": start_dt.isoformat(),
@@ -231,7 +240,7 @@ class PropertySerializer(serializers.ModelSerializer):
         events = getattr(obj, LIVESTREAM_OPEN_HOUSE_ATTR, None)
         if events is not None:
             return bool(events)
-        today = timezone.localdate()
+        today = listing_today()
         return (
             obj.open_houses.filter(date__gte=today)
             .annotate(_livestream_trim=Trim("livestream_url"))
@@ -664,10 +673,10 @@ class ListingSubmissionSerializer(serializers.ModelSerializer):
             "status", "status_label", "address_line_1", "address_line_2", "city",
             "province", "postal_code", "country", "property_type", "ownership_title",
             "bedrooms", "bathrooms", "storeys", "floors", "parking", "locker",
-            "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
+            "garage", "lot_size", "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
             "description", "project_name", "builder_name", "precon_property",
             "agreement_date", "occupancy_date", "original_purchase_price", "deposit_paid",
-            "assignment_fee", "consent_to_advertise", "contact_name", "contact_email",
+            "assignment_fee", "signing_amount", "consent_to_advertise", "contact_name", "contact_email",
             "contact_phone", "ownership_confirmed", "publication_consent", "review_note",
             "submitted_at", "reviewed_at", "created_at", "updated_at", "media",
         ]
@@ -722,13 +731,13 @@ class PublicListingSubmissionSerializer(serializers.ModelSerializer):
             "id", "source_label", "purpose", "address_line_1", "address_line_2", "city",
             "province", "postal_code", "country", "property_type", "ownership_title",
             "bedrooms", "bathrooms", "storeys", "floors", "parking", "locker",
-            "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
+            "garage", "lot_size", "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
             "description",
             # Assignment context shown on the public page, including the deposit
             # paid and assignment fee buyers need to compare. The seller's
             # original purchase price stays private to the reviewer.
             "project_name", "builder_name", "agreement_date", "occupancy_date", "media",
-            "deposit_paid", "assignment_fee",
+            "deposit_paid", "assignment_fee", "signing_amount",
             "precon_property", "published_at", "is_featured",
         ]
 

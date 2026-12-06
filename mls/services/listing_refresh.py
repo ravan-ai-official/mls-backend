@@ -8,6 +8,7 @@ pages still render from the local row.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 
@@ -88,11 +89,56 @@ SELECT_FIELDS_CORE = [
 ]
 
 # Optional enrichment; on 400 we retry SELECT_FIELDS_CORE.
+# Every name below was checked against query.ampre.ca/odata/$metadata on
+# 2026-12-06. TRREB uses its own names for several facts the UI shows
+# (HeatType, KitchensTotal, LivingAreaRange, LotWidth/LotDepth,
+# WashroomsType1..5, RentalItems, DenFamilyroomYN), so without these the
+# AMPRE overlay left those columns empty.
 SELECT_FIELDS_EXTENDED = [
     *SELECT_FIELDS_CORE,
     "CoveredSpaces",
     "GarageType",
+    "GarageParkingSpaces",
     "NumberOfKitchens",
+    "KitchensTotal",
+    "HeatType",
+    "HeatSource",
+    "LivingAreaRange",
+    "LotWidth",
+    "LotDepth",
+    "LotSizeUnits",
+    "RoomsAboveGrade",
+    "RoomsBelowGrade",
+    "DenFamilyroomYN",
+    "LaundryLevel",
+    "Water",
+    "RentalItems",
+    "PossessionDetails",
+    "PossessionType",
+    "PossessionDate",
+    "VirtualTourURLUnbranded",
+    "StreetNumber",
+    "StreetName",
+    "StreetSuffix",
+    "UnitNumber",
+    "PoolFeatures",
+    "LotFeatures",
+    "TaxYear",
+    "WashroomsType1",
+    "WashroomsType1Pcs",
+    "WashroomsType1Level",
+    "WashroomsType2",
+    "WashroomsType2Pcs",
+    "WashroomsType2Level",
+    "WashroomsType3",
+    "WashroomsType3Pcs",
+    "WashroomsType3Level",
+    "WashroomsType4",
+    "WashroomsType4Pcs",
+    "WashroomsType4Level",
+    "WashroomsType5",
+    "WashroomsType5Pcs",
+    "WashroomsType5Level",
 ]
 
 # Local gaps that mean detail is still on a thin DDF snapshot.
@@ -218,10 +264,101 @@ def _map_washrooms_json(row: dict) -> list[dict] | None:
     return rows or None
 
 
+_RANGE_RE = re.compile(r"(\d[\d,]*)\s*(?:-|–|to)\s*(\d[\d,]*)")
+_BOUND_RE = re.compile(r"([<>])?\s*(\d[\d,]*)\s*(\+)?")
+
+
+def parse_living_area_range(value) -> tuple[Decimal | None, Decimal | None]:
+    """TRREB LivingAreaRange ("1500-2000", "< 700", "5000+") → (min, max)."""
+    text = _str_or_join(value)
+    if not text:
+        return None, None
+    match = _RANGE_RE.search(text)
+    if match:
+        return (
+            _dec(match.group(1).replace(",", "")),
+            _dec(match.group(2).replace(",", "")),
+        )
+    match = _BOUND_RE.search(text)
+    if not match:
+        return None, None
+    number = _dec(match.group(2).replace(",", ""))
+    if match.group(1) == "<":
+        return None, number
+    if match.group(1) == ">" or match.group(3) == "+":
+        return number, None
+    return number, number
+
+
+def map_trreb_washrooms(row: dict) -> list[dict] | None:
+    """TRREB WashroomsType1..5 (count) + Pcs + Level → washroom_info rows."""
+    rows: list[dict] = []
+    for n in range(1, 6):
+        count = _int(row.get(f"WashroomsType{n}"))
+        pieces = _int(row.get(f"WashroomsType{n}Pcs"))
+        level = _str_or_join(row.get(f"WashroomsType{n}Level"))
+        if not count and pieces is None and not level:
+            continue
+        rows.append({"count": count or 1, "pieces": pieces, "level": level})
+    return rows or None
+
+
+def _lot_dimensions(row: dict) -> str | None:
+    width = _dec(row.get("LotWidth"))
+    depth = _dec(row.get("LotDepth"))
+    if width is None or depth is None or width <= 0 or depth <= 0:
+        return None
+    units = (_str_or_join(row.get("LotSizeUnits")) or "Feet").lower()
+    unit = "m" if units.startswith("met") else "ft"
+    return f"{width.normalize():f} x {depth.normalize():f} {unit}"
+
+
+def _heating(row: dict) -> str | None:
+    parts = []
+    for key in ("HeatType", "HeatSource"):
+        text = _str_or_join(row.get(key))
+        if text and text.lower() not in {"none", "unknown", "other"}:
+            parts.append(text)
+    return ", ".join(parts) or None
+
+
+def _possession(row: dict) -> str | None:
+    parts = [
+        _str_or_join(row.get("PossessionType"), 100),
+        _str_or_join(row.get("PossessionDetails"), 100),
+        _str_or_join(row.get("PossessionDate"), 20),
+    ]
+    text = " · ".join(dict.fromkeys(p for p in parts if p))
+    return text[:255] or None
+
+
+def _http_url(value) -> str | None:
+    text = _str_or_join(value, 200)
+    if not text:
+        return None
+    if not text.lower().startswith(("http://", "https://")):
+        text = f"https://{text}"
+    return text
+
+
+def _rooms_total(row: dict) -> int | None:
+    total = _int(row.get("RoomsTotal"))
+    if total:
+        return total
+    above = _int(row.get("RoomsAboveGrade")) or 0
+    below = _int(row.get("RoomsBelowGrade")) or 0
+    return (above + below) or None
+
+
 def map_ampre_row(row: dict) -> dict:
     living = _dec(row.get("LivingArea"))
     living_min = _dec(row.get("LivingAreaMinimum"))
     living_max = _dec(row.get("LivingAreaMaximum"))
+    if living_min is None and living_max is None:
+        living_min, living_max = parse_living_area_range(row.get("LivingAreaRange"))
+    # Same convention as the DDF mapper: when only a band is known, the floor
+    # doubles as living_area because valuation / comparables size-match on
+    # it. The detail UI detects living_area == minimum and shows the band.
     if living is None:
         living = living_min or living_max
 
@@ -256,7 +393,10 @@ def map_ampre_row(row: dict) -> dict:
         "bathrooms_total_integer": _int(row.get("BathroomsTotalInteger")),
         "bathrooms_partial": _int(row.get("BathroomsPartial")),
         "appliances": _str_or_join(row.get("Appliances")),
-        "other_equipment": _str_or_join(row.get("OtherEquipment")),
+        # TRREB "RentalItems" (Hot Water Tank, Furnace) is what the UI labels
+        # "Under contract"; OtherEquipment is the RESO fallback.
+        "other_equipment": _str_or_join(row.get("RentalItems"))
+        or _str_or_join(row.get("OtherEquipment")),
         "inclusions": _str_or_join(row.get("Inclusions")),
         "interior_features": _str_or_join(
             row.get("InteriorFeatures") or row.get("Features")
@@ -274,7 +414,9 @@ def map_ampre_row(row: dict) -> dict:
         "parking_total": _int(row.get("ParkingTotal")),
         "parking_features": _str_or_join(row.get("ParkingFeatures")),
         "garages": _int(
-            row.get("CoveredSpaces")
+            row.get("GarageParkingSpaces")
+            if row.get("GarageParkingSpaces") is not None
+            else row.get("CoveredSpaces")
             if row.get("CoveredSpaces") is not None
             else row.get("GarageSpaces")
         ),
@@ -285,12 +427,36 @@ def map_ampre_row(row: dict) -> dict:
             if row.get("ParkingSpaces") is not None
             else row.get("OpenParkingSpaces")
         ),
-        "kitchens": _int(row.get("NumberOfKitchens")),
-        "rooms_total": _int(row.get("RoomsTotal")),
+        "kitchens": _int(
+            row.get("KitchensTotal")
+            if row.get("KitchensTotal") is not None
+            else row.get("NumberOfKitchens")
+        ),
+        "rooms_total": _rooms_total(row),
+        "family_room_yn": _yn_bool(row.get("DenFamilyroomYN")),
         "direction_faces": _str_or_join(row.get("DirectionFaces"), 50),
         "cross_street": _str_or_join(row.get("CrossStreet")),
         "tax_legal_description": _str_or_join(row.get("TaxLegalDescription")),
-        "laundry_features": _str_or_join(row.get("LaundryFeatures")),
+        "tax_year": _int(row.get("TaxYear")),
+        # The UI's "Laundry level" reads laundry_features; TRREB's LaundryLevel
+        # ("Lower Level") is the direct answer, LaundryFeatures the fallback.
+        "laundry_features": _str_or_join(row.get("LaundryLevel"))
+        or _str_or_join(row.get("LaundryFeatures")),
+        "heating": _heating(row),
+        "possession": _possession(row),
+        "virtual_tour_url": _http_url(row.get("VirtualTourURLUnbranded")),
+        "pool_features": _str_or_join(row.get("PoolFeatures")),
+        "lot_features": _str_or_join(row.get("LotFeatures")),
+        "street_number": _str_or_join(row.get("StreetNumber"), 50),
+        "street_name": _str_or_join(row.get("StreetName"), 255),
+        "street_suffix": _str_or_join(row.get("StreetSuffix"), 50),
+        "unit_number": _str_or_join(row.get("UnitNumber"), 50),
+        "latitude": _dec(row.get("Latitude")),
+        "longitude": _dec(row.get("Longitude")),
+        "frontage_length_numeric": _dec(row.get("LotWidth")),
+        "frontage_length_numeric_units": (
+            "feet" if _dec(row.get("LotWidth")) is not None else None
+        ),
         "locker": _str_or_join(row.get("Locker"), 120),
         "link_yn": _yn_bool(row.get("LinkYN")),
         "property_features": _str_or_join(row.get("PropertyFeatures")),
@@ -303,10 +469,12 @@ def map_ampre_row(row: dict) -> dict:
         "list_office_key": _str_or_join(row.get("ListOfficeKey")),
         "cooling": _str_or_join(row.get("Cooling")),
         "basement": _str_or_join(row.get("Basement")),
-        "water_source": _str_or_join(row.get("WaterSource")),
+        "water_source": _str_or_join(row.get("WaterSource"))
+        or _str_or_join(row.get("Water")),
         "sewer": _str_or_join(row.get("Sewer")),
         "fireplace_yn": _yn_bool(row.get("FireplaceYN")),
-        "lot_size_dimensions": _str_or_join(row.get("LotSizeDimensions"), 2000),
+        "lot_size_dimensions": _str_or_join(row.get("LotSizeDimensions"), 2000)
+        or _lot_dimensions(row),
         # Keep None when AMPRE omits remarks so we do not wipe a good DDF blurb.
         "public_remarks": (
             row.get("PublicRemarks")
@@ -317,7 +485,7 @@ def map_ampre_row(row: dict) -> dict:
         "modification_timestamp": _dt(row.get("ModificationTimestamp")),
         "status_change_timestamp": _dt(row.get("ModificationTimestamp")),
     }
-    washrooms = _map_washrooms_json(row)
+    washrooms = _map_washrooms_json(row) or map_trreb_washrooms(row)
     if washrooms is not None:
         mapped["washrooms_json"] = washrooms
     return mapped
@@ -425,15 +593,31 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
             defaults.get("modification_timestamp") or timezone.now()
         )
 
-    changed = []
-    for field, value in defaults.items():
-        if value is None:
-            continue
-        if getattr(prop, field, None) != value:
-            setattr(prop, field, value)
-            changed.append(field)
+    from mls.services.listing_merge import (
+        apply_primary,
+        apply_supplement,
+    )
+
+    # TRREB is the source board, so its status/price/timestamps are the most
+    # current and move the row forward. Descriptive fields follow the shared
+    # rule: DDF stays primary, AMPRE fills gaps and its TRREB-only facts.
+    status_fields = (
+        "standard_status",
+        "list_price",
+        "previous_list_price",
+        "price_change_timestamp",
+        "close_price",
+        "close_date",
+        "modification_timestamp",
+        "status_change_timestamp",
+    )
+    changed = apply_primary(prop, {k: defaults.get(k) for k in status_fields})
+    changed += apply_supplement(
+        prop,
+        {k: v for k, v in defaults.items() if k not in status_fields},
+    )
     if changed:
-        prop.save(update_fields=changed)
+        prop.save(update_fields=sorted(set(changed)))
     return prop
 
 

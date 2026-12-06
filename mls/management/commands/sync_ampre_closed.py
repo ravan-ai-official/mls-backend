@@ -25,52 +25,33 @@ from mls.services.ampre_media import (
     is_trreb_property,
     refresh_property_media_from_ampre,
 )
+from mls.services.listing_merge import apply_primary, apply_supplement
+from mls.services.listing_refresh import SELECT_FIELDS_EXTENDED
 from mls.services.listing_sync_status import clear_cache as clear_listing_sync_status_cache
 from mls.services.sync_filters import EXCLUDE_AG_INDUSTRY_CLAUSE
 from mls.views_market import GTA_CITIES
 
 
+# Same verified field list as the on-demand overlay, plus coordinates, so
+# sold and de-listed rows carry the full detail (kitchens, washrooms, lot,
+# heating, ...) instead of a 30-field summary.
 SELECT_FIELDS = [
-    "ListingKey",
-    "ListingId",
-    "StandardStatus",
-    "ListPrice",
-    "ClosePrice",
-    "CloseDate",
-    "PreviousListPrice",
-    "PriceChangeTimestamp",
-    "UnparsedAddress",
-    "City",
-    "CityRegion",
-    "StateOrProvince",
-    "PostalCode",
-    "PropertySubType",
-    "StructureType",
-    "PropertyAttachedYN",
-    "BedroomsTotal",
-    "BedroomsAboveGrade",
-    "BedroomsBelowGrade",
-    "BathroomsTotalInteger",
-    # LivingArea / LivingAreaMinimum / LivingAreaMaximum / BuildingFeatures /
-    # CommonInterest are NOT in AMPRE Property metadata — selecting them
-    # returns HTTP 400 ("property ... is not defined in type 'Property'").
-    "AboveGradeFinishedArea",
-    "BuildingAreaTotal",
-    "YearBuilt",
-    "ApproximateAge",
-    "TaxAnnualAmount",
-    "AssociationFee",
-    "AssociationFeeFrequency",
-    "AssociationFeeIncludes",
-    "ParkingTotal",
-    "ParkingFeatures",
+    *SELECT_FIELDS_EXTENDED,
     "Latitude",
     "Longitude",
-    "PublicRemarks",
-    "OriginalEntryTimestamp",
-    "ModificationTimestamp",
-    "TransactionType",
 ]
+
+# On an active row (owned by DDF) AMPRE may still move these forward.
+_AMPRE_STATUS_FIELDS = (
+    "standard_status",
+    "list_price",
+    "previous_list_price",
+    "price_change_timestamp",
+    "close_price",
+    "close_date",
+    "modification_timestamp",
+    "status_change_timestamp",
+)
 
 
 def _dec(value):
@@ -137,49 +118,6 @@ INACTIVE_STATUS_FILTER = (
 
 # All non-ag / non-industrial types (Residential, Commercial, Retail, …).
 TYPE_CLAUSE = EXCLUDE_AG_INDUSTRY_CLAUSE
-
-# Fields written on every upsert (everything map_ampre_inactive returns
-# except category_type, which we never overwrite on existing rows).
-_UPDATE_FIELDS = [
-    "listing_id",
-    "standard_status",
-    "list_price",
-    "close_price",
-    "close_date",
-    "previous_list_price",
-    "price_change_timestamp",
-    "unparsed_address",
-    "city",
-    "city_region",
-    "state_or_province",
-    "postal_code",
-    "property_sub_type",
-    "structure_type",
-    "property_attached_yn",
-    "bedrooms_total",
-    "bedrooms_above_grade",
-    "bedrooms_below_grade",
-    "bathrooms_total_integer",
-    "living_area",
-    "living_area_minimum",
-    "living_area_maximum",
-    "above_grade_finished_area",
-    "building_area_total",
-    "year_built",
-    "tax_annual_amount",
-    "association_fee",
-    "association_fee_frequency",
-    "association_fee_includes",
-    "parking_total",
-    "parking_features",
-    "building_features",
-    "common_interest",
-    "public_remarks",
-    "original_entry_timestamp",
-    "modification_timestamp",
-    "status_change_timestamp",
-]
-
 
 class Command(BaseCommand):
     help = (
@@ -427,6 +365,7 @@ class Command(BaseCommand):
 
         to_create: list[Property] = []
         to_update: list[Property] = []
+        update_fields: set[str] = set()
         media_candidates: list[Property] = []
         created = updated = skipped = media_filled = 0
 
@@ -452,12 +391,28 @@ class Command(BaseCommand):
                     media_candidates.append(existing)
                     continue
 
-                for field, value in defaults.items():
-                    if field == "category_type":
-                        continue
-                    setattr(existing, field, value)
-                to_update.append(existing)
-                updated += 1
+                values = {
+                    k: v for k, v in defaults.items() if k != "category_type"
+                }
+                status = (values.get("standard_status") or "").strip().lower()
+                if status == "active":
+                    # DDF owns active rows: AMPRE moves status/price/time
+                    # forward and fills gaps, but never blanks DDF values.
+                    changed = apply_primary(
+                        existing,
+                        {k: values.get(k) for k in _AMPRE_STATUS_FIELDS},
+                    )
+                    changed += apply_supplement(existing, values)
+                else:
+                    # Closed / de-listed: AMPRE is the only live source, so
+                    # its values win, but a blank still never erases data.
+                    changed = apply_primary(existing, values)
+                if changed:
+                    update_fields.update(changed)
+                    to_update.append(existing)
+                    updated += 1
+                else:
+                    skipped += 1
                 media_candidates.append(existing)
             else:
                 to_create.append(
@@ -472,7 +427,7 @@ class Command(BaseCommand):
         if to_update:
             Property.objects.bulk_update(
                 to_update,
-                fields=_UPDATE_FIELDS,
+                fields=sorted(update_fields),
                 batch_size=1000,
             )
 

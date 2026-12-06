@@ -171,8 +171,10 @@ class StudioSubmissionDetailSerializer(StudioSubmissionListSerializer):
         fields = StudioSubmissionListSerializer.Meta.fields + [
             "address_line_2", "province", "postal_code", "country", "property_type",
             "ownership_title", "bedrooms", "bathrooms", "storeys", "floors", "parking",
-            "locker", "maintenance_fees", "interior_area_sqft", "available_from", "description",
+            "locker", "garage", "lot_size", "maintenance_fees", "interior_area_sqft",
+            "available_from", "description",
             "agreement_date", "occupancy_date", "original_purchase_price", "deposit_paid",
+            "signing_amount",
             "consent_to_advertise", "contact_phone",
             "ownership_confirmed", "publication_consent", "review_note", "submitted_ip",
             "submitted_user_agent", "created_at", "updated_at", "media",
@@ -200,13 +202,14 @@ class StudioSubmissionDetailSerializer(StudioSubmissionListSerializer):
 STUDIO_SUBMISSION_EDITABLE_FIELDS = [
     "address_line_1", "address_line_2", "city", "province", "postal_code",
     "property_type", "ownership_title", "bedrooms", "bathrooms", "storeys", "floors",
-    "parking", "locker", "maintenance_fees", "interior_area_sqft", "asking_price",
-    "available_from", "description", "project_name", "builder_name", "agreement_date",
-    "occupancy_date", "original_purchase_price", "deposit_paid", "assignment_fee",
-    "contact_name", "contact_email", "contact_phone",
+    "parking", "locker", "garage", "lot_size", "maintenance_fees", "interior_area_sqft",
+    "asking_price", "available_from", "description", "project_name", "builder_name",
+    "agreement_date", "occupancy_date", "original_purchase_price", "deposit_paid",
+    "assignment_fee", "signing_amount", "contact_name", "contact_email", "contact_phone",
 ]
 MONEY_FIELDS = (
     "asking_price", "maintenance_fees", "original_purchase_price", "deposit_paid", "assignment_fee",
+    "signing_amount",
 )
 
 

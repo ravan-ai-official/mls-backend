@@ -11,7 +11,40 @@ from mls.services.ddf.client import (
 )
 from mls.services.ddf.mapper import map_property_defaults
 from mls.services.ddf.open_house_mapper import map_open_house_defaults
+from mls.services.listing_merge import apply_primary
 from mls.services.redis_cache import set_cached_open_houses
+
+
+def _parents_by_ddf_key(open_houses):
+    """
+    Map each open house's DDF ListingKey to the local Property row.
+
+    A listing that AMPRE wrote first is stored under its MLS number
+    (ListingId, e.g. W14235618), not DDF's numeric ListingKey. Matching on
+    ListingKey only re-fetched it as a second "parent" row and attached the
+    open house there, so the row users actually see never showed it.
+    """
+    mls_by_key = {}
+    for row in open_houses:
+        key = str(row.get("ListingKey") or "").strip()
+        if key:
+            mls_by_key.setdefault(key, str(row.get("ListingId") or "").strip())
+
+    found = {
+        prop.listing_key: prop
+        for prop in Property.objects.filter(listing_key__in=list(mls_by_key))
+    }
+    wanted_mls = {
+        mls: key for key, mls in mls_by_key.items() if key not in found and mls
+    }
+    if wanted_mls:
+        for prop in Property.objects.filter(
+            listing_id__in=list(wanted_mls)
+        ).order_by("id"):
+            key = wanted_mls.get((prop.listing_id or "").strip())
+            if key and key not in found:
+                found[key] = prop
+    return found
 
 
 def decimal_to_number(value):
@@ -130,8 +163,7 @@ def _upsert_open_house_properties(raw_properties):
 
         if key in existing:
             prop = existing[key]
-            for field, value in defaults.items():
-                setattr(prop, field, value)
+            apply_primary(prop, defaults)
             to_update.append(prop)
             if update_fields is None:
                 update_fields = [
@@ -219,11 +251,7 @@ def refresh_open_house_cache(
             "cached": cached,
         }
 
-    existing_keys = set(
-        Property.objects.filter(listing_key__in=open_house_listing_keys).values_list(
-            "listing_key", flat=True
-        )
-    )
+    existing_keys = set(_parents_by_ddf_key(open_houses))
     missing_keys = [key for key in open_house_listing_keys if key not in existing_keys]
 
     properties_upserted = 0
@@ -246,8 +274,11 @@ def refresh_open_house_cache(
         .values("media_url")[:1]
     )
 
+    parents = _parents_by_ddf_key(open_houses)
+    key_by_id = {prop.id: key for key, prop in parents.items()}
+
     properties = (
-        Property.objects.filter(listing_key__in=open_house_listing_keys)
+        Property.objects.filter(id__in=list(key_by_id))
         .annotate(open_house_image_url=Subquery(image_url_subquery))
         .only(
             "id",
@@ -266,7 +297,9 @@ def refresh_open_house_cache(
         )
     )
 
-    properties_by_key = {prop.listing_key: prop for prop in properties}
+    # Keyed by DDF ListingKey (what each open house row carries), valued by
+    # the local row, whatever key that row is stored under.
+    properties_by_key = {key_by_id[prop.id]: prop for prop in properties}
     persist_result = persist_open_houses(open_houses, properties_by_key)
 
     combined = []
@@ -296,6 +329,16 @@ def refresh_open_house_cache(
             f"Stored {persist_result['stored_count']:,} Open House rows; "
             f"Redis cache has {len(combined):,} events."
         )
+
+    from mls.models import ListingSyncStatus
+
+    ListingSyncStatus.objects.update_or_create(
+        key="ddf_open_houses",
+        defaults={
+            "last_successful_at": timezone.now(),
+            "listing_count": persist_result["stored_count"],
+        },
+    )
 
     return {
         "candidate_property_count": len(open_house_listing_keys),

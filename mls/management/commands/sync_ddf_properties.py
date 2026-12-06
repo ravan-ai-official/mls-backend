@@ -16,11 +16,17 @@ from mls.models import (
 from mls.services.ddf.client import fetch_all_properties, iter_property_pages
 from mls.services.ddf.converters import (
     safe_bool,
+    safe_datetime,
     safe_decimal,
     safe_int,
     safe_str,
 )
 from mls.services.ddf.mapper import map_property_defaults
+from mls.services.listing_merge import apply_primary
+
+# ListingSyncStatus row holding the newest DDF ModificationTimestamp that a
+# fully successful run has stored. Incremental runs resume from it.
+WATERMARK_KEY = "ddf_watermark"
 from mls.services.map_aggregates import rebuild_h3_aggregates
 from mls.services.sync_filters import (
     EXCLUDE_AG_INDUSTRY_CLAUSE,
@@ -70,6 +76,17 @@ def _clamp_decimal(value, max_digits, decimal_places):
     if abs(number) > max_abs:
         return None
     return number
+
+
+def _odata_ts(value):
+    """UTC 'YYYY-MM-DDTHH:MM:SSZ' literal for OData $filter."""
+    from datetime import timezone as dt_timezone
+
+    return (
+        value.astimezone(dt_timezone.utc)
+        .replace(microsecond=0)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
 
 
 def _safe_property_defaults(raw_data):
@@ -227,25 +244,40 @@ class Command(BaseCommand):
             ),
         )
 
+        parser.add_argument(
+            "--skip-ampre-enrich",
+            action="store_true",
+            help=(
+                "Do not fill TRREB-only facts (kitchens, garage, washrooms, "
+                "brokerage, ...) from AMPRE after each DDF batch."
+            ),
+        )
+
     def build_incremental_filter(self):
         """
         Build the DDF filter used for an incremental sync.
 
-        The overlap window helps avoid missing records modified close
-        to the boundary between two sync runs.
+        Resumes from the stored DDF watermark: the newest DDF
+        ModificationTimestamp a fully successful run has stored. The old
+        fallback (newest modification_timestamp on any DDF-category row) is
+        also moved forward by AMPRE writes, which could skip DDF changes.
+        The overlap window covers records modified near the boundary.
         """
-        latest_property = (
-            Property.objects
-            .filter(category_type=Property.DDF)
-            .order_by("-modification_timestamp")
-            .first()
-        )
+        watermark = ListingSyncStatus.objects.filter(key=WATERMARK_KEY).first()
+        latest_timestamp = watermark.last_successful_at if watermark else None
 
-        latest_timestamp = (
-            latest_property.modification_timestamp
-            if latest_property
-            else None
-        )
+        if latest_timestamp is None:
+            latest_property = (
+                Property.objects
+                .filter(category_type=Property.DDF)
+                .order_by("-modification_timestamp")
+                .first()
+            )
+            latest_timestamp = (
+                latest_property.modification_timestamp
+                if latest_property
+                else None
+            )
 
         cutoff = (
             latest_timestamp or timezone.now()
@@ -254,7 +286,7 @@ class Command(BaseCommand):
         )
 
         return and_filters(
-            f"ModificationTimestamp gt {cutoff.isoformat()}",
+            f"ModificationTimestamp gt {_odata_ts(cutoff)}",
             EXCLUDE_AG_INDUSTRY_CLAUSE,
         )
 
@@ -275,6 +307,8 @@ class Command(BaseCommand):
             raise CommandError(
                 "--max-pages-per-tier must be at least 1."
             )
+
+        self.skip_ampre_enrich = bool(options.get("skip_ampre_enrich"))
 
         cache_is_empty = not Property.objects.filter(
             category_type=Property.DDF
@@ -359,6 +393,8 @@ class Command(BaseCommand):
             connections.close_all()
             downloaded_count = 0
             page_count = 0
+            had_failures = False
+            max_seen_ts = None
             batch_size = max(100, int(options["batch_size"]))
             buffer: list = []
             pages_iter = iter_property_pages(
@@ -370,15 +406,16 @@ class Command(BaseCommand):
 
             def flush_chunk(chunk):
                 """Write chunk; on numeric overflow, bisect until bad rows skip."""
-                nonlocal downloaded_count
+                nonlocal downloaded_count, had_failures
                 if not chunk:
                     return
                 try:
-                    self.process_batch(
+                    written = self.process_batch(
                         chunk,
                         insert_new_only=options["insert_new_only"],
                         repair_media=options["repair_media"],
                     )
+                    self.enrich_written_rows(written)
                     downloaded_count += len(chunk)
                     self.stdout.write(
                         f"Committed batch of {len(chunk):,} "
@@ -403,6 +440,7 @@ class Command(BaseCommand):
                         flush_chunk(chunk[:mid])
                         flush_chunk(chunk[mid:])
                         return
+                    had_failures = True
                     self.stderr.write(
                         self.style.WARNING(
                             f"Batch upsert failed ({len(chunk):,} rows): "
@@ -419,9 +457,16 @@ class Command(BaseCommand):
                 flush_chunk(chunk)
 
             for page in pages_iter:
+                if not isinstance(page, list):
+                    # The generator's final yield is the page total.
+                    continue
                 page_count += 1
                 if not page:
                     continue
+                for row in page:
+                    ts = safe_datetime(row.get("ModificationTimestamp"))
+                    if ts and (max_seen_ts is None or ts > max_seen_ts):
+                        max_seen_ts = ts
                 buffer.extend(page)
                 while len(buffer) >= batch_size:
                     # Keep remainder in buffer; flush exact batch_size.
@@ -439,25 +484,54 @@ class Command(BaseCommand):
             )
 
             if downloaded_count == 0:
+                # Nothing changed upstream. Keep going: open houses still
+                # need refreshing and the sync status must show this run
+                # succeeded (returning here made a quiet hour look stale).
                 self.stdout.write(
-                    "No properties returned."
+                    "No changed properties returned."
                 )
-                return
 
-        self.stdout.write(
-            "Rebuilding H3 map aggregates..."
-        )
+            # Advance the resume point only after a complete, error-free
+            # pass, so a failed batch is fetched again next run.
+            if (
+                max_seen_ts is not None
+                and not had_failures
+                and not max_pages
+            ):
+                current = ListingSyncStatus.objects.filter(
+                    key=WATERMARK_KEY
+                ).first()
+                if current is None or max_seen_ts > current.last_successful_at:
+                    ListingSyncStatus.objects.update_or_create(
+                        key=WATERMARK_KEY,
+                        defaults={
+                            "last_successful_at": max_seen_ts,
+                            "listing_count": downloaded_count,
+                        },
+                    )
+            elif had_failures:
+                self.stderr.write(
+                    self.style.WARNING(
+                        "Some batches failed; the DDF watermark was not "
+                        "advanced, so the next run fetches them again."
+                    )
+                )
 
-        aggregate_cells = (
-            rebuild_h3_aggregates()
-        )
-
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Built {aggregate_cells:,} "
-                "aggregate cells."
+        if downloaded_count:
+            self.stdout.write(
+                "Rebuilding H3 map aggregates..."
             )
-        )
+
+            aggregate_cells = (
+                rebuild_h3_aggregates()
+            )
+
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Built {aggregate_cells:,} "
+                    "aggregate cells."
+                )
+            )
 
         # Open-house tab reads Postgres OpenHouse rows; keep them in sync
         # with the Active catalogue after every property pull.
@@ -703,13 +777,14 @@ class Command(BaseCommand):
                 start:start + batch_size
             ]
 
-            self.process_batch(
+            written = self.process_batch(
                 batch,
                 insert_new_only=(
                     insert_new_only
                 ),
                 repair_media=repair_media,
             )
+            self.enrich_written_rows(written)
 
             self.stdout.write(
                 f"Processed batch "
@@ -766,6 +841,28 @@ class Command(BaseCommand):
         # (unchanged ModificationTimestamp skips the expensive delete+insert).
         rooms_by_listing_key = {}
         media_by_listing_key = {}
+        written_listing_keys: set[str] = set()
+
+        # The same listing can already exist under its board MLS number
+        # (ListingId, e.g. W14235618) when AMPRE wrote it first. Matching on
+        # ListingKey alone created a second row for it, so every card, search
+        # result and comparable could show the listing twice.
+        unmatched_mls = {
+            str(data.get("ListingId")).strip(): data["ListingKey"]
+            for data in batch
+            if data.get("ListingKey")
+            and data["ListingKey"] not in existing
+            and data.get("ListingId")
+        }
+        if unmatched_mls:
+            for prop in (
+                Property.objects
+                .filter(listing_id__in=list(unmatched_mls))
+                .order_by("id")
+            ):
+                ddf_key = unmatched_mls.get((prop.listing_id or "").strip())
+                if ddf_key and ddf_key not in existing:
+                    existing[ddf_key] = prop
 
         for data in batch:
             key = data.get(
@@ -789,9 +886,13 @@ class Command(BaseCommand):
             }:
                 continue
 
+            # History and first-seen rows are keyed by the row's own
+            # listing_key, which is the MLS number when AMPRE created it.
+            row_key = existing[key].listing_key if key in existing else key
+
             first_seen_rows.append(
                 (
-                    key,
+                    row_key,
                     defaults.get(
                         "modification_timestamp"
                     )
@@ -865,14 +966,9 @@ class Command(BaseCommand):
                     or old_status != new_status
                 )
 
-                for field, value in (
-                    defaults.items()
-                ):
-                    setattr(
-                        prop,
-                        field,
-                        value,
-                    )
+                # DDF wins wherever it sends a value; a blank DDF field keeps
+                # whatever AMPRE filled (kitchens, garage, brokerage, ...).
+                apply_primary(prop, defaults)
 
                 properties_to_update.append(
                     prop
@@ -881,7 +977,7 @@ class Command(BaseCommand):
                 if snapshot_changed:
                     snapshot_rows.append(
                         (
-                            key,
+                            row_key,
                             new_price,
                             new_status,
                             new_modification_timestamp,
@@ -914,15 +1010,15 @@ class Command(BaseCommand):
                     )
                 )
 
-            rooms_by_listing_key[key] = (
-                data.get("Rooms")
-                or []
-            )
+            # Replace child rows only when DDF actually sends some: a listing
+            # with no DDF rooms/photos keeps the ones AMPRE supplied.
+            if data.get("Rooms"):
+                rooms_by_listing_key[row_key] = data["Rooms"]
 
-            media_by_listing_key[key] = (
-                data.get("Media")
-                or []
-            )
+            if data.get("Media"):
+                media_by_listing_key[row_key] = data["Media"]
+
+            written_listing_keys.add(row_key)
 
         if property_objs:
             # ignore_conflicts: if AMPRE inserted the same listing_key
@@ -1145,6 +1241,34 @@ class Command(BaseCommand):
             bulk_record_property_snapshots(
                 snapshot_rows
             )
+
+        return written_listing_keys
+
+    def enrich_written_rows(self, listing_keys):
+        """Fill TRREB-only facts from AMPRE on rows this run just wrote.
+
+        Runs after the DDF batch has committed so a slow or failing AMPRE
+        request never rolls back DDF data. Soft-fails.
+        """
+        # Only a real run (handle) turns enrichment on; direct process_batch
+        # callers such as tests never reach the network.
+        if not listing_keys or getattr(self, "skip_ampre_enrich", True):
+            return 0
+        from mls.services.listing_merge import enrich_from_ampre
+
+        props = list(
+            Property.objects.filter(listing_key__in=list(listing_keys))
+        )
+        try:
+            updated = enrich_from_ampre(props)
+        except Exception as exc:
+            self.stderr.write(
+                self.style.WARNING(f"AMPRE enrichment skipped: {exc}")
+            )
+            return 0
+        if updated:
+            self.stdout.write(f"AMPRE filled TRREB-only facts on {updated:,} rows.")
+        return updated
 
     def sync_open_houses(self, headers):
         """Persist upcoming Open House rows and refresh the Redis cache."""
