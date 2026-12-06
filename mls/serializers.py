@@ -724,9 +724,11 @@ class PublicListingSubmissionSerializer(serializers.ModelSerializer):
             "bedrooms", "bathrooms", "storeys", "floors", "parking", "locker",
             "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
             "description",
-            # Assignment context that is safe to publish; the seller's purchase
-            # price, deposit and assignment fee stay private to the reviewer.
+            # Assignment context shown on the public page, including the deposit
+            # paid and assignment fee buyers need to compare. The seller's
+            # original purchase price stays private to the reviewer.
             "project_name", "builder_name", "agreement_date", "occupancy_date", "media",
+            "deposit_paid", "assignment_fee",
             "precon_property", "published_at", "is_featured",
         ]
 
