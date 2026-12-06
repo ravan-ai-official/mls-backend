@@ -194,7 +194,47 @@ def city_match_q(city: str) -> Q:
     parenthesised prefix keeps "Richmond Hill" from matching "Richmond".
     """
     city = (city or "").strip()
-    return Q(city__iexact=city) | Q(city__istartswith=f"{city} (")
+    # TRREB also codes cities by district or part of town: "Toronto C01",
+    # "Toronto W05", "London East". Those belong to the city too; without them
+    # "Toronto" counted barely half its listings. The prefix test can use the
+    # city index; the regex then keeps "Richmond Hill" out of "Richmond".
+    district = rf"^{re.escape(city)} ({_district_pattern(city)})( \(.*\))?$"
+    return (
+        Q(city__iexact=city)
+        | Q(city__istartswith=f"{city} (")
+        | (Q(city__istartswith=f"{city} ") & Q(city__iregex=district))
+    )
+
+
+# District codes TRREB appends to a city name: "Toronto C01", "Toronto W05".
+_DISTRICT_CODE = r"[A-Za-z]{1,2}[0-9]{1,2}"
+# Cities the board also splits by part of town ("London East"). Kept to a
+# list: elsewhere "Perth East" or "Huron East" is its own municipality.
+_PART_OF_TOWN = r"east|west|north|south|central"
+_PART_OF_TOWN_CITIES = {"london"}
+
+
+def _district_pattern(city: str) -> str:
+    if city.strip().lower() in _PART_OF_TOWN_CITIES:
+        return f"{_DISTRICT_CODE}|{_PART_OF_TOWN}"
+    return _DISTRICT_CODE
+
+
+def city_base_name(raw: str) -> str:
+    """The city a catalogue spelling belongs to.
+
+    'Toronto (Annex)' → 'Toronto', 'Toronto C01' → 'Toronto',
+    'London East' → 'London'. Anything else is returned trimmed.
+    """
+    value = (raw or "").strip()
+    if " (" in value:
+        value = value.split(" (", 1)[0].strip()
+    match = re.match(rf"^(.+?)\s+({_DISTRICT_CODE}|{_PART_OF_TOWN})$", value, re.IGNORECASE)
+    if match:
+        base, suffix = match.group(1).strip(), match.group(2)
+        if re.fullmatch(_DISTRICT_CODE, suffix) or base.lower() in _PART_OF_TOWN_CITIES:
+            return base
+    return value
 
 
 def with_rent_amount(qs):

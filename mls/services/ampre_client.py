@@ -133,6 +133,28 @@ def fetch_property_page(
     return all_rows
 
 
+def fetch_property_count(filter_expression: str, timeout: float | None = None) -> int:
+    """How many AMPRE Property rows match, without fetching any (``$count``)."""
+    query = "&".join(
+        quote(key, safe=_SAFE_KEY_CHARS) + "=" + quote(value, safe=_SAFE_VALUE_CHARS)
+        for key, value in (("$filter", filter_expression), ("$top", "0"), ("$count", "true"))
+    )
+    try:
+        response = requests.get(
+            f"{_base_url()}/Property?{query}",
+            headers=_headers(),
+            timeout=DEFAULT_TIMEOUT_SECONDS if timeout is None else float(timeout),
+        )
+        response.raise_for_status()
+        count = (response.json() or {}).get("@odata.count")
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("AMPRE Property count failed: %s", exc)
+        raise AmpreClientError(str(exc)) from exc
+    if not isinstance(count, int):
+        raise AmpreClientError("AMPRE did not return a count.")
+    return count
+
+
 def fetch_media_page(
     filter_expression: str | None = None,
     select_fields: Iterable[str] | None = None,

@@ -18,6 +18,7 @@ from .views_schools import SchoolsNearAPIView, SchoolsSearchAPIView, TopSchoolsA
 from .views_climate import ClimateRiskAPIView
 from .views_sitemap import SitemapListingKeysView
 from .views_market import (
+    MarketListingActivityAPIView,
     CatalogStatsBulkAPIView,
     MarketCitiesAPIView,
     MarketSoldTrendsAPIView,
@@ -144,6 +145,7 @@ urlpatterns = [
     path('properties/facets/', PropertyFacetsAPIView.as_view(), name='property-facets'),
     path('market/sold-trends/', MarketSoldTrendsAPIView.as_view(), name='market-sold-trends'),
     path('market/cities/', MarketCitiesAPIView.as_view(), name='market-cities'),
+    path('market/listing-activity/', MarketListingActivityAPIView.as_view(), name='market-listing-activity'),
     path('market/recent-sales/', RecentSalesAPIView.as_view(), name='market-recent-sales'),
     path('catalog-stats/bulk/', CatalogStatsBulkAPIView.as_view(), name='catalog-stats-bulk'),
     path('stats/platform/', PlatformStatsAPIView.as_view(), name='stats-platform'),

@@ -3541,7 +3541,7 @@ class ListingTrendsAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        cache_key = f"listing-trends:{city.lower()}:{fsa}:{window_months}"
+        cache_key = f"listing-trends:v2:{city.lower()}:{fsa}:{window_months}"
         cached = cache.get(cache_key)
         if cached is not None:
             return Response(cached)

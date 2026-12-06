@@ -37,6 +37,7 @@ from .services.query_helpers import (
     _apply_location_filters,
     _build_search_q,
     cities_match_q,
+    city_base_name,
     city_match_q,
     delisted_status_q,
     price_field_for,
@@ -312,16 +313,14 @@ GTA_CITIES: list[str] = [
     "Milton",
 ]
 
-MARKET_CITIES_CACHE_KEY = "market-cities:v1"
+MARKET_CITIES_CACHE_KEY = "market-cities:v2"
 MARKET_CITIES_CACHE_TTL = 60 * 30
 
 
 def _city_base_name(raw: str) -> str:
-    """Strip neighbourhood qualifiers: 'Toronto (Annex)' → 'Toronto'."""
-    value = (raw or "").strip()
-    if " (" in value:
-        value = value.split(" (", 1)[0].strip()
-    return value
+    """Strip neighbourhood and district qualifiers: 'Toronto (Annex)' and
+    'Toronto C01' → 'Toronto'."""
+    return city_base_name(raw)
 
 
 def _market_cities_from_db(limit: int = 24) -> list[dict[str, Any]]:
@@ -884,6 +883,141 @@ def build_sold_trends_payload(
     return payload
 
 
+# --------------------------------------------------------------------------
+# Listing activity: new listings per month and active inventory today, from
+# the whole TRREB board (AMPRE) rather than this site's catalogue. The local
+# table only holds listings that are live now, so counting it by entry month
+# showed 2 new Toronto listings a year ago instead of thousands.
+# --------------------------------------------------------------------------
+
+LISTING_ACTIVITY_FRESH_SECONDS = 60 * 60 * 6
+LISTING_ACTIVITY_STALE_SECONDS = 60 * 60 * 24 * 7
+
+
+def _listing_scope_clause(
+    city: str, property_sub_types: list[str] | None, community: str | None
+) -> str:
+    """City / type / community part of an AMPRE filter, for-sale only (a
+    lease is not part of the sale market these charts describe)."""
+    quoted = city.replace("'", "''")
+    clause = f"startswith(City,'{quoted}') and TransactionType eq 'For Sale'"
+    if property_sub_types:
+        subtype_clause = " or ".join(
+            f"startswith(PropertySubType,'{t.replace(chr(39), chr(39) * 2)}')" for t in property_sub_types
+        )
+        clause += f" and ({subtype_clause})"
+    if community:
+        clause += f" and CityRegion eq '{community.replace(chr(39), chr(39) * 2)}'"
+    return clause
+
+
+def build_listing_activity(
+    city: str,
+    window_months: int,
+    property_sub_types: list[str] | None = None,
+    community: str | None = None,
+) -> dict[str, Any]:
+    """Uncached; use get_listing_activity(). One ``$count`` query per month
+    plus one for today's actives, run concurrently. Any failure raises, so a
+    partly counted series is never shown as the market."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mls.services.ampre_client import fetch_property_count
+
+    scope = _listing_scope_clause(city, property_sub_types, community)
+    ranges = _month_ranges(window_months, timezone.now())
+    queries = [
+        f"{scope} and OriginalEntryTimestamp ge {start}T00:00:00Z "
+        f"and OriginalEntryTimestamp lt {end}T00:00:00Z"
+        for start, end in ranges
+    ]
+    queries.append(f"{scope} and StandardStatus eq 'Active'")
+
+    with ThreadPoolExecutor(max_workers=min(SOLD_FETCH_WORKERS, len(queries))) as pool:
+        counts = list(pool.map(lambda q: fetch_property_count(q, timeout=20), queries))
+
+    # Only whole months: the window's first range starts mid-month and the
+    # current month is still running, and either would chart as a slump.
+    current = timezone.now().strftime("%Y-%m")
+    months = [
+        {"month": start[:7], "new_listings": count}
+        for (start, _end), count in zip(ranges, counts[:-1])
+        if start.endswith("-01") and start[:7] != current
+    ]
+    return {
+        "city": city,
+        "community": community or None,
+        "window_months": window_months,
+        "months": months[-window_months:],
+        "active_now": counts[-1],
+        "generated_at": timezone.now().isoformat(),
+        "stale": False,
+        "source": "TRREB (AMPRE), for-sale listings",
+    }
+
+
+def get_listing_activity(
+    city: str,
+    window_months: int,
+    property_sub_types: list[str] | None = None,
+    community: str | None = None,
+) -> dict[str, Any]:
+    digest = hashlib.md5(
+        (
+            city.lower()
+            + "#"
+            + "|".join(sorted(t.lower() for t in property_sub_types or []))
+            + "#"
+            + (community or "").lower()
+        ).encode()
+    ).hexdigest()
+    fresh_key = f"listing-activity:v1:{digest}:{window_months}"
+    stale_key = f"{fresh_key}:last-good"
+    cached = cache.get(fresh_key)
+    if cached is not None:
+        return cached
+    try:
+        payload = build_listing_activity(city, window_months, property_sub_types, community)
+    except AmpreClientError:
+        last_good = cache.get(stale_key)
+        if last_good is None:
+            raise
+        return {**last_good, "stale": True}
+    cache.set(fresh_key, payload, LISTING_ACTIVITY_FRESH_SECONDS)
+    cache.set(stale_key, payload, LISTING_ACTIVITY_STALE_SECONDS)
+    return payload
+
+
+class MarketListingActivityAPIView(APIView):
+    """GET /api/mls/market/listing-activity/?city=&window=12m[&property_type=&community=]
+
+    New for-sale listings per month and active inventory today across the
+    TRREB board. Counts of listings only (no sold prices), so it is public.
+    """
+
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        city = (request.query_params.get("city") or "").strip()[:60]
+        if len(city) < 2:
+            return Response({"error": "Provide city."}, status=status.HTTP_400_BAD_REQUEST)
+        city = city_base_name(city)
+        window_months = _parse_window_months(request.query_params.get("window"), default=12)
+        property_type = (request.query_params.get("property_type") or "").strip().lower()
+        community = (request.query_params.get("community") or "").strip()[:120]
+        try:
+            payload = get_listing_activity(
+                city, window_months, SOLD_PROPERTY_TYPES.get(property_type), community or None
+            )
+        except AmpreClientError as exc:
+            logger.warning("listing-activity upstream failure for %s: %s", city, exc)
+            return Response(
+                {"error": "Listing activity is temporarily unavailable."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response(payload)
+
+
 class CatalogStatsBulkAPIView(APIView):
     """GET /api/catalog-stats/bulk/ - per-city active-catalog aggregates.
 
@@ -954,7 +1088,7 @@ class CatalogStatsBulkAPIView(APIView):
             "|".join(sorted(c.lower() for c in cities)).encode()
         ).hexdigest()
         cache_key = (
-            f"catalog-stats-bulk:v5:{scope or 'cities'}:"
+            f"catalog-stats-bulk:v6:{scope or 'cities'}:"
             f"{int(include_sold)}:sold{int(can_view_sold)}:{cities_digest}"
         )
         cached = cache.get(cache_key)
