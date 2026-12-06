@@ -33,6 +33,7 @@ from mls.serializers_studio import (
     StudioPreconWriteSerializer,
     StudioSubmissionDetailSerializer,
     StudioSubmissionListSerializer,
+    StudioSubmissionUpdateSerializer,
     SubmissionDecisionSerializer,
 )
 from mls.services.submission_notifications import send_submission_decision_email
@@ -354,6 +355,24 @@ class StudioSubmissionDetailAPIView(APIView):
 
     def get(self, request, pk):
         submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)
+        data = StudioSubmissionDetailSerializer(submission).data
+        data["allowed_decisions"] = sorted(ALLOWED_DECISIONS.get(submission.status, ()))
+        return Response(data)
+
+    def patch(self, request, pk):
+        """Staff corrections to the submitted details (any status but draft).
+
+        An approved assignment is live, so the edit shows on its public page.
+        """
+        submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)
+        serializer = StudioSubmissionUpdateSerializer(submission, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        changed = list(serializer.validated_data.keys())
+        if changed:
+            for field, value in serializer.validated_data.items():
+                setattr(submission, field, value)
+            submission.save(update_fields=[*changed, "updated_at"])
+        submission = _submission_queryset().get(pk=pk)
         data = StudioSubmissionDetailSerializer(submission).data
         data["allowed_decisions"] = sorted(ALLOWED_DECISIONS.get(submission.status, ()))
         return Response(data)

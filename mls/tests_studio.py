@@ -171,3 +171,59 @@ class SavePreconCreateTests(SimpleTestCase):
         precon.save.assert_called_once()
         self.assertIs(result, precon)
         self.assertEqual(precon.developer_name, "Acme")
+
+
+class SubmissionEditTests(SimpleTestCase):
+    """PATCH /studio/submissions/<id>/: staff corrections to submitted details."""
+
+    def patch(self, body, user=None, subject=None):
+        request = APIRequestFactory().patch("/x/", body, format="json")
+        force_authenticate(request, user=user or staff())
+        subject = subject or submission()
+        subject.save = mock.Mock()
+        with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
+            views_studio, "_submission_queryset"
+        ), mock.patch.object(views_studio, "StudioSubmissionDetailSerializer") as serializer:
+            serializer.return_value.data = {}
+            response = views_studio.StudioSubmissionDetailAPIView.as_view()(request, pk=7)
+        return response, subject
+
+    def test_non_staff_is_refused(self):
+        response, subject = self.patch({"city": "Toronto"}, user=staff(is_staff=False))
+        self.assertEqual(response.status_code, 403)
+        subject.save.assert_not_called()
+
+    def test_saves_only_the_sent_fields(self):
+        response, subject = self.patch({"city": "Toronto", "asking_price": "899000.00", "parking": "1 owned"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(subject.city, "Toronto")
+        self.assertEqual(str(subject.asking_price), "899000.00")
+        self.assertEqual(
+            sorted(subject.save.call_args.kwargs["update_fields"]),
+            sorted(["city", "asking_price", "parking", "updated_at"]),
+        )
+
+    def test_status_and_consents_are_not_editable(self):
+        response, subject = self.patch({"status": "approved", "publication_consent": True, "city": "Brampton"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(subject.status, Status.SUBMITTED)
+        self.assertNotIn("status", subject.save.call_args.kwargs["update_fields"])
+        self.assertNotIn("publication_consent", subject.save.call_args.kwargs["update_fields"])
+
+    def test_rejects_blank_required_field(self):
+        response, subject = self.patch({"address_line_1": "  "})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("address_line_1", response.data)
+        subject.save.assert_not_called()
+
+    def test_rejects_negative_amounts(self):
+        response, subject = self.patch({"deposit_paid": "-5", "assignment_fee": "-1"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("deposit_paid", response.data)
+        self.assertIn("assignment_fee", response.data)
+        subject.save.assert_not_called()
+
+    def test_empty_body_saves_nothing(self):
+        response, subject = self.patch({})
+        self.assertEqual(response.status_code, 200)
+        subject.save.assert_not_called()
