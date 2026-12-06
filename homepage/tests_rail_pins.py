@@ -4,7 +4,8 @@ from datetime import date
 from unittest import mock
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.core.cache import cache
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from homepage.models import HomepageRailPin, ProfitableInvestment, SoldBelowPurchase
@@ -16,13 +17,19 @@ def url(rail: str) -> str:
     return f"/api/mls/studio/rail-pins/{rail}/"
 
 
-def _no_photos(rows):
+def _no_photos(rows, **_kwargs):
     return [{**row, "image_url": row.get("image_url") or "https://img.example/x.jpg"} for row in rows]
 
 
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "rail-pin-tests"}}
+)
+@mock.patch("homepage.services.feeds._profitable_from_ampre", return_value=[])
+@mock.patch("homepage.services.feeds._sold_below_from_ampre", return_value=[])
 @mock.patch("homepage.services.feeds._attach_sold_below_photos", side_effect=_no_photos)
 class StudioRailPinTests(TestCase):
     def setUp(self):
+        cache.clear()  # ranked rails are cached between calls
         self.staff = get_user_model().objects.create_user(username="rail-staff", password="x", is_staff=True)
         self.client = APIClient()
         self.client.force_authenticate(user=self.staff)
@@ -54,13 +61,13 @@ class StudioRailPinTests(TestCase):
             previous_close_date=date(2025, 2, 1),
         )
 
-    def test_requires_staff(self, _photos):
+    def test_requires_staff(self, _photos, *_live):
         self.assertEqual(APIClient().get(url("sold-below")).status_code, 401)
 
-    def test_unknown_rail(self, _photos):
+    def test_unknown_rail(self, _photos, *_live):
         self.assertEqual(self.client.get(url("nope")).status_code, 404)
 
-    def test_pin_lists_and_leads_feed(self, _photos):
+    def test_pin_lists_and_leads_feed(self, _photos, *_live):
         response = self.client.patch(url("sold-below"), {"key": "SB-1", "pinned": True, "order": 1}, format="json")
         self.assertEqual(response.status_code, 200, response.content)
         self.assertTrue(response.json()["pinned"])
@@ -76,24 +83,24 @@ class StudioRailPinTests(TestCase):
         self.assertEqual(payload["pinned_count"], 1)
         self.assertEqual(len({row["listing_key"] for row in payload["results"]}), len(payload["results"]))
 
-    def test_pin_survives_feed_rebuild(self, _photos):
+    def test_pin_survives_feed_rebuild(self, _photos, *_live):
         self.client.patch(url("sold-below"), {"key": "SB-1", "pinned": True, "order": None}, format="json")
         SoldBelowPurchase.objects.all().delete()  # nightly job replaces rows wholesale
         payload = feeds.sold_below_purchase(limit=3)
         self.assertEqual(payload["results"][0]["listing_key"], "SB-1")
 
-    def test_pins_ignore_city_preference(self, _photos):
+    def test_pins_ignore_city_preference(self, _photos, *_live):
         self.client.patch(url("profitable"), {"key": "PI-1", "pinned": True}, format="json")
         payload = feeds.profitable_investments(limit=3, cities=["Toronto"])
         self.assertEqual(payload["results"][0]["listing_key"], "PI-1")
 
-    def test_unpin(self, _photos):
+    def test_unpin(self, _photos, *_live):
         self.client.patch(url("profitable"), {"key": "PI-1", "pinned": True}, format="json")
         response = self.client.patch(url("profitable"), {"key": "PI-1", "pinned": False}, format="json")
         self.assertEqual(response.status_code, 200)
         self.assertFalse(HomepageRailPin.objects.exists())
 
-    def test_rejects_bad_input(self, _photos):
+    def test_rejects_bad_input(self, _photos, *_live):
         bad_order = self.client.patch(url("sold-below"), {"key": "SB-1", "pinned": True, "order": 0}, format="json")
         self.assertEqual(bad_order.status_code, 400)
         missing = self.client.patch(url("sold-below"), {"key": "NOPE", "pinned": True}, format="json")
@@ -101,7 +108,7 @@ class StudioRailPinTests(TestCase):
         no_flag = self.client.patch(url("sold-below"), {"key": "SB-1"}, format="json")
         self.assertEqual(no_flag.status_code, 400)
 
-    def test_new_assignments_pin(self, _photos):
+    def test_new_assignments_pin(self, _photos, *_live):
         sub = ListingSubmission.objects.create(
             submitted_by=self.staff,
             submitter_type=ListingSubmission.SubmitterType.choices[0][0],

@@ -8,7 +8,10 @@ the frontend, so these run a few times an hour, not per visitor.
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from typing import Any, Callable, Iterable
 
 from django.core.cache import cache
 from django.db.models import F, Q
@@ -72,6 +75,29 @@ def _cached(key: str, ttl: int, build):
     return value
 
 
+def _cached_in_background(key: str, ttl: int, build: Callable[[], Any], default: Any) -> Any:
+    """Cached value, or ``default`` now while one background thread builds it.
+
+    For slow upstream pulls (AMPRE closed history takes 15-25 s a city) that a
+    page request must never wait on. ``build`` must not touch the database.
+    """
+    value = cache.get(key)
+    if value is not None:
+        return value
+    if cache.add(f"{key}:building", 1, 10 * 60):
+
+        def run() -> None:
+            try:
+                cache.set(key, build(), ttl)
+            except Exception as exc:  # noqa: BLE001 — background warm only
+                logger.warning("Background build of %s failed: %s", key, exc)
+            finally:
+                cache.delete(f"{key}:building")
+
+        threading.Thread(target=run, name=f"warm:{key}", daemon=True).start()
+    return default
+
+
 def _with_brokerage_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Add ``listing_brokerage`` (the listing office) to feed rows, so these
     rails' cards can show it like every other listing card. Sold rows are
@@ -121,32 +147,139 @@ def _local_by_mls(mls_numbers: Iterable[str]) -> dict[str, str]:
     )
 
 
-def _ampre_primary_photos(mls_numbers: Iterable[str]) -> dict[str, str]:
-    """Preferred/first AMPRE MediaURL per TRREB MLS / ListingKey.
+AMPRE_PHOTO_TTL = 7 * 24 * 60 * 60
+AMPRE_PHOTO_MISS_TTL = 6 * 60 * 60
+AMPRE_PHOTO_WORKERS = 8
+AMPRE_PHOTO_BATCH = 40
 
-    Price-drop deals come from AMPRE and often are not in the local DDF
-    catalogue yet, so ``_photos`` has nothing to join. Hitting Media for the
-    handful of ranked deals (typically ≤4) keeps the cards from rendering
-    blank while the listing sync catches up.
+
+def _ampre_batch_primary_photos(keys: list[str]) -> dict[str, str]:
+    """Preferred photo for many listings in one AMPRE Media query per 40 keys.
+
+    About 1.5 s for 12 listings, against ~2 s for each single-listing call.
+    Listings with no preferred-flagged photo are left out for the caller to
+    fetch one by one.
     """
-    from mls.services.ampre_media import fetch_ampre_photos_for_listing_id
+    from mls.services.ampre_client import fetch_media_page
+    from mls.services.ampre_media import dedupe_ampre_photos
 
     out: dict[str, str] = {}
-    for mls in mls_numbers:
-        key = (mls or "").strip()
-        if not key or key in out:
-            continue
+    for start in range(0, len(keys), AMPRE_PHOTO_BATCH):
+        chunk = keys[start : start + AMPRE_PHOTO_BATCH]
+        quoted = ",".join("'" + key.replace("'", "''") + "'" for key in chunk)
         try:
-            photos = fetch_ampre_photos_for_listing_id(key)
+            rows = fetch_media_page(
+                filter_expression=f"ResourceRecordKey in ({quoted}) and PreferredPhotoYN eq true",
+                select_fields=["ResourceRecordKey", "MediaKey", "MediaURL", "Order", "PreferredPhotoYN", "MediaCategory"],
+                top=1000,
+                max_rows=len(chunk) * 20,
+            )
         except AmpreClientError as exc:
-            logger.warning("AMPRE media miss for deal %s: %s", key, exc)
+            logger.warning("AMPRE batch media miss (%d keys): %s", len(chunk), exc)
             continue
-        if not photos:
-            continue
-        url = (photos[0].get("MediaURL") or "").strip()
-        if url:
-            out[key] = url
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            grouped.setdefault((row.get("ResourceRecordKey") or "").strip(), []).append(row)
+        for key, group in grouped.items():
+            photos = dedupe_ampre_photos(group)
+            url = ((photos[0].get("MediaURL") if photos else "") or "").strip()
+            if key and url:
+                out[key] = url
     return out
+
+
+def _ampre_photo_cache_key(key: str) -> str:
+    return f"home:ampre-photo:v1:{key}"
+
+
+def _fetch_ampre_primary_photo(key: str) -> str:
+    """One listing's first AMPRE photo, cached (misses too, for less time)."""
+    from mls.services.ampre_media import fetch_ampre_photos_for_listing_id
+
+    try:
+        photos = fetch_ampre_photos_for_listing_id(key)
+    except AmpreClientError as exc:
+        logger.warning("AMPRE media miss for %s: %s", key, exc)
+        return ""
+    url = ((photos[0].get("MediaURL") if photos else "") or "").strip()
+    cache.set(_ampre_photo_cache_key(key), url, AMPRE_PHOTO_TTL if url else AMPRE_PHOTO_MISS_TTL)
+    return url
+
+
+def _ampre_primary_photos(mls_numbers: Iterable[str], deadline: float | None = None) -> dict[str, str]:
+    """Preferred/first AMPRE MediaURL per TRREB MLS / ListingKey.
+
+    Sold and price-drop rows come from AMPRE and often are not in the local
+    DDF catalogue, so ``_photos`` has nothing to join. One batched Media
+    query covers most listings; the rest are fetched one by one in parallel
+    (each call takes about 2 s). Results are cached per listing. Past ``deadline`` (``time.monotonic()``) only cached photos are
+    returned; lookups still running finish in the background and warm the
+    cache for the next request.
+    """
+    keys = list(dict.fromkeys((mls or "").strip() for mls in mls_numbers if (mls or "").strip()))
+    if not keys:
+        return {}
+    cached = cache.get_many([_ampre_photo_cache_key(key) for key in keys])
+    out: dict[str, str] = {}
+    todo: list[str] = []
+    for key in keys:
+        hit = cached.get(_ampre_photo_cache_key(key))
+        if hit is None:
+            todo.append(key)
+        elif hit:
+            out[key] = hit
+    if not todo:
+        return out
+    if deadline is not None and deadline <= time.monotonic():
+        return out
+    batch = _ampre_batch_primary_photos(todo)
+    if batch:
+        cache.set_many({_ampre_photo_cache_key(key): url for key, url in batch.items()}, AMPRE_PHOTO_TTL)
+        out.update(batch)
+        todo = [key for key in todo if key not in batch]
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if not todo or (remaining is not None and remaining <= 0):
+        return out
+    pool = ThreadPoolExecutor(max_workers=min(AMPRE_PHOTO_WORKERS, len(todo)))
+    futures = {pool.submit(_fetch_ampre_primary_photo, key): key for key in todo}
+    done, _pending = wait(futures, timeout=remaining)
+    pool.shutdown(wait=False, cancel_futures=False)
+    for future in done:
+        url = future.result()
+        if url:
+            out[futures[future]] = url
+    return out
+
+
+def _rank_with_photos(
+    rows: list[dict[str, Any]],
+    limit: int,
+    is_complete: Callable[[dict[str, Any]], bool],
+    *,
+    exclude: set[str] | None = None,
+    budget_s: float = 6.0,
+) -> tuple[list[dict[str, Any]], bool]:
+    """First ``limit`` complete rows that have a photo, in candidate order.
+
+    Photos are looked up a small batch at a time and the walk stops as soon
+    as ``limit`` cards are filled, instead of resolving every candidate.
+    Returns ``(rows, finished)``; ``finished`` is False when the time budget
+    ran out and later candidates were only checked against cached photos.
+    """
+    exclude = exclude or set()
+    deadline = time.monotonic() + budget_s
+    ranked: list[dict[str, Any]] = []
+    candidates = [row for row in rows if is_complete(row) and row.get("listing_key") not in exclude]
+    index = 0
+    while index < len(candidates) and len(ranked) < limit:
+        batch = candidates[index : index + max(4, (limit - len(ranked)) + 2)]
+        index += len(batch)
+        for row in _attach_sold_below_photos(batch, deadline=deadline):
+            if (row.get("image_url") or "").strip():
+                ranked.append(row)
+                if len(ranked) >= limit:
+                    break
+    return ranked, time.monotonic() < deadline
 
 
 # --------------------------------------------------------------------------
@@ -415,7 +548,7 @@ def _has_sold_below_image(row: dict[str, Any]) -> bool:
     return bool((row.get("image_url") or "").strip())
 
 
-def _attach_sold_below_photos(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _attach_sold_below_photos(rows: list[dict[str, Any]], deadline: float | None = None) -> list[dict[str, Any]]:
     """Fill ``image_url`` from local Media, then AMPRE for keys still missing.
 
     Sold-below listing keys are AMPRE ListingKeys. Many are not in the local
@@ -429,7 +562,7 @@ def _attach_sold_below_photos(rows: list[dict[str, Any]]) -> list[dict[str, Any]
         for row in rows
         if row.get("listing_key") and not (row.get("image_url") or local.get(row["listing_key"]))
     ]
-    ampre_photos = _ampre_primary_photos(need_ampre) if need_ampre else {}
+    ampre_photos = _ampre_primary_photos(need_ampre, deadline=deadline) if need_ampre else {}
     enriched: list[dict[str, Any]] = []
     for row in rows:
         key = row.get("listing_key") or ""
@@ -544,7 +677,8 @@ def _sold_below_from_ampre(limit: int, cities: list[str] | None) -> list[dict[st
             except AmpreClientError as exc:
                 logger.warning("Sold-below live AMPRE miss for %s: %s", city, exc)
         losses = find_repeat_sale_losses(raw)[:limit]
-        photos = _photos(loss.listing_key for loss in losses)
+        # No DB here: this runs on a background thread; photos are attached
+        # when the rail is ranked.
         return [
             _sold_below_row(
                 listing_key=loss.listing_key,
@@ -558,75 +692,83 @@ def _sold_below_from_ampre(limit: int, cities: list[str] | None) -> list[dict[st
                 previous_close_price=loss.previous_close_price,
                 previous_close_date=loss.previous_close_date.isoformat(),
                 loss_amount=loss.previous_close_price - loss.close_price,
-                image_url=photos.get(loss.listing_key),
             )
             for loss in losses
         ]
 
-    return _cached(cache_key, 60 * 60, build)
+    return _cached_in_background(cache_key, 60 * 60, build, [])
 
 
-def sold_below_purchase(
-    limit: int = 3,
-    city: str | None = None,
-    cities: list[str] | None = None,
+REPEAT_SALE_LOCAL_TTL = 30 * 60
+REPEAT_SALE_RANKED_TTL = 15 * 60
+
+
+def _repeat_sale_feed(
+    *,
+    rail: str,
+    limit: int,
+    preferred: list[str],
+    from_table: Callable[[int, list[str] | None], tuple[list[dict[str, Any]], str | None]],
+    from_local: Callable[[int, list[str] | None], list[dict[str, Any]]],
+    from_ampre: Callable[[int, list[str] | None], list[dict[str, Any]]],
+    is_complete: Callable[[dict[str, Any]], bool],
 ) -> dict[str, Any]:
-    preferred = [c for c in (cities or ([city] if city else [])) if c]
+    """Shared body of the Sold-below and Profitable-investments rails.
+
+    Candidates come from the nightly table, then Closed rows in the local
+    catalogue, then (only when both are short) a live AMPRE pull that is
+    warmed on a background thread and never awaited: it takes 15-25 s a city,
+    longer than the site's request timeout. Photos are resolved lazily and in
+    parallel, only until ``limit`` cards are filled.
+    """
+    cities = preferred or None
+    city_part = ",".join(sorted(c.lower() for c in preferred)) or "all"
     # Pull extra candidates so imageless rows can be skipped after photo attach.
-    fetch_limit = max(limit * 4, limit)
-    rows, computed_at = _sold_below_from_table(fetch_limit, preferred or None)
-    rows = [row for row in rows if _is_complete_sold_below_row(row)]
+    fetch_limit = max(limit * 4, 12)
+    rows, computed_at = from_table(fetch_limit, cities)
+    rows = [row for row in rows if is_complete(row)]
     source = "table"
+
+    def merge(extra: list[dict[str, Any]]) -> bool:
+        seen = {row["listing_key"] for row in rows}
+        added = False
+        for row in extra:
+            if len(rows) >= fetch_limit:
+                break
+            if not is_complete(row) or row["listing_key"] in seen:
+                continue
+            rows.append(row)
+            seen.add(row["listing_key"])
+            added = True
+        return added
+
     if len(rows) < fetch_limit:
-        local = [
-            row
-            for row in _sold_below_from_local(fetch_limit, preferred or None)
-            if _is_complete_sold_below_row(row)
-        ]
-        if local:
-            seen = {row["listing_key"] for row in rows}
-            for row in local:
-                if row["listing_key"] in seen:
-                    continue
-                rows.append(row)
-                seen.add(row["listing_key"])
-                if len(rows) >= fetch_limit:
-                    break
+        local = _cached(
+            f"home:{rail}:local:v1:{city_part}:{fetch_limit}",
+            REPEAT_SALE_LOCAL_TTL,
+            lambda: from_local(fetch_limit, cities),
+        )
+        if merge(local):
             source = "table+local" if computed_at else "local"
             computed_at = computed_at or timezone.now().isoformat()
-    if len(rows) < max(1, limit // 2):
+    if len(rows) < limit:
         try:
-            live = [
-                row
-                for row in _sold_below_from_ampre(fetch_limit, preferred or None)
-                if _is_complete_sold_below_row(row)
-            ]
+            live = from_ampre(fetch_limit, cities)
         except Exception as exc:  # noqa: BLE001 — feed must degrade, not 500
-            logger.warning("Sold-below AMPRE fill failed: %s", exc)
+            logger.warning("%s AMPRE fill failed: %s", rail, exc)
             live = []
-        if live:
-            seen = {row["listing_key"] for row in rows}
-            for row in live:
-                if row["listing_key"] in seen:
-                    continue
-                rows.append(row)
-                seen.add(row["listing_key"])
-                if len(rows) >= fetch_limit:
-                    break
-            source = f"{source}+ampre" if rows else "ampre"
+        if merge(live):
+            source = f"{source}+ampre"
             computed_at = computed_at or timezone.now().isoformat()
-    rows = _attach_sold_below_photos(rows)
-    # Only return cards the homepage can actually show (sale facts + a photo).
-    ranked = [
-        row
-        for row in rows
-        if _is_complete_sold_below_row(row) and _has_sold_below_image(row)
-    ]
-    pinned = [
-        row
-        for row in _attach_sold_below_photos(rail_pin_rows("sold-below"))
-        if _is_complete_sold_below_row(row)
-    ]
+
+    pinned = [row for row in _attach_sold_below_photos(rail_pin_rows(rail)) if is_complete(row)][:limit]
+    need = limit + len(pinned)
+    ranked_key = f"home:{rail}:ranked:v1:{city_part}:{need}"
+    ranked = cache.get(ranked_key)
+    if ranked is None:
+        # Only return cards the homepage can actually show (sale facts + a photo).
+        ranked, finished = _rank_with_photos(rows, need, is_complete)
+        cache.set(ranked_key, ranked, REPEAT_SALE_RANKED_TTL if finished else 60)
     results, pinned_count = _lead_with_pins(pinned, ranked, limit)
     if pinned_count:
         computed_at = computed_at or timezone.now().isoformat()
@@ -641,6 +783,23 @@ def sold_below_purchase(
         "source": source if results else "none",
         "cities": preferred,
     }
+
+
+def sold_below_purchase(
+    limit: int = 3,
+    city: str | None = None,
+    cities: list[str] | None = None,
+) -> dict[str, Any]:
+    preferred = [c for c in (cities or ([city] if city else [])) if c]
+    return _repeat_sale_feed(
+        rail="sold-below",
+        limit=limit,
+        preferred=preferred,
+        from_table=_sold_below_from_table,
+        from_local=_sold_below_from_local,
+        from_ampre=_sold_below_from_ampre,
+        is_complete=_is_complete_sold_below_row,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -702,14 +861,6 @@ def _is_complete_profitable_row(row: dict[str, Any]) -> bool:
         and gain > 0
         and close_price > previous
     )
-
-
-def _has_profitable_image(row: dict[str, Any]) -> bool:
-    return bool((row.get("image_url") or "").strip())
-
-
-def _attach_profitable_photos(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return _attach_sold_below_photos(rows)
 
 
 def _profitable_from_table(limit: int, cities: list[str] | None) -> tuple[list[dict[str, Any]], str | None]:
@@ -816,7 +967,8 @@ def _profitable_from_ampre(limit: int, cities: list[str] | None) -> list[dict[st
             except AmpreClientError as exc:
                 logger.warning("Profitable-investments live AMPRE miss for %s: %s", city, exc)
         gains = find_repeat_sale_gains(raw)[:limit]
-        photos = _photos(gain.listing_key for gain in gains)
+        # No DB here: this runs on a background thread; photos are attached
+        # when the rail is ranked.
         return [
             _profitable_row(
                 listing_key=gain.listing_key,
@@ -830,12 +982,11 @@ def _profitable_from_ampre(limit: int, cities: list[str] | None) -> list[dict[st
                 previous_close_price=gain.previous_close_price,
                 previous_close_date=gain.previous_close_date.isoformat(),
                 gain_amount=gain.gain_amount,
-                image_url=photos.get(gain.listing_key),
             )
             for gain in gains
         ]
 
-    return _cached(cache_key, 60 * 60, build)
+    return _cached_in_background(cache_key, 60 * 60, build, [])
 
 
 def profitable_investments(
@@ -845,73 +996,15 @@ def profitable_investments(
 ) -> dict[str, Any]:
     """Homes that resold higher within the last 24 months (homepage + view-all)."""
     preferred = [c for c in (cities or ([city] if city else [])) if c]
-    fetch_limit = max(limit * 4, limit)
-    rows, computed_at = _profitable_from_table(fetch_limit, preferred or None)
-    rows = [row for row in rows if _is_complete_profitable_row(row)]
-    source = "table"
-    if len(rows) < fetch_limit:
-        local = [
-            row
-            for row in _profitable_from_local(fetch_limit, preferred or None)
-            if _is_complete_profitable_row(row)
-        ]
-        if local:
-            seen = {row["listing_key"] for row in rows}
-            for row in local:
-                if row["listing_key"] in seen:
-                    continue
-                rows.append(row)
-                seen.add(row["listing_key"])
-                if len(rows) >= fetch_limit:
-                    break
-            source = "table+local" if computed_at else "local"
-            computed_at = computed_at or timezone.now().isoformat()
-    if len(rows) < max(1, limit // 2):
-        try:
-            live = [
-                row
-                for row in _profitable_from_ampre(fetch_limit, preferred or None)
-                if _is_complete_profitable_row(row)
-            ]
-        except Exception as exc:  # noqa: BLE001 — feed must degrade, not 500
-            logger.warning("Profitable-investments AMPRE fill failed: %s", exc)
-            live = []
-        if live:
-            seen = {row["listing_key"] for row in rows}
-            for row in live:
-                if row["listing_key"] in seen:
-                    continue
-                rows.append(row)
-                seen.add(row["listing_key"])
-                if len(rows) >= fetch_limit:
-                    break
-            source = f"{source}+ampre" if rows else "ampre"
-            computed_at = computed_at or timezone.now().isoformat()
-    rows = _attach_profitable_photos(rows)
-    ranked = [
-        row
-        for row in rows
-        if _is_complete_profitable_row(row) and _has_profitable_image(row)
-    ]
-    pinned = [
-        row
-        for row in _attach_profitable_photos(rail_pin_rows("profitable"))
-        if _is_complete_profitable_row(row)
-    ]
-    results, pinned_count = _lead_with_pins(pinned, ranked, limit)
-    if pinned_count:
-        computed_at = computed_at or timezone.now().isoformat()
-        source = f"pinned+{source}"
-    results = _with_brokerage_rows(results)
-    return {
-        "results": results,
-        "count": len(results),
-        "pinned_count": pinned_count,
-        "empty": len(results) == 0,
-        "computed_at": computed_at if results else None,
-        "source": source if results else "none",
-        "cities": preferred,
-    }
+    return _repeat_sale_feed(
+        rail="profitable",
+        limit=limit,
+        preferred=preferred,
+        from_table=_profitable_from_table,
+        from_local=_profitable_from_local,
+        from_ampre=_profitable_from_ampre,
+        is_complete=_is_complete_profitable_row,
+    )
 
 
 # --------------------------------------------------------------------------
