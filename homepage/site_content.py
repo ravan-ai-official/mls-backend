@@ -18,6 +18,9 @@ CURATED_GROUPS = ("Deals", "By price", "By type", "Rentals", "By city")
 CURATED_TYPES = ("Detached", "Semi-Detached", "Townhome", "Condo", "Luxury")
 CURATED_TRANSACTIONS = ("sale", "rent", "sold", "precon", "assignment")
 CURATED_HOME_TYPES = ("detached", "semi", "townhouse", "condo")
+# filter: live search results; pins: only pinned MLS® numbers; both: pins
+# first, then search results. Older pages have no mode (pins replaced filters).
+CURATED_RESULT_MODES = ("filter", "pins", "both")
 HERO_IMAGE = "/images/hero/hero-bg.jpg"
 
 QUICK_ICONS = {"buy", "rent", "precon", "sell"}
@@ -1033,12 +1036,21 @@ def _curated(document: dict, errors: dict) -> dict:
         if not isinstance(enabled, bool):
             enabled = True
 
-        # Pinned MLS® / listing keys — public /homes pages show these only.
+        # Pinned MLS® / listing keys; resultMode says whether they replace or
+        # lead the filter results on the public /homes page.
         listing_keys = _curated_listing_keys(
             item.get("listingKeys", item.get("listing_keys")),
             f"{path}.listingKeys",
             errors,
         )
+        result_mode = item.get("resultMode")
+        if result_mode is not None and result_mode not in CURATED_RESULT_MODES:
+            _err(errors, f"{path}.resultMode", "Pick how this search chooses its homes.")
+            result_mode = None
+        if result_mode in ("pins", "both") and not listing_keys:
+            _err(errors, f"{path}.listingKeys", "Add at least one MLS® number, or switch to Filter search.")
+        if result_mode == "filter":
+            listing_keys = []
 
         page_out = {
             "slug": slug,
@@ -1051,6 +1063,8 @@ def _curated(document: dict, errors: dict) -> dict:
         }
         if listing_keys:
             page_out["listingKeys"] = listing_keys
+        if result_mode:
+            page_out["resultMode"] = result_mode
         cleaned_pages.append(page_out)
     return {"pages": cleaned_pages}
 
