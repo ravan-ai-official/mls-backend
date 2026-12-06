@@ -358,8 +358,9 @@ def _default_contact() -> dict:
     return {
         "whatsapp": "14168214200",
         "name": "Gunneet Singh",
-        "title": "REALTOR® | HomeAtlas",
-        "email": "info@estate-4u.com",
+        "title": "REALTOR®",
+        "email": "info@homeatlas.ca",
+        "brokerage": "RE/MAX EXCELLENCE REAL ESTATE. BROKERAGE",
         "phones": [
             {"label": "Direct", "display": "+1 (416) 821-4200"},
             {"label": "Sales", "display": "+1 (647) 515-2000"},
@@ -854,6 +855,7 @@ def _company_contact(contact: dict, errors: dict, whatsapp: str) -> dict:
         "name": text_field("name", 80),
         "title": text_field("title", 80),
         "email": email,
+        "brokerage": text_field("brokerage", 120),
         "phones": _detail_rows(
             contact.get("phones") if "phones" in contact else None,
             "contact.phones",
