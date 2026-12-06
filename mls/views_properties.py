@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 
@@ -31,6 +32,8 @@ from .services.query_helpers import (
 from .views import (
     MAP_VIEW_CACHE_TTL_SECONDS,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _point_in_polygon(lat, lng, polygon):
@@ -379,6 +382,17 @@ class PropertyFilterView(APIView):
         )
 
         results = stamp_mls_rows(list(serializer.data))
+        # Many rows, sold ones especially, are stored without a listing
+        # office: the detail page fills it from AMPRE only when someone opens
+        # the listing. Fill this page's missing names here (local, cache, then
+        # AMPRE; found names are saved) so every card can say who listed it.
+        # Keeps row order, which the redaction zip below relies on.
+        from .services.listing_offices import fill_listing_brokerage
+
+        try:
+            results = fill_listing_brokerage(results)
+        except Exception:  # a card credit must never break search
+            logger.exception("Listing brokerage fill failed for property filter")
         sold_query = request_is_sold_query(request.GET)
         can_view_sold = viewer_can_view_sold(request.user)
         sold_locked = False
