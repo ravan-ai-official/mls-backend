@@ -19,6 +19,17 @@ RETRYABLE_STATUS_CODES = {
 }
 
 
+def _fresh_access_token():
+    """Request a brand-new DDF token, skipping the cached one in the DB."""
+    from mls.helpers import regenerate_access_token
+
+    try:
+        token = regenerate_access_token()
+    except Exception:
+        return None
+    return token.access_token if token else None
+
+
 def get_page_with_retries(
     url,
     headers,
@@ -32,6 +43,7 @@ def get_page_with_retries(
     Permanent HTTP errors are raised immediately.
     """
     last_error = None
+    token_refreshed = False
 
     for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
         try:
@@ -41,6 +53,22 @@ def get_page_with_retries(
                 params=params,
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
+
+            # DDF access tokens last about an hour; a full catalogue sync
+            # runs longer. On 401, fetch a new token once and retry. The
+            # caller's headers dict is updated in place so later pages use
+            # the new token too.
+            if response.status_code == 401 and not token_refreshed:
+                token_refreshed = True
+                response.close()
+                new_token = _fresh_access_token()
+                if new_token:
+                    headers["Authorization"] = f"Bearer {new_token}"
+                    if progress_callback:
+                        progress_callback(
+                            "DDF access token expired; fetched a new one, retrying."
+                        )
+                    continue
 
             if response.status_code not in RETRYABLE_STATUS_CODES:
                 response.raise_for_status()
@@ -81,6 +109,11 @@ def get_page_with_retries(
             )
 
         time.sleep(delay_seconds)
+
+    # Reached only when the token refresh used up the last attempt.
+    raise last_error or requests.exceptions.HTTPError(
+        "DDF API request failed after a token refresh."
+    )
 
 
 # Courtesy pause between DDF pages. Kept small so a full catalogue sync
