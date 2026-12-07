@@ -256,6 +256,15 @@ class Property(models.Model):
     price_change_timestamp = models.DateTimeField(null=True, blank=True)
     virtual_tour_url = models.URLField(max_length=2000, null=True, blank=True)
 
+    # Search classification (mls/services/listing_classify.py), set whenever
+    # a listing is written; indexed for the listings page filters.
+    txn_type = models.CharField(max_length=10, null=True, blank=True)
+    home_type = models.CharField(max_length=20, null=True, blank=True)
+    storeys = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
+    storeys_label = models.CharField(max_length=10, null=True, blank=True)
+    unit_floor = models.SmallIntegerField(null=True, blank=True)
+    is_penthouse = models.BooleanField(default=False)
+
     def __str__(self):
         return f"Property {self.listing_key} - {self.city}"
 

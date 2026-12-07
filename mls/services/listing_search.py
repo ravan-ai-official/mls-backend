@@ -1,0 +1,645 @@
+"""The one MLS listing filter: list, tab counts, facets and map use it.
+
+Before this, ``/properties/filter/``, ``/properties/facets/`` and the map
+each applied their own copy of the filters and the copies disagreed, so a
+tab count, the result count and the map could show three different numbers.
+
+Rules (also what the listings page UI follows):
+
+1. ``transaction_type`` is a tab (sale / rent / sold), not a filter.
+2. Some filters belong to home types (``FILTER_GROUPS[...].applies_to``):
+   unit floor, parking and locker to condos; storeys, basement and garages
+   to houses; maintenance fee to condos and townhouses.
+3. With several home types selected, such a filter narrows only the types it
+   belongs to: Condo + Detached with "unit floor 20+" returns condos on 20+
+   and every detached house.
+4. Filters for types that are not selected do nothing.
+5. Facet options are counted with every other filter applied ("disjunctive"),
+   so each count is what the result count becomes if the option is picked.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from decimal import Decimal
+
+from django.core.cache import cache
+from django.db.models import Count, Max, Min, Q
+from django.utils import timezone
+from django.utils.dateparse import parse_date
+
+from mls.models import Property
+from mls.services.listing_classify import FLOOR_BUCKETS, HOME_TYPES, STOREY_LABELS
+from mls.services.query_helpers import (
+    HOME_TYPE_Q,
+    _apply_common_filters,
+    _apply_open_house_event_filters,
+    _split_csv,
+    _wants_livestream_only,
+    _wants_open_house_only,
+    bbox_q,
+    is_delisted_status,
+    price_field_for,
+    with_effective_sqft,
+)
+
+HOUSE_TYPES = ("detached", "semi", "townhouse")
+SEARCH_HOME_TYPES = ("detached", "semi", "townhouse", "condo")
+
+
+class SearchParamError(ValueError):
+    """A filter value the API cannot use (400)."""
+
+
+@dataclass(frozen=True)
+class FilterGroup:
+    key: str
+    params: tuple[str, ...]
+    applies_to: tuple[str, ...] | None = None  # None: every home type
+
+
+# Every filter the listings page offers, by group. ``params`` lists the
+# canonical name first, then the older names still accepted.
+FILTER_GROUPS: dict[str, FilterGroup] = {
+    g.key: g
+    for g in (
+        FilterGroup("price", ("price_min", "price_max")),
+        FilterGroup("beds", ("bedrooms", "beds_min")),
+        FilterGroup("baths", ("bathrooms", "baths_min")),
+        FilterGroup("sqft", ("sqft_min", "sqft_max", "building_area_min", "building_area_max")),
+        FilterGroup("home_type", ("home_type",)),
+        FilterGroup("storeys", ("storeys", "stories_min", "stories_max"), HOUSE_TYPES),
+        FilterGroup("basement", ("basement",), HOUSE_TYPES),
+        FilterGroup("garages", ("garages_min",), HOUSE_TYPES),
+        FilterGroup("unit_floor", ("unit_floor",), ("condo",)),
+        FilterGroup("parking", ("parking_min",), ("condo",)),
+        FilterGroup("locker", ("has_locker",), ("condo",)),
+        FilterGroup(
+            "maintenance_fee",
+            ("maintenance_fee_min", "maintenance_fee_max", "association_fee_min", "association_fee_max"),
+            ("condo", "townhouse"),
+        ),
+        FilterGroup("year_built", ("year_built_min", "year_built_max")),
+        FilterGroup("listed_since", ("listed_since",)),
+        FilterGroup("keywords", ("keywords",)),
+        FilterGroup(
+            "open_house",
+            ("has_open_house", "has_livestream", "open_house", "livestream", "events", "open_house_from", "open_house_to"),
+        ),
+        FilterGroup("structure_type", ("structure_type",)),
+        FilterGroup("common_interest", ("common_interest",)),
+        FilterGroup("sold_within_days", ("sold_within_days",)),
+        FilterGroup("location", ("search", "city", "postal_code", "polygon", "lat_min", "lat_max", "lng_min", "lng_max")),
+    )
+}
+
+# Groups this module applies itself; the rest go through _apply_common_filters.
+_OWN_GROUPS = (
+    "price", "beds", "baths", "sqft", "home_type", "storeys", "basement", "garages",
+    "unit_floor", "parking", "locker", "maintenance_fee", "year_built", "listed_since",
+    "open_house",
+)
+_OWN_PARAMS = frozenset(p for key in _OWN_GROUPS for p in FILTER_GROUPS[key].params)
+SCOPED_GROUPS = tuple(key for key, group in FILTER_GROUPS.items() if group.applies_to)
+
+UNIT_FLOOR_OPTIONS = tuple(key for key, _, _ in FLOOR_BUCKETS) + ("ph",)
+BASEMENT_OPTIONS = ("finished", "unfinished", "apartment", "none")
+GARAGE_OPTIONS = (1, 2, 3)
+BED_OPTIONS = (1, 2, 3, 4, 5)
+BATH_OPTIONS = (1, 2, 3, 4)
+
+
+class Params:
+    """Read-only view of request params with some keys dropped or replaced."""
+
+    def __init__(self, source, *, drop=(), overrides=None):
+        self._source = source
+        self._drop = frozenset(drop)
+        self._overrides = dict(overrides or {})
+
+    def _raw_list(self, key) -> list:
+        if key in self._overrides:
+            value = self._overrides[key]
+            return [] if value is None else (list(value) if isinstance(value, (list, tuple)) else [value])
+        if key in self._drop:
+            return []
+        if hasattr(self._source, "getlist"):
+            return list(self._source.getlist(key))
+        value = self._source.get(key)
+        if value is None:
+            return []
+        return list(value) if isinstance(value, (list, tuple)) else [value]
+
+    def get(self, key, default=None):
+        values = self._raw_list(key)
+        return values[-1] if values else default
+
+    def getlist(self, key):
+        return self._raw_list(key)
+
+    def __contains__(self, key):
+        return bool(self._raw_list(key))
+
+    def keys(self):
+        keys = set(self._source.keys()) | set(self._overrides)
+        return sorted(k for k in keys if self._raw_list(k))
+
+    def without(self, keys):
+        return Params(self._source, drop=self._drop | frozenset(keys), overrides=self._overrides)
+
+    def with_values(self, **values):
+        return Params(self._source, drop=self._drop, overrides={**self._overrides, **values})
+
+    def values_csv(self, key) -> list[str]:
+        out: list[str] = []
+        for raw in self.getlist(key):
+            for item in str(raw or "").split(","):
+                item = item.strip().lower()
+                if item and item not in out:
+                    out.append(item)
+        return out
+
+
+def as_params(params) -> Params:
+    return params if isinstance(params, Params) else Params(params)
+
+
+def drop_groups(params: Params, groups) -> Params:
+    keys = [p for g in groups for p in FILTER_GROUPS[g].params]
+    return params.without(keys)
+
+
+_BBOX_PARAMS = frozenset({"lat_min", "lat_max", "lng_min", "lng_max"})
+
+
+def has_listing_filters(params) -> bool:
+    """True when any listings-page filter (not just the map viewport) is set."""
+    p = as_params(params)
+    return any(
+        param in p
+        for group in FILTER_GROUPS.values()
+        for param in group.params
+        if param not in _BBOX_PARAMS
+    ) or "transaction_type" in p
+
+
+def group_is_set(params: Params, key: str) -> bool:
+    return any(p in params for p in FILTER_GROUPS[key].params)
+
+
+# --------------------------------------------------------------------------
+# Column-aware Q builders (fall back to the old text rules for rows the
+# classifier has not reached yet, so search works during the backfill).
+# --------------------------------------------------------------------------
+
+
+def home_type_in(types) -> Q:
+    types = [t for t in types if t in HOME_TYPES]
+    legacy = Q()
+    for t in types:
+        if t in HOME_TYPE_Q:
+            legacy |= HOME_TYPE_Q[t]
+    q = Q(home_type__in=types)
+    if legacy:
+        q |= Q(home_type__isnull=True) & legacy
+    return q
+
+
+def transaction_q(txn: str) -> Q | None:
+    if txn == "rent":
+        legacy = Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0)
+        return Q(txn_type="rent") | (Q(txn_type__isnull=True) & legacy)
+    if txn in {"sale", "sold"}:
+        legacy = Q(lease_amount__isnull=True, total_actual_rent__isnull=True)
+        return Q(txn_type="sale") | (Q(txn_type__isnull=True) & legacy)
+    return None
+
+
+def selected_home_types(params: Params) -> list[str]:
+    return [t for t in params.values_csv("home_type") if t in SEARCH_HOME_TYPES]
+
+
+def scoped(q: Q, group: str, selected: list[str]) -> Q | None:
+    """Rule 3/4: narrow only the selected types the group belongs to."""
+    applies_to = FILTER_GROUPS[group].applies_to
+    if not applies_to or not selected:
+        return q
+    own = [t for t in selected if t in applies_to]
+    if not own:
+        return None
+    others = [t for t in selected if t not in applies_to]
+    if not others:
+        return q
+    return (home_type_in(own) & q) | home_type_in(others)
+
+
+def _int(params: Params, key: str) -> int | None:
+    raw = params.get(key)
+    if raw in (None, ""):
+        return None
+    try:
+        return int(Decimal(str(raw).strip().replace(",", "")))
+    except Exception as exc:
+        raise SearchParamError(f"{key} must be a number.") from exc
+
+
+def _num(params: Params, key: str) -> Decimal | None:
+    raw = params.get(key)
+    if raw in (None, ""):
+        return None
+    try:
+        return Decimal(str(raw).strip().replace(",", ""))
+    except Exception as exc:
+        raise SearchParamError(f"{key} must be a number.") from exc
+
+
+def _first_num(params: Params, *keys) -> Decimal | None:
+    for key in keys:
+        value = _num(params, key)
+        if value is not None:
+            return value
+    return None
+
+
+def storeys_q(params: Params) -> Q | None:
+    labels = [v for v in params.values_csv("storeys") if v in STOREY_LABELS]
+    q = None
+    if labels:
+        q = Q(storeys_label__in=labels)
+    low, high = _num(params, "stories_min"), _num(params, "stories_max")
+    if low is not None or high is not None:
+        exact = Q()
+        legacy = Q(storeys__isnull=True)
+        if low is not None:
+            exact &= Q(storeys__gte=low)
+            legacy &= Q(stories__gte=low)
+        if high is not None:
+            exact &= Q(storeys__lte=high)
+            legacy &= Q(stories__lte=high)
+        range_q = exact | legacy
+        q = range_q if q is None else q & range_q
+    return q
+
+
+def unit_floor_q(values) -> Q | None:
+    q = Q()
+    for value in values:
+        if value == "ph":
+            q |= Q(is_penthouse=True)
+            continue
+        for key, low, high in FLOOR_BUCKETS:
+            if key == value:
+                q |= Q(unit_floor__gte=low, unit_floor__lte=high)
+    return q or None
+
+
+def basement_q(value: str) -> Q | None:
+    value = (value or "").strip().lower()
+    if value == "yes":
+        return ~Q(basement__isnull=True) & ~Q(basement="") & ~Q(basement__icontains="none")
+    if value == "finished":
+        return Q(basement__icontains="finished") & ~Q(basement__icontains="unfinished")
+    if value == "unfinished":
+        return Q(basement__icontains="unfinished")
+    if value == "apartment":
+        return (
+            Q(basement__icontains="apartment")
+            | Q(basement__icontains="separate entrance")
+            | Q(basement__icontains="walk-out")
+            | Q(basement__icontains="walkout")
+        )
+    if value == "none":
+        return Q(basement__isnull=True) | Q(basement="") | Q(basement__icontains="none")
+    return None
+
+
+LOCKER_Q = ~Q(locker__isnull=True) & ~Q(locker="") & ~Q(locker__iexact="none") & ~Q(locker__iexact="no")
+
+
+def polygon_bbox_q(raw) -> Q | None:
+    """SQL bounding box of a drawn polygon; the exact test stays in the view."""
+    if not raw:
+        return None
+    try:
+        points = json.loads(raw)
+        lats = [float(p["lat"]) for p in points]
+        lngs = [float(p["lng"]) for p in points]
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        raise SearchParamError("polygon must contain at least three lat/lng points") from exc
+    if len(lats) < 3:
+        raise SearchParamError("polygon must contain at least three lat/lng points")
+    return Q(
+        latitude__isnull=False,
+        longitude__isnull=False,
+        latitude__gte=Decimal(str(min(lats))),
+        latitude__lte=Decimal(str(max(lats))),
+        longitude__gte=Decimal(str(min(lngs))),
+        longitude__lte=Decimal(str(max(lngs))),
+    )
+
+
+# --------------------------------------------------------------------------
+# The filter
+# --------------------------------------------------------------------------
+
+
+def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: bool = False):
+    """Filtered (unordered) Property queryset and the price field used.
+
+    ``skip``: filter groups to leave out (facet counts). ``ignore_scoped``
+    leaves out every home-type-specific filter (home type counts).
+    Raises SearchParamError for unusable values.
+    """
+    p = drop_groups(as_params(params), skip)
+    if ignore_scoped:
+        p = drop_groups(p, SCOPED_GROUPS)
+    selected = selected_home_types(p)
+
+    qs = Property.objects.all()
+    status_value = (p.get("status") or "").strip()
+    if status_value and is_delisted_status(status_value) and not allow_delisted:
+        return qs.none(), "list_price"
+
+    qs, price_field = price_field_for(qs, p)
+    txn = (p.get("transaction_type") or "").strip().lower()
+    txn_q = transaction_q(txn)
+    if txn_q is not None:
+        qs = qs.filter(txn_q)
+    if p.get("has_lease") in ("true", "1", "True"):
+        qs = qs.filter(transaction_q("rent"))
+
+    low, high = _num(p, "price_min"), _num(p, "price_max")
+    if low is not None:
+        qs = qs.filter(**{f"{price_field}__gte": low})
+    if high is not None:
+        qs = qs.filter(**{f"{price_field}__lte": high})
+
+    beds = _int(p, "bedrooms") if p.get("bedrooms") not in (None, "") else _int(p, "beds_min")
+    if beds:
+        qs = qs.filter(bedrooms_total__gte=beds)
+    baths = _int(p, "bathrooms") if p.get("bathrooms") not in (None, "") else _int(p, "baths_min")
+    if baths:
+        qs = qs.filter(bathrooms_total_integer__gte=baths)
+
+    sqft_min = _first_num(p, "sqft_min", "building_area_min")
+    sqft_max = _first_num(p, "sqft_max", "building_area_max")
+    if sqft_min is not None or sqft_max is not None:
+        qs = with_effective_sqft(qs)
+        if sqft_min is not None:
+            qs = qs.filter(effective_sqft__gte=sqft_min)
+        if sqft_max is not None:
+            qs = qs.filter(effective_sqft__lte=sqft_max)
+
+    year_min, year_max = _int(p, "year_built_min"), _int(p, "year_built_max")
+    if year_min:
+        qs = qs.filter(year_built__gte=year_min)
+    if year_max:
+        qs = qs.filter(year_built__lte=year_max)
+
+    if p.get("listed_since"):
+        try:
+            since = parse_date(str(p.get("listed_since")).strip())
+        except ValueError:
+            since = None
+        if since is None:
+            raise SearchParamError("listed_since must be a date (YYYY-MM-DD).")
+        qs = qs.filter(original_entry_timestamp__gte=timezone.make_aware(datetime.combine(since, time.min)))
+
+    if selected:
+        qs = qs.filter(home_type_in(selected))
+
+    # Home-type-specific filters (rules 2-4).
+    scoped_filters: dict[str, Q | None] = {
+        "storeys": storeys_q(p),
+        "basement": basement_q(p.get("basement")),
+        "unit_floor": unit_floor_q(p.values_csv("unit_floor")),
+        "locker": LOCKER_Q if str(p.get("has_locker") or "").lower() in {"1", "true", "yes"} else None,
+    }
+    garages = _int(p, "garages_min")
+    scoped_filters["garages"] = Q(garages__gte=garages) if garages else None
+    parking = _int(p, "parking_min")
+    scoped_filters["parking"] = Q(parking_total__gte=parking) if parking else None
+    fee_min = _first_num(p, "maintenance_fee_min", "association_fee_min")
+    fee_max = _first_num(p, "maintenance_fee_max", "association_fee_max")
+    fee_q = None
+    if fee_min is not None or fee_max is not None:
+        fee_q = Q(association_fee_frequency__iexact="Monthly")
+        if fee_min is not None:
+            fee_q &= Q(association_fee__gte=fee_min)
+        if fee_max is not None:
+            fee_q &= Q(association_fee__lte=fee_max)
+    scoped_filters["maintenance_fee"] = fee_q
+    for group, q in scoped_filters.items():
+        if q is None:
+            continue
+        q = scoped(q, group, selected)
+        if q is not None:
+            qs = qs.filter(q)
+
+    sub_types = []
+    for raw in p.getlist("property_sub_type"):
+        sub_types += [v.strip() for v in str(raw).split(",") if v.strip()]
+    if sub_types:
+        qs = qs.filter(property_sub_type__in=sub_types)
+
+    if all(k in p for k in ("lat_min", "lat_max", "lng_min", "lng_max")):
+        qs = qs.filter(bbox_q(p.get("lat_min"), p.get("lat_max"), p.get("lng_min"), p.get("lng_max")))
+    poly_q = polygon_bbox_q(p.get("polygon"))
+    if poly_q is not None:
+        qs = qs.filter(poly_q)
+    if p.get("sold_days"):
+        days = _int(p, "sold_days")
+        qs = qs.filter(status_change_timestamp__gte=timezone.now() - timedelta(days=days))
+    if p.get("modified_since"):
+        qs = qs.filter(modification_timestamp__gte=p.get("modified_since"))
+
+    # Events: a pk subquery instead of a join + DISTINCT, so counts and
+    # GROUP BY facets stay simple.
+    if (
+        _wants_livestream_only(p)
+        or _wants_open_house_only(p)
+        or p.get("open_house_from")
+        or p.get("open_house_to")
+    ):
+        event_ids = _apply_open_house_event_filters(Property.objects.all(), p).values("pk")
+        qs = qs.filter(pk__in=event_ids)
+
+    # Location, search text, keywords, structure, ownership, status rules.
+    # transaction_type is applied above; drop it so the old rent rule there
+    # does not run, but keep the sold -> status_group default it implies.
+    common = p.without(_OWN_PARAMS | {"transaction_type", "has_lease"})
+    if txn == "sold" and not p.get("status_group"):
+        common = common.with_values(status_group="sold")
+    try:
+        qs = _apply_common_filters(qs, common, allow_delisted=allow_delisted)
+    except (TypeError, ValueError) as exc:
+        raise SearchParamError(str(exc)) from exc
+    return qs, price_field
+
+
+# --------------------------------------------------------------------------
+# Facets
+# --------------------------------------------------------------------------
+
+FACETS_CACHE_TTL = 300
+TAB_STATUS = {"sale": "active", "rent": "active", "sold": "sold"}
+
+
+def _cache_key(params: Params, allow_delisted: bool, can_view_sold: bool) -> str:
+    items = [(k, sorted(str(v) for v in params.getlist(k))) for k in params.keys()]
+    raw = json.dumps([items, allow_delisted, can_view_sold], sort_keys=True)
+    return "listing-facets:v2:" + hashlib.md5(raw.encode()).hexdigest()
+
+
+def tab_params(params: Params, txn: str) -> Params:
+    """Params for one transaction tab: prices are not comparable across tabs."""
+    p = drop_groups(params, ["price"]).without(["status", "standard_status"])
+    if txn != "sold":
+        p = drop_groups(p, ["sold_within_days"])
+    return p.with_values(transaction_type=txn, status_group=TAB_STATUS[txn])
+
+
+def visible_groups(selected: list[str]) -> list[str]:
+    """Rule 2: home-type filters show once a matching type is selected."""
+    out = []
+    for key, group in FILTER_GROUPS.items():
+        if group.applies_to is None or any(t in group.applies_to for t in selected):
+            out.append(key)
+    return out
+
+
+def _count(params: Params, allow_delisted: bool, **kwargs) -> int:
+    qs, _ = search_queryset(params, allow_delisted=allow_delisted, **kwargs)
+    return qs.count()
+
+
+def _at_least_counts(rows, field: str, options) -> list[dict]:
+    by_value: dict[int, int] = {}
+    for row in rows:
+        value = row[field]
+        if value is not None:
+            by_value[int(value)] = by_value.get(int(value), 0) + row["n"]
+    return [
+        {"value": option, "count": sum(n for v, n in by_value.items() if v >= option)}
+        for option in options
+    ]
+
+
+def _conditional_counts(qs, options: dict[str, Q]) -> list[dict]:
+    totals = qs.aggregate(**{f"o{i}": Count("id", filter=q) for i, q in enumerate(options.values())})
+    return [{"value": key, "count": totals[f"o{i}"] or 0} for i, key in enumerate(options)]
+
+
+def listing_facets(params, *, allow_delisted: bool, can_view_sold: bool) -> dict:
+    """Tab counts, result total and option counts for the listings page."""
+    p = as_params(params)
+    key = _cache_key(p, allow_delisted, can_view_sold)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    selected = selected_home_types(p)
+    txn = (p.get("transaction_type") or "sale").strip().lower()
+
+    tabs = {
+        "sale": _count(tab_params(p, "sale"), allow_delisted),
+        "rent": _count(tab_params(p, "rent"), allow_delisted),
+        "sold": _count(tab_params(p, "sold"), allow_delisted) if can_view_sold else None,
+    }
+    if txn == "sold" and not can_view_sold:
+        payload = {"tabs": tabs, "total": 0, "home_type": [], "fields": {}, "visible_fields": [], "empty_hint": None}
+        cache.set(key, payload, FACETS_CACHE_TTL)
+        return payload
+
+    total_qs, price_field = search_queryset(p, allow_delisted=allow_delisted)
+    total = total_qs.count()
+
+    # Home types: count each type with the filters that would apply to it.
+    base_qs, _ = search_queryset(p, allow_delisted=allow_delisted, skip=["home_type"], ignore_scoped=True)
+    by_type = {
+        row["home_type"]: row["n"]
+        for row in base_qs.values("home_type").annotate(n=Count("id")).order_by()
+    }
+    active_scoped = [g for g in SCOPED_GROUPS if group_is_set(p, g)]
+    home_types = []
+    for t in SEARCH_HOME_TYPES:
+        if any(t in FILTER_GROUPS[g].applies_to for g in active_scoped):
+            count = _count(p.with_values(home_type=t), allow_delisted)
+        else:
+            count = by_type.get(t, 0)
+        home_types.append({"value": t, "count": count})
+
+    def facet_qs(group):
+        qs, _ = search_queryset(p, allow_delisted=allow_delisted, skip=[group])
+        applies_to = FILTER_GROUPS[group].applies_to
+        if applies_to and selected:
+            own = [t for t in selected if t in applies_to]
+            qs = qs.filter(home_type_in(own)) if own else qs.none()
+        return qs
+
+    visible = visible_groups(selected)
+    fields: dict[str, dict] = {}
+
+    beds_rows = facet_qs("beds").values("bedrooms_total").annotate(n=Count("id")).order_by()
+    fields["beds"] = {"options": _at_least_counts(beds_rows, "bedrooms_total", BED_OPTIONS)}
+    baths_rows = facet_qs("baths").values("bathrooms_total_integer").annotate(n=Count("id")).order_by()
+    fields["baths"] = {"options": _at_least_counts(baths_rows, "bathrooms_total_integer", BATH_OPTIONS)}
+
+    price_range = facet_qs("price").aggregate(min=Min(price_field), max=Max(price_field))
+    fields["price"] = {
+        "min": float(price_range["min"]) if price_range["min"] is not None else None,
+        "max": float(price_range["max"]) if price_range["max"] is not None else None,
+    }
+
+    if "storeys" in visible:
+        rows = facet_qs("storeys").values("storeys_label").annotate(n=Count("id")).order_by()
+        by_label = {row["storeys_label"]: row["n"] for row in rows}
+        fields["storeys"] = {"options": [{"value": v, "count": by_label.get(v, 0)} for v in STOREY_LABELS]}
+    if "unit_floor" in visible:
+        options = {key: unit_floor_q([key]) for key in UNIT_FLOOR_OPTIONS}
+        fields["unit_floor"] = {"options": _conditional_counts(facet_qs("unit_floor"), options)}
+    if "basement" in visible:
+        options = {key: basement_q(key) for key in BASEMENT_OPTIONS}
+        fields["basement"] = {"options": _conditional_counts(facet_qs("basement"), options)}
+    if "garages" in visible:
+        options = {str(n): Q(garages__gte=n) for n in GARAGE_OPTIONS}
+        fields["garages"] = {"options": _conditional_counts(facet_qs("garages"), options)}
+    if "parking" in visible:
+        options = {str(n): Q(parking_total__gte=n) for n in (1, 2)}
+        fields["parking"] = {"options": _conditional_counts(facet_qs("parking"), options)}
+    if "locker" in visible:
+        fields["locker"] = {"options": _conditional_counts(facet_qs("locker"), {"1": LOCKER_Q})}
+
+    # Hide a type filter that has no data for this search (unless in use).
+    visible_fields = [
+        g for g in visible
+        if g not in fields
+        or "options" not in fields[g]
+        or group_is_set(p, g)
+        or any(o["count"] for o in fields[g]["options"])
+    ]
+
+    empty_hint = None
+    if total == 0:
+        best = None
+        for group in FILTER_GROUPS:
+            if group in {"location", "home_type"} or not group_is_set(p, group):
+                continue
+            count = _count(p, allow_delisted, skip=[group])
+            if count and (best is None or count > best[1]):
+                best = (group, count)
+        if best:
+            empty_hint = {"remove": best[0], "would_give": best[1]}
+
+    payload = {
+        "tabs": tabs,
+        "total": total,
+        "home_type": home_types,
+        "fields": fields,
+        "visible_fields": visible_fields,
+        "empty_hint": empty_hint,
+    }
+    cache.set(key, payload, FACETS_CACHE_TTL)
+    return payload

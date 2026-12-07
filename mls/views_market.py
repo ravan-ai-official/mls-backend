@@ -81,11 +81,11 @@ def _apply_facet_filters(qs, params) -> Any:
         qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
     # Buy / Rent split - the same rules as PropertyFilterView, so each status
     # tab's count matches the listings it links to.
-    transaction_type = params.get("transaction_type")
-    if transaction_type == "rent":
-        qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
-    elif transaction_type == "sale":
-        qs = qs.filter(lease_amount__isnull=True, total_actual_rent__isnull=True)
+    from mls.services.listing_search import transaction_q
+
+    txn_q = transaction_q((params.get("transaction_type") or "").strip().lower())
+    if txn_q is not None:
+        qs = qs.filter(txn_q)
     qs, price_field = price_field_for(qs, params)
     try:
         if params.get("price_min"):
@@ -195,6 +195,22 @@ class PropertyFacetsAPIView(APIView):
             )
 
         allow_delisted = viewer_can_see_delisted(request.user)
+        if str(request.GET.get("v") or "") == "2":
+            # Listings page: tab counts, result total and per-option counts,
+            # from the same filter as the results (listing_search).
+            from mls.services.listing_search import SearchParamError, listing_facets
+            from mls.services.sold_access import viewer_can_view_sold
+
+            try:
+                payload = listing_facets(
+                    request.GET,
+                    allow_delisted=allow_delisted,
+                    can_view_sold=viewer_can_view_sold(request.user),
+                )
+            except SearchParamError as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(payload)
+
         qs = Property.objects.all()
         qs = _apply_facet_filters(qs, request.GET)
         if qs is None:

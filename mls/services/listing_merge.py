@@ -51,6 +51,8 @@ AMPRE_PREFERRED = frozenset(
         "interior_features",
         "property_features",
         "tax_year",
+        # TRREB's own TransactionType beats our guess from DDF rent fields.
+        "txn_type",
     }
 )
 
@@ -157,6 +159,7 @@ def enrich_from_ampre(properties) -> int:
     Returns the number of rows updated. Never raises on AMPRE errors.
     """
     from mls.models import Property
+    from mls.services.listing_classify import classify_property
     from mls.services.listing_refresh import map_ampre_row
 
     by_mls: dict[str, list] = {}
@@ -179,6 +182,8 @@ def enrich_from_ampre(properties) -> int:
         values = map_ampre_row(row)
         for prop in by_mls.get(mls, []):
             changed = apply_supplement(prop, values)
+            # AMPRE may fill the TransactionType or style DDF lacked.
+            changed += classify_property(prop)
             if changed:
                 fields.update(changed)
                 to_save.append(prop)

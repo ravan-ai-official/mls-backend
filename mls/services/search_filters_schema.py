@@ -411,8 +411,38 @@ def _price_options(steps: list[int], *, prefix: str = "$") -> list[dict[str, Any
 
 def get_search_filters_schema() -> dict[str, Any]:
     """Payload for FE to render primary bar + Filters panel (no status tabs)."""
+    from mls.services.listing_search import FILTER_GROUPS
+
     return {
-        "version": 4,
+        "version": 5,
+        # MLS (sale / rent / sold) filter groups and the home types each
+        # belongs to; option counts come from GET /properties/facets/?v=2.
+        "mls_filter_groups": [
+            {
+                "key": group.key,
+                "params": list(group.params),
+                "applies_to": list(group.applies_to) if group.applies_to else None,
+            }
+            for group in FILTER_GROUPS.values()
+        ],
+        "mls_options": {
+            "storeys": [
+                {"value": "1", "label": "Bungalow (1)"},
+                {"value": "1.5", "label": "1.5 storey"},
+                {"value": "2", "label": "2 storey"},
+                {"value": "2.5", "label": "2.5 storey"},
+                {"value": "3+", "label": "3+ storey"},
+                {"value": "split", "label": "Split level"},
+            ],
+            "unit_floor": [
+                {"value": "1-5", "label": "Floors 1-5"},
+                {"value": "6-10", "label": "Floors 6-10"},
+                {"value": "11-20", "label": "Floors 11-20"},
+                {"value": "21-30", "label": "Floors 21-30"},
+                {"value": "31+", "label": "Floor 31+"},
+                {"value": "ph", "label": "Penthouse"},
+            ],
+        },
         "reference": "https://www.realtor.ca/map",
         "property_types": HOME_TYPE_OPTIONS,
         "ui": {

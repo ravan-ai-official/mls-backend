@@ -23,6 +23,7 @@ from mls.services.ddf.converters import (
     safe_str,
 )
 from mls.services.ddf.mapper import map_property_defaults
+from mls.services.listing_classify import classify_property
 from mls.services.listing_merge import apply_primary
 
 # ListingSyncStatus row holding the newest DDF ModificationTimestamp that a
@@ -1008,6 +1009,7 @@ class Command(BaseCommand):
                 # DDF wins wherever it sends a value; a blank DDF field keeps
                 # whatever AMPRE filled (kitchens, garage, brokerage, ...).
                 apply_primary(prop, defaults)
+                classify_property(prop)
 
                 properties_to_update.append(
                     prop
@@ -1028,6 +1030,7 @@ class Command(BaseCommand):
                     listing_key=key,
                     **defaults,
                 )
+                classify_property(prop)
 
                 property_objs.append(
                     prop

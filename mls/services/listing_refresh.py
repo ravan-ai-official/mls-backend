@@ -485,6 +485,11 @@ def map_ampre_row(row: dict) -> dict:
         "modification_timestamp": _dt(row.get("ModificationTimestamp")),
         "status_change_timestamp": _dt(row.get("ModificationTimestamp")),
     }
+    from mls.services.listing_classify import transaction_from_ampre
+
+    txn = transaction_from_ampre(row.get("TransactionType"))
+    if txn:
+        mapped["txn_type"] = txn
     washrooms = _map_washrooms_json(row) or map_trreb_washrooms(row)
     if washrooms is not None:
         mapped["washrooms_json"] = washrooms
@@ -616,6 +621,9 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
         prop,
         {k: v for k, v in defaults.items() if k not in status_fields},
     )
+    from mls.services.listing_classify import classify_property
+
+    changed += classify_property(prop)
     if changed:
         prop.save(update_fields=sorted(set(changed)))
     return prop
@@ -677,7 +685,11 @@ def import_listings_from_ampre(keys, *, with_media: bool = True) -> list[Propert
         values["standard_status"] = (values.get("standard_status") or "Closed")[:50]
         values["category_type"] = Property.DDF
         try:
-            prop = Property.objects.create(listing_key=key, **values)
+            from mls.services.listing_classify import classify_property
+
+            prop = Property(listing_key=key, **values)
+            classify_property(prop)
+            prop.save(force_insert=True)
         except IntegrityError:
             continue  # saved meanwhile by another request or the sync
         created.append(prop)

@@ -47,7 +47,7 @@ class SearchFiltersSchemaPreconTests(SimpleTestCase):
 
     def test_schema_includes_precon_and_assignment(self):
         schema = get_search_filters_schema()
-        self.assertEqual(schema["version"], 4)
+        self.assertEqual(schema["version"], 5)
         values = [opt["value"] for opt in schema["primary_bar"][1]["options"]]
         self.assertIn("precon", values)
         self.assertIn("assignment", values)

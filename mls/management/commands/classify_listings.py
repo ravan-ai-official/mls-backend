@@ -1,0 +1,60 @@
+"""Fill the search classification columns (listing_classify.py) on every row.
+
+New and updated listings are classified as they are written; run this once
+after the 0073 migration, and again whenever the rules change:
+
+    python manage.py classify_listings            # every row
+    python manage.py classify_listings --missing  # only rows never classified
+"""
+from django.core.management.base import BaseCommand
+
+from mls.models import Property
+from mls.services.listing_classify import CLASSIFIED_FIELDS, classify_property
+
+READ_FIELDS = (
+    "id",
+    "structure_type",
+    "property_sub_type",
+    "architectural_style",
+    "property_attached_yn",
+    "stories",
+    "unit_number",
+    "unparsed_address",
+    "list_price",
+    "lease_amount",
+    "total_actual_rent",
+    "standard_status",
+    *CLASSIFIED_FIELDS,
+)
+
+
+class Command(BaseCommand):
+    help = "Classify listings for search: sale/rent, home type, storeys, unit floor."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--missing", action="store_true", help="Only rows with no home_type yet.")
+        parser.add_argument("--batch-size", type=int, default=2000)
+
+    def handle(self, *args, **options):
+        batch_size = max(100, options["batch_size"])
+        qs = Property.objects.only(*READ_FIELDS).order_by("id")
+        if options["missing"]:
+            qs = qs.filter(home_type__isnull=True)
+        total = qs.count()
+        self.stdout.write(f"Rows to classify: {total:,}")
+
+        last_id = 0
+        seen = updated = 0
+        while True:
+            # Keyset pages: steady memory, and safe while the sync writes.
+            batch = list(qs.filter(id__gt=last_id)[:batch_size])
+            if not batch:
+                break
+            last_id = batch[-1].id
+            changed = [prop for prop in batch if classify_property(prop)]
+            if changed:
+                Property.objects.bulk_update(changed, CLASSIFIED_FIELDS, batch_size=500)
+            seen += len(batch)
+            updated += len(changed)
+            self.stdout.write(f"  {seen:,}/{total:,} checked, {updated:,} updated")
+        self.stdout.write(self.style.SUCCESS(f"Done. {updated:,} rows updated."))

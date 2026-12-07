@@ -415,6 +415,9 @@ def map_property_defaults(data):
         ),
         "stories": safe_int(data.get("Stories"))
         or safe_int(data.get("StoriesTotal")),
+        # Exact value (1.5 storeys); ``stories`` above is an integer column.
+        "storeys": safe_decimal(data.get("Stories"))
+        or safe_decimal(data.get("StoriesTotal")),
         "property_attached_yn": safe_bool(data.get("PropertyAttachedYN")),
         "accessibility_features": safe_list(
             data.get("AccessibilityFeatures")

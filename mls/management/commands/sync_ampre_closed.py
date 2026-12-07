@@ -26,6 +26,7 @@ from mls.services.ampre_media import (
     refresh_property_media_from_ampre,
 )
 from mls.services.listing_merge import apply_primary, apply_supplement
+from mls.services.listing_classify import classify_property
 from mls.services.listing_refresh import SELECT_FIELDS_EXTENDED
 from mls.services.listing_sync_status import clear_cache as clear_listing_sync_status_cache
 from mls.services.sync_filters import EXCLUDE_AG_INDUSTRY_CLAUSE
@@ -407,6 +408,7 @@ class Command(BaseCommand):
                     # Closed / de-listed: AMPRE is the only live source, so
                     # its values win, but a blank still never erases data.
                     changed = apply_primary(existing, values)
+                changed += classify_property(existing)
                 if changed:
                     update_fields.update(changed)
                     to_update.append(existing)
@@ -415,9 +417,9 @@ class Command(BaseCommand):
                     skipped += 1
                 media_candidates.append(existing)
             else:
-                to_create.append(
-                    Property(listing_key=ampre_key, **defaults)
-                )
+                new_prop = Property(listing_key=ampre_key, **defaults)
+                classify_property(new_prop)
+                to_create.append(new_prop)
                 created += 1
 
         if to_create:

@@ -1,12 +1,10 @@
 import json
 import logging
-from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.utils import timezone
-from django.utils.dateparse import parse_date
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -17,17 +15,13 @@ from django.db.models import Q
 from .models import Property, SearchEvent
 from .serializers import PropertySerializer
 from .services.listing_embeddings import rank_ids
+from .services.listing_search import SearchParamError, search_queryset
 from .services.query_helpers import (
-    apply_structure_filters,
-    bbox_q,
     price_field_for,
     _apply_fallback_pipeline,
-    _apply_open_house_filters,
     _build_property_filter_cache_key,
-    home_type_q,
-    is_delisted_status,
+    _is_truthy,
     viewer_can_see_delisted,
-    with_effective_sqft,
 )
 from .views import (
     MAP_VIEW_CACHE_TTL_SECONDS,
@@ -188,118 +182,11 @@ class PropertyFilterView(APIView):
         if cached_payload is not None:
             return Response(cached_payload)
 
-        qs = Property.objects.all()
-        status_value = (request.GET.get("status") or "").strip()
-        if status_value:
-            if is_delisted_status(status_value) and not allow_delisted:
-                qs = qs.none()
-            else:
-                qs = qs.filter(standard_status=status_value)
-        if request.GET.get("has_lease") in ("true", "1", "True"):
-            qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
-
-        # On Rent, price filters and price sorting use the monthly rent:
-        # rentals have no list_price, so filtering on it returned nothing.
-        # Annotated on the base queryset because the fallback's safety-net
-        # stage orders it directly, without passing through the filters.
-        qs, price_field = price_field_for(qs, request.GET)
-
+        # One filter for list, tab counts, facets and map (listing_search).
         try:
-            if request.GET.get("price_min"):
-                qs = qs.filter(**{f"{price_field}__gte": int(request.GET.get("price_min"))})
-            if request.GET.get("price_max"):
-                qs = qs.filter(**{f"{price_field}__lte": int(request.GET.get("price_max"))})
-            if request.GET.get("beds_min"):
-                qs = qs.filter(bedrooms_total__gte=int(request.GET.get("beds_min")))
-            if request.GET.get("baths_min"):
-                qs = qs.filter(bathrooms_total_integer__gte=int(request.GET.get("baths_min")))
-            if request.GET.get("sqft_min") or request.GET.get("sqft_max"):
-                qs = with_effective_sqft(qs)
-                if request.GET.get("sqft_min"):
-                    qs = qs.filter(effective_sqft__gte=int(request.GET.get("sqft_min")))
-                if request.GET.get("sqft_max"):
-                    qs = qs.filter(effective_sqft__lte=int(request.GET.get("sqft_max")))
-            if request.GET.get("year_built_min"):
-                qs = qs.filter(year_built__gte=int(request.GET.get("year_built_min")))
-            if request.GET.get("year_built_max"):
-                qs = qs.filter(year_built__lte=int(request.GET.get("year_built_max")))
-            if request.GET.get("stories_max"):
-                qs = qs.filter(stories__lte=int(request.GET.get("stories_max")))
-            if request.GET.get("maintenance_fee_min"):
-                qs = qs.filter(
-                    association_fee_frequency__iexact="Monthly",
-                    association_fee__gte=int(request.GET.get("maintenance_fee_min")),
-                )
-            if request.GET.get("maintenance_fee_max"):
-                qs = qs.filter(
-                    association_fee_frequency__iexact="Monthly",
-                    association_fee__lte=int(request.GET.get("maintenance_fee_max")),
-                )
-            if request.GET.get("garages_min"):
-                int(request.GET.get("garages_min"))  # validate early; applied below
-            if request.GET.get("stories_min"):
-                int(request.GET.get("stories_min"))
-        except (TypeError, ValueError):
-            return Response(
-                {
-                    "error": (
-                        "price_min/price_max/beds_min/baths_min/sqft_min/sqft_max/"
-                        "year_built_min/year_built_max/garages_min/stories_min/stories_max/"
-                        "maintenance_fee_min/maintenance_fee_max must be integers."
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if request.GET.get("listed_since"):
-            # parse_date returns None for a bad format and raises for an impossible date.
-            try:
-                listed_since = parse_date(request.GET.get("listed_since"))
-            except ValueError:
-                listed_since = None
-            if listed_since is None:
-                return Response(
-                    {"error": "listed_since must be a date (YYYY-MM-DD)."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            qs = qs.filter(
-                original_entry_timestamp__gte=timezone.make_aware(datetime.combine(listed_since, time.min))
-            )
-
-        qs = apply_structure_filters(qs, request.GET)
-
-        sub_type_values: list[str] = []
-        for raw in request.GET.getlist("property_sub_type"):
-            for value in str(raw).split(","):
-                cleaned = value.strip()
-                if cleaned and cleaned not in sub_type_values:
-                    sub_type_values.append(cleaned)
-        if sub_type_values:
-            qs = qs.filter(property_sub_type__in=sub_type_values)
-        home_q = home_type_q(request.GET)
-        if home_q is not None:
-            qs = qs.filter(home_q)
-
-        if all(k in request.GET for k in ["lat_min", "lat_max", "lng_min", "lng_max"]):
-            qs = qs.filter(
-                bbox_q(
-                    request.GET.get("lat_min"),
-                    request.GET.get("lat_max"),
-                    request.GET.get("lng_min"),
-                    request.GET.get("lng_max"),
-                )
-            )
-        if request.GET.get("sold_days"):
-            days = int(request.GET.get("sold_days"))
-            cutoff = timezone.now() - timedelta(days=days)
-            qs = qs.filter(status_change_timestamp__gte=cutoff)
-        if request.GET.get("modified_since"):
-            qs = qs.filter(modification_timestamp__gte=request.GET.get("modified_since"))
-
-        # GAP-01: open-house filters are applied before the fallback pipeline
-        # so a strict "must have an open house" search returns count=0 rather
-        # than the relaxed catalog when nothing matches.
-        qs = _apply_open_house_filters(qs, request.GET)
+            qs, price_field = search_queryset(request.GET, allow_delisted=allow_delisted)
+        except SearchParamError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         order_by = request.GET.get("orderby", "-modification_timestamp")
         # "relevance" (AI search's "Best match") ranks by description
@@ -314,9 +201,19 @@ class PropertyFilterView(APIView):
         # listing_key (unique) breaks ties. Price, beds and size sorts tie
         # constantly, and Postgres may order tied rows differently per query,
         # so offset paging repeated some homes across pages and skipped others.
-        final_qs, fallback_meta = _apply_fallback_pipeline(
-            qs, request.GET, (order_by, "listing_key"), allow_delisted=allow_delisted
-        )
+        if _is_truthy(request.GET.get("allow_fallback") or ""):
+            # Opt-in relaxed search (old clients only; the site sends false).
+            base_qs, _ = price_field_for(Property.objects.all(), request.GET)
+            final_qs, fallback_meta = _apply_fallback_pipeline(
+                base_qs, request.GET, (order_by, "listing_key"), allow_delisted=allow_delisted
+            )
+        else:
+            final_qs = qs.order_by(order_by, "listing_key")
+            fallback_meta = {
+                "fallback_applied": False,
+                "fallback_stage": None,
+                "suggested_locations": [],
+            }
 
         polygon = None
         if request.GET.get("polygon"):

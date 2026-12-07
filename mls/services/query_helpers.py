@@ -499,13 +499,14 @@ def _apply_common_filters(
         qs = qs.filter(**{f"{price_field}__gte": float(params.get("price_min"))})
     if params.get("price_max"):
         qs = qs.filter(**{f"{price_field}__lte": float(params.get("price_max"))})
+    from mls.services.listing_search import transaction_q
+
     txn = (params.get("transaction_type") or "").strip().lower()
-    if txn == "rent":
-        qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
-    elif txn in {"sale", "sold"}:
-        qs = qs.filter(lease_amount__isnull=True, total_actual_rent__isnull=True)
+    txn_q = transaction_q(txn)
+    if txn_q is not None:
+        qs = qs.filter(txn_q)
     if params.get("has_lease") in ("true", "1", "True"):
-        qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
+        qs = qs.filter(transaction_q("rent"))
     # REALTOR.ca Sold control → closed statuses when no explicit status_group.
     effective_status_group = params.get("status_group")
     if txn == "sold" and not effective_status_group:
@@ -1006,102 +1007,6 @@ def _build_query_params_cache_key(prefix: str, params) -> str:
     return f"{prefix}:{digest}"
 
 
-def _apply_map_filters_to_queryset(qs, params, *, allow_delisted: bool = False):
-    if params.get("price_min"):
-        qs = qs.filter(list_price__gte=float(params.get("price_min")))
-    if params.get("price_max"):
-        qs = qs.filter(list_price__lte=float(params.get("price_max")))
-    if params.get("bedrooms"):
-        qs = qs.filter(bedrooms_total__gte=int(params.get("bedrooms")))
-    if params.get("bathrooms"):
-        qs = qs.filter(bathrooms_total_integer__gte=int(params.get("bathrooms")))
-    if params.get("city"):
-        cities = [c.strip() for c in params.get("city", "").split(",") if c.strip()]
-        if cities:
-            qs = qs.filter(cities_match_q(cities))
-    if params.get("province"):
-        provinces = [
-            p.strip().upper()
-            for p in params.get("province", "").split(",")
-            if p.strip()
-        ]
-        if provinces:
-            qs = qs.filter(state_or_province__in=provinces)
-    if params.get("postal_code"):
-        codes = [
-            c.strip().upper()
-            for c in params.get("postal_code", "").split(",")
-            if c.strip()
-        ]
-        if codes:
-            qs = qs.filter(postal_code__in=codes)
-    if params.get("property_type"):
-        types = [
-            t.strip() for t in params.get("property_type", "").split(",") if t.strip()
-        ]
-        if types:
-            qs = qs.filter(property_sub_type__in=types)
-    if params.get("structure_type"):
-        structure_types = _split_csv(params.get("structure_type", ""))
-        if structure_types:
-            structure_q = Q()
-
-            for structure_type in structure_types:
-                structure_q |= Q(structure_type__iexact=structure_type)
-
-            qs = qs.filter(structure_q)
-
-    if params.get("common_interest"):
-        common_interests = _split_csv(params.get("common_interest", ""))
-        if common_interests:
-            common_interest_q = Q()
-
-            for common_interest in common_interests:
-                common_interest_q |= Q(common_interest__iexact=common_interest)
-
-            qs = qs.filter(common_interest_q)
-
-    if params.get("property_attached_yn") is not None:
-        attached_value = str(params.get("property_attached_yn")).strip().lower()
-
-        if attached_value in {"true", "1", "yes"}:
-            qs = qs.filter(property_attached_yn=True)
-        elif attached_value in {"false", "0", "no"}:
-            qs = qs.filter(property_attached_yn=False)
-    qs = _apply_status_filters(qs, params, allow_delisted=allow_delisted)
-    if params.get("has_lease") in ("true", "1", "True"):
-        qs = qs.filter(lease_amount__gt=0)
-    if params.get("has_photos") in ("true", "1", "True"):
-        qs = qs.filter(photos_count__gt=0)
-    if params.get("keywords"):
-        terms = keyword_terms(params.get("keywords", ""))
-        if terms:
-            kw_q = Q()
-            for kw in terms:
-                kw_q |= Q(public_remarks__icontains=kw)
-            qs = qs.filter(kw_q)
-    if params.get("search"):
-        search_term = params.get("search", "").strip()
-        if search_term:
-            search_q = Q()
-            for field in SEARCH_TEXT_FIELDS:
-                search_q |= Q(**{f"{field}__icontains": search_term})
-            if len(search_term) >= 3:
-                search_q |= Q(postal_code__iexact=search_term.replace(" ", ""))
-            search_q |= Q(public_remarks__icontains=search_term)
-            qs = qs.filter(search_q)
-    if params.get("modified_within_days"):
-        days = int(params.get("modified_within_days"))
-        qs = qs.filter(modification_timestamp__gte=timezone.now() - timedelta(days=days))
-    if params.get("parking_min"):
-        qs = qs.filter(parking_total__gte=int(params.get("parking_min")))
-    if params.get("community_slug"):
-        slugs = _split_csv(params.get("community_slug", ""))
-        if slugs:
-            qs = qs.filter(community_listings__community_slug__in=slugs)
-    return qs
-
-
 # UI home types -> DDF fields. The feed's property_sub_type is "Single Family"
 # for almost every home, so it cannot tell a condo from a detached house;
 # structure_type + property_attached_yn can (House/unattached 2,079,
@@ -1147,12 +1052,20 @@ def luxury_listing_q(annotation_name: str = "effective_sqft") -> Q:
 
 
 def home_type_q(params):
-    """OR of the requested ``home_type`` values (repeatable or CSV); None when absent."""
+    """OR of the requested ``home_type`` values (repeatable or CSV); None when absent.
+
+    Uses the classified ``home_type`` column, with the text rules above for
+    rows not classified yet.
+    """
     raw_values = params.getlist("home_type") if hasattr(params, "getlist") else [params.get("home_type", "")]
-    combined = None
+    types: list[str] = []
     for raw in raw_values:
         for value in str(raw or "").split(","):
-            q = HOME_TYPE_Q.get(value.strip().lower())
-            if q is not None:
-                combined = q if combined is None else combined | q
-    return combined
+            value = value.strip().lower()
+            if value in HOME_TYPE_Q and value not in types:
+                types.append(value)
+    if not types:
+        return None
+    from mls.services.listing_search import home_type_in
+
+    return home_type_in(types)

@@ -560,16 +560,18 @@ def _build_map_aggregate_cache_key(params, *, allow_delisted: bool = False) -> s
         "lng_max": params.get("longitude_max", params.get("lng_max")),
         "zoom": params.get("zoom", ""),
         "allow_delisted": bool(allow_delisted),
+        # Every param: the shared listing filter reads many more than
+        # MAP_FILTER_KEYS (home type, storeys, unit floor, ...).
         "filters": {
-            key: params.get(key)
-            for key in sorted(MAP_FILTER_KEYS)
+            key: sorted(params.getlist(key)) if hasattr(params, "getlist") else params.get(key)
+            for key in sorted(params.keys())
             if params.get(key) not in (None, "", "null", "undefined")
         },
     }
     digest = hashlib.md5(
         json.dumps(key_payload, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
-    return f"map-aggregates:{digest}"
+    return f"map-aggregates:v2:{digest}"
 
 
 def _build_property_filter_cache_key(request) -> str:
@@ -600,133 +602,6 @@ def _build_query_params_cache_key(prefix: str, params) -> str:
     ).hexdigest()
     return f"{prefix}:{digest}"
 
-
-def _apply_map_filters_to_queryset(qs, params, *, allow_delisted: bool = False):
-    qs, price_field = price_field_for(qs, params)
-    if params.get("price_min"):
-        qs = qs.filter(**{f"{price_field}__gte": float(params.get("price_min"))})
-    if params.get("price_max"):
-        qs = qs.filter(**{f"{price_field}__lte": float(params.get("price_max"))})
-    if params.get("transaction_type") == "rent":
-        qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
-    elif params.get("transaction_type") == "sale":
-        qs = qs.filter(lease_amount__isnull=True, total_actual_rent__isnull=True)
-    if params.get("bedrooms"):
-        qs = qs.filter(bedrooms_total__gte=int(params.get("bedrooms")))
-    if params.get("bathrooms"):
-        qs = qs.filter(bathrooms_total_integer__gte=int(params.get("bathrooms")))
-    if params.get("city"):
-        cities = [c.strip() for c in params.get("city", "").split(",") if c.strip()]
-        if cities:
-            qs = qs.filter(cities_match_q(cities))
-    if params.get("province"):
-        provinces = [
-            p.strip().upper()
-            for p in params.get("province", "").split(",")
-            if p.strip()
-        ]
-        if provinces:
-            qs = qs.filter(state_or_province__in=provinces)
-    if params.get("postal_code"):
-        codes = [
-            c.strip().upper()
-            for c in params.get("postal_code", "").split(",")
-            if c.strip()
-        ]
-        if codes:
-            qs = qs.filter(postal_code__in=codes)
-    if params.get("property_type"):
-        types = [
-            t.strip() for t in params.get("property_type", "").split(",") if t.strip()
-        ]
-        if types:
-            qs = qs.filter(property_sub_type__in=types)
-    if params.get("structure_type"):
-        structure_types = _split_csv(params.get("structure_type", ""))
-        if structure_types:
-            structure_q = Q()
-
-            for structure_type in structure_types:
-                structure_q |= Q(structure_type__iexact=structure_type)
-
-            qs = qs.filter(structure_q)
-
-    if params.get("common_interest"):
-        common_interests = _split_csv(params.get("common_interest", ""))
-        if common_interests:
-            common_interest_q = Q()
-
-            for common_interest in common_interests:
-                common_interest_q |= Q(common_interest__iexact=common_interest)
-
-            qs = qs.filter(common_interest_q)
-    qs = _apply_status_filters(qs, params, allow_delisted=allow_delisted)
-    if params.get("has_lease") in ("true", "1", "True"):
-        qs = qs.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
-    if params.get("has_photos") in ("true", "1", "True"):
-        qs = qs.filter(photos_count__gt=0)
-    if params.get("keywords"):
-        terms = keyword_terms(params.get("keywords", ""))
-        if terms:
-            kw_q = Q()
-            for kw in terms:
-                kw_q |= Q(public_remarks__icontains=kw)
-            qs = qs.filter(kw_q)
-    if params.get("search"):
-        search_term = params.get("search", "").strip()
-        if search_term:
-            search_q = Q()
-            text_fields = [
-                "unparsed_address",
-                "public_remarks",
-                "city",
-                "postal_code",
-                "listing_id",
-                "listing_key",
-                "street_name",
-                "street_number",
-                "unit_number",
-                "subdivision_name",
-                "directions",
-                "property_sub_type",
-                "common_interest",
-                "list_aor",
-                "zoning",
-                "zoning_description",
-                "parcel_number",
-                "anchors_co_tenants",
-                "water_body_name",
-            ]
-            for field in text_fields:
-                search_q |= Q(**{f"{field}__icontains": search_term})
-            if len(search_term) >= 3:
-                search_q |= Q(postal_code__iexact=search_term.replace(" ", ""))
-            search_q |= Q(public_remarks__icontains=search_term)
-            qs = qs.filter(search_q)
-    if params.get("modified_within_days"):
-        days = int(params.get("modified_within_days"))
-        qs = qs.filter(modification_timestamp__gte=timezone.now() - timedelta(days=days))
-    if params.get("parking_min"):
-        qs = qs.filter(parking_total__gte=int(params.get("parking_min")))
-    if params.get("garage"):
-        garage = params.get("garage", "").strip().lower()
-        if garage == "none":
-            qs = qs.filter(Q(parking_total=0) | Q(parking_total__isnull=True))
-        elif garage in {"attached", "detached"}:
-            qs = qs.filter(parking_features__icontains=garage)
-    if params.get("community_slug"):
-        slugs = _split_csv(params.get("community_slug", ""))
-        if slugs:
-            qs = qs.filter(community_listings__community_slug__in=slugs)
-
-    if params.get("property_attached_yn") is not None:
-        attached_value = str(params.get("property_attached_yn")).strip().lower()
-
-        if attached_value in {"true", "1", "yes"}:
-            qs = qs.filter(property_attached_yn=True)
-        elif attached_value in {"false", "0", "no"}:
-            qs = qs.filter(property_attached_yn=False)
-    return qs
 
 class FetchProperties(APIView):
     """
@@ -1870,16 +1745,27 @@ class MapAggregatesAPIView(APIView):
                 status=status.HTTP_200_OK,
             )
 
-        has_map_filters = _has_map_filters(request.query_params)
+        from mls.services.listing_search import (
+            SearchParamError,
+            has_listing_filters,
+            search_queryset,
+        )
+
+        has_map_filters = _has_map_filters(request.query_params) or has_listing_filters(
+            request.query_params
+        )
         if has_map_filters:
-            filtered_qs = Property.objects.filter(
+            # Same filter as the list and its counts (listing_search).
+            try:
+                filtered_qs, _ = search_queryset(
+                    request.query_params, allow_delisted=allow_delisted
+                )
+            except SearchParamError as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            filtered_qs = filtered_qs.filter(
                 latitude__isnull=False,
                 longitude__isnull=False,
-            )
-            filtered_qs = _apply_map_filters_to_queryset(
-                filtered_qs, request.query_params, allow_delisted=allow_delisted
-            )
-            filtered_qs = filtered_qs.filter(
+            ).filter(
                 bbox_q(
                     bbox["latitude_min"],
                     bbox["latitude_max"],

@@ -1,0 +1,129 @@
+from decimal import Decimal
+
+from django.test import SimpleTestCase
+
+from mls.services.listing_classify import (
+    classify_home_type,
+    classify_storeys,
+    classify_transaction,
+    classify_unit_floor,
+    classify_values,
+    floor_bucket,
+    storeys_from_style,
+    transaction_from_ampre,
+)
+
+
+class TransactionTests(SimpleTestCase):
+    def test_ddf_rental_without_price(self):
+        self.assertEqual(classify_transaction(total_actual_rent=2500), "rent")
+
+    def test_income_property_for_sale_is_sale(self):
+        self.assertEqual(classify_transaction(list_price=1_200_000, total_actual_rent=6000), "sale")
+
+    def test_zero_rent_fields_are_sale(self):
+        self.assertEqual(classify_transaction(list_price=650_000, lease_amount=0, total_actual_rent=0), "sale")
+
+    def test_monthly_rent_in_price_field(self):
+        self.assertEqual(classify_transaction(list_price=2800), "rent")
+
+    def test_leased_status_is_rent(self):
+        self.assertEqual(classify_transaction(list_price=3000, standard_status="Leased"), "rent")
+
+    def test_ampre_value_kept_without_amounts(self):
+        self.assertEqual(classify_transaction(current="rent"), "rent")
+        self.assertEqual(classify_transaction(), "sale")
+
+    def test_ampre_transaction_type(self):
+        self.assertEqual(transaction_from_ampre("For Lease"), "rent")
+        self.assertEqual(transaction_from_ampre("For Sale"), "sale")
+        self.assertEqual(transaction_from_ampre("For Sale or Lease"), "sale")
+        self.assertIsNone(transaction_from_ampre(""))
+
+
+class HomeTypeTests(SimpleTestCase):
+    def test_ddf_structure(self):
+        self.assertEqual(classify_home_type(structure_type="House", property_attached_yn=False), "detached")
+        self.assertEqual(classify_home_type(structure_type="House", property_attached_yn=True), "semi")
+        self.assertEqual(classify_home_type(structure_type="Apartment"), "condo")
+        self.assertEqual(classify_home_type(structure_type="Row / Townhouse"), "townhouse")
+
+    def test_trreb_sub_types(self):
+        self.assertEqual(classify_home_type(property_sub_type="Condo Apartment"), "condo")
+        self.assertEqual(classify_home_type(property_sub_type="Condo Townhouse"), "townhouse")
+        self.assertEqual(classify_home_type(property_sub_type="Att/Row/Townhouse"), "townhouse")
+        self.assertEqual(classify_home_type(property_sub_type="Semi-Detached"), "semi")
+        self.assertEqual(classify_home_type(property_sub_type="Detached"), "detached")
+        self.assertEqual(classify_home_type(property_sub_type="Vacant Land"), "other")
+
+
+class StoreysTests(SimpleTestCase):
+    def test_styles(self):
+        self.assertEqual(storeys_from_style("2-Storey"), (Decimal("2"), "2"))
+        self.assertEqual(storeys_from_style("1 1/2 Storey"), (Decimal("1.5"), "1.5"))
+        self.assertEqual(storeys_from_style("2 1/2 Storey"), (Decimal("2.5"), "2.5"))
+        self.assertEqual(storeys_from_style("3-Storey"), (Decimal("3"), "3+"))
+        self.assertEqual(storeys_from_style("Bungalow"), (Decimal("1"), "1"))
+        self.assertEqual(storeys_from_style("Bungalow-Raised"), (Decimal("1"), "1"))
+        self.assertEqual(storeys_from_style("Bungaloft"), (Decimal("1.5"), "1.5"))
+        self.assertEqual(storeys_from_style("Backsplit 4"), (None, "split"))
+        self.assertEqual(storeys_from_style("Apartment"), (None, None))
+
+    def test_ddf_number(self):
+        self.assertEqual(classify_storeys(stories=Decimal("1.5")), (Decimal("1.5"), "1.5"))
+        self.assertEqual(classify_storeys(stories=2), (Decimal("2"), "2"))
+        self.assertEqual(classify_storeys(stories=4), (Decimal("4"), "3+"))
+        self.assertEqual(classify_storeys(stories=40), (None, None))  # a building, not a house
+
+    def test_condo_has_no_storeys(self):
+        self.assertEqual(classify_storeys(stories=2, home_type="condo"), (None, None))
+
+
+class UnitFloorTests(SimpleTestCase):
+    def test_numbers(self):
+        self.assertEqual(classify_unit_floor("1504"), (15, False))
+        self.assertEqual(classify_unit_floor("803"), (8, False))
+        self.assertEqual(classify_unit_floor("#2210"), (22, False))
+        self.assertEqual(classify_unit_floor("Unit 905"), (9, False))
+        self.assertEqual(classify_unit_floor("1203A"), (12, False))
+
+    def test_unknown(self):
+        self.assertEqual(classify_unit_floor("12"), (None, False))
+        self.assertEqual(classify_unit_floor("TH5"), (None, False))
+        self.assertEqual(classify_unit_floor("G01"), (None, False))
+        self.assertEqual(classify_unit_floor("007"), (None, False))
+        self.assertEqual(classify_unit_floor(""), (None, False))
+
+    def test_penthouse(self):
+        self.assertEqual(classify_unit_floor("PH3"), (None, True))
+        self.assertEqual(classify_unit_floor("LPH02"), (None, True))
+        self.assertEqual(classify_unit_floor("UPH 5"), (None, True))
+
+    def test_from_address(self):
+        self.assertEqual(classify_unit_floor(None, "1504-100 Queen St W, Toronto"), (15, False))
+
+    def test_buckets(self):
+        self.assertEqual(floor_bucket(3), "1-5")
+        self.assertEqual(floor_bucket(15), "11-20")
+        self.assertEqual(floor_bucket(45), "31+")
+        self.assertEqual(floor_bucket(None, True), "ph")
+        self.assertIsNone(floor_bucket(None))
+
+
+class ClassifyValuesTests(SimpleTestCase):
+    def test_condo(self):
+        values = classify_values(
+            {"structure_type": "Apartment", "unit_number": "1504", "list_price": 650000, "stories": 30}
+        )
+        self.assertEqual(values["home_type"], "condo")
+        self.assertEqual(values["unit_floor"], 15)
+        self.assertIsNone(values["storeys"])
+        self.assertEqual(values["txn_type"], "sale")
+
+    def test_house(self):
+        values = classify_values(
+            {"property_sub_type": "Detached", "architectural_style": "2-Storey", "list_price": 1_500_000}
+        )
+        self.assertEqual(values["home_type"], "detached")
+        self.assertEqual(values["storeys_label"], "2")
+        self.assertIsNone(values["unit_floor"])
