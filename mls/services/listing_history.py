@@ -238,6 +238,18 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         listing_id=mls_id,
         listing_key=key or None,
     )
+    # Sold rows loaded from AMPRE (and other rows the sync never changed)
+    # have no snapshots. Use the listing itself, so a sold home still shows
+    # its sale, and add the sale when the snapshots stop before it.
+    own_event = _past_listing_event(prop_row) if prop_row else None
+    if own_event and (
+        not history
+        or (
+            own_event["event"] in SOLD_EVENTS
+            and not any(row["event"] in SOLD_EVENTS for row in history)
+        )
+    ):
+        history.insert(0, own_event)
     for row in history:
         row["source"] = "this_listing"
 
