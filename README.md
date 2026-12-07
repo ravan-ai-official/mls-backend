@@ -5,7 +5,7 @@
 Estate, pre-construction, site studio, and blog image uploads use the GCS media
 bucket via Django `default_storage`. Set `GS_BUCKET_NAME` (and optionally
 `GS_PROJECT_ID`, `GS_CUSTOM_DOMAIN`, `GS_LOCATION`). `ESTATE_IMAGE_MAX_UPLOAD_MB`
-defaults to `10`; `PRECON_ASSET_MAX_UPLOAD_MB` defaults to `25`.
+defaults to `10`; `PRECON_ASSET_MAX_UPLOAD_MB` defaults to `25`; `PRECON_IMPORT_MAX_UPLOAD_MB` (files copied from the client's website) defaults to `200`.
 
 An uploaded estate featured image is returned as `featured_image_url`; imported
 legacy URLs remain supported when no uploaded asset exists.

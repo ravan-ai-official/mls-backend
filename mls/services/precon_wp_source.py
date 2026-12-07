@@ -13,21 +13,22 @@ editor does just before saving an import.
 from __future__ import annotations
 
 import html
-import io
 import json
 import logging
 import mimetypes
 import re
+import tempfile
+import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
 import requests
 from django.conf import settings
 from django.core.cache import cache
-from django.core.files.base import ContentFile
+from django.core.files import File
 
 from mls.models import ContentMeta, PreComProperty
-from mls.services.precon_assets import upload_precon_asset
+from mls.services.precon_assets import PreconAssetStorageError, upload_precon_asset
 from mls.services.precon_search_index import normalize_ownership
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,9 @@ MAX_ROWS = 10
 TIMEOUT = (5, 20)
 MAX_PAGES = 20
 MAX_COPY = 40
+# Give up on one file before the web server's request timeout (120 s).
+COPY_DEADLINE_SECONDS = 90
+DOWNLOAD_TIMEOUT = (5, 30)
 _CACHE_KEY = "precon_wp_source:posts:v1"
 _FIELDS = "id,slug,link,status,title,class_list,acf"
 
@@ -493,38 +497,75 @@ def is_source_asset(url: str) -> bool:
         return False
 
 
-def _download(url: str, max_bytes: int) -> tuple[bytes, str]:
+class SkipFile(Exception):
+    """One file could not be copied; the others still are."""
+
+
+def _download(url: str, max_bytes: int):
+    """Stream ``url`` into a temporary file (memory first, then disk)."""
+    started = time.monotonic()
+    buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
     try:
-        with requests.get(url, timeout=TIMEOUT, stream=True, allow_redirects=False) as response:
+        with requests.get(url, timeout=DOWNLOAD_TIMEOUT, stream=True, allow_redirects=False) as response:
             if response.status_code != 200:
-                raise SourceError(f"A file could not be downloaded ({response.status_code}).")
+                raise SkipFile(f"the website returned {response.status_code}")
+            declared = response.headers.get("Content-Length") or ""
+            if declared.isdigit() and int(declared) > max_bytes:
+                raise SkipFile(_too_large(max_bytes))
             mime = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            buffer = io.BytesIO()
-            for chunk in response.iter_content(64 * 1024):
+            size = 0
+            for chunk in response.iter_content(256 * 1024):
                 buffer.write(chunk)
-                if buffer.tell() > max_bytes:
-                    raise SourceError("A file on the website is too large to copy.")
-            return buffer.getvalue(), mime
+                size += len(chunk)
+                if size > max_bytes:
+                    raise SkipFile(_too_large(max_bytes))
+                if time.monotonic() - started > COPY_DEADLINE_SECONDS:
+                    raise SkipFile("the website was too slow to send it")
+            buffer.seek(0)
+            return buffer, mime
     except requests.RequestException:
-        raise SourceError("A file could not be downloaded from the website.") from None
+        buffer.close()
+        raise SkipFile("it could not be downloaded from the website") from None
+    except SkipFile:
+        buffer.close()
+        raise
 
 
-def copy_source_assets(urls: list[str]) -> dict[str, dict]:
-    """Copy website files into our storage: {source url: {url, mime_type}}.
+def _too_large(max_bytes: int) -> str:
+    return f"it is larger than {max_bytes // (1024 * 1024)} MB"
 
-    Only https files on the source host; images and PDFs; size-capped.
+
+def copy_source_assets(urls: list[str]) -> tuple[dict[str, dict], dict[str, str]]:
+    """Copy website files into our storage.
+
+    Returns ``(copied, skipped)``: ``{source url: {url, mime_type}}`` and
+    ``{source url: reason}``. A file that cannot be copied (too large, too
+    slow, not an image or PDF) is skipped, not fatal: the editor keeps its
+    website link and says so. Only https files on the source host are taken.
     """
-    max_bytes = settings.PRECON_ASSET_MAX_UPLOAD_MB * 1024 * 1024
+    if not all(is_source_asset(url) for url in urls):
+        raise SourceError("Only files from the website can be copied.")
+    max_bytes = settings.PRECON_IMPORT_MAX_UPLOAD_MB * 1024 * 1024
     copied: dict[str, dict] = {}
+    skipped: dict[str, str] = {}
     for url in list(dict.fromkeys(urls))[:MAX_COPY]:
-        if not is_source_asset(url):
-            raise SourceError("Only files from the website can be copied.")
-        data, mime = _download(url, max_bytes)
-        guessed = mimetypes.guess_type(urlparse(url).path)[0] or ""
-        mime = mime if mime.startswith("image/") or mime == "application/pdf" else guessed
-        if not (mime.startswith("image/") or mime == "application/pdf"):
-            raise SourceError("Only images and PDFs can be copied from the website.")
-        name = urlparse(url).path.rsplit("/", 1)[-1][:120] or "asset"
-        stored = upload_precon_asset(ContentFile(data, name=name), folder="precon/imported")
+        try:
+            buffer, mime = _download(url, max_bytes)
+        except SkipFile as reason:
+            skipped[url] = str(reason)
+            continue
+        with buffer:
+            guessed = mimetypes.guess_type(urlparse(url).path)[0] or ""
+            mime = mime if mime.startswith("image/") or mime == "application/pdf" else guessed
+            if not (mime.startswith("image/") or mime == "application/pdf"):
+                skipped[url] = "only images and PDFs are copied"
+                continue
+            name = urlparse(url).path.rsplit("/", 1)[-1][:120] or "asset"
+            try:
+                stored = upload_precon_asset(File(buffer, name=name), folder="precon/imported")
+            except PreconAssetStorageError:
+                logger.exception("Storing a website file failed url=%s", url)
+                skipped[url] = "our storage did not accept it"
+                continue
         copied[url] = {"url": stored, "mime_type": mime}
-    return copied
+    return copied, skipped

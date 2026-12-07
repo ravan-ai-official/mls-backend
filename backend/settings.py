@@ -535,6 +535,8 @@ PRECON_WP_SOURCE_URL = os.environ.get(
     "https://whitesmoke-walrus-553332.hostingersite.com/wp-json/wp/v2",
 ).strip().rstrip("/")
 PRECON_WP_SOURCE_CACHE_SECONDS = int(os.environ.get("PRECON_WP_SOURCE_CACHE_SECONDS", "600"))
+# Website imports copy the client's floor-plan PDFs, some well over 25 MB.
+PRECON_IMPORT_MAX_UPLOAD_MB = int(os.environ.get("PRECON_IMPORT_MAX_UPLOAD_MB", "200"))
 
 # JWT
 SIMPLE_JWT = {

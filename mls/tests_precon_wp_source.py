@@ -203,6 +203,49 @@ class SourceApiTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["files"][url], {"url": "https://storage.example/x.jpg", "mime_type": "image/jpeg"})
         self.assertEqual(upload.call_args.kwargs["folder"], "precon/imported")
+        self.assertEqual(response.json()["skipped"], {})
+
+    @override_settings(PRECON_IMPORT_MAX_UPLOAD_MB=1)
+    def test_copy_skips_files_it_cannot_take_and_keeps_the_rest(self, _get):
+        small = MEDIA[0]["source_url"]
+        host = "https://whitesmoke-walrus-553332.hostingersite.com/wp-content/uploads/"
+        declared, streamed, page = host + "declared.pdf", host + "streamed.pdf", host + "page.html"
+
+        def get(url, params=None, **kwargs):
+            if url == declared:
+                return FakeResponse(headers={"Content-Type": "application/pdf", "Content-Length": str(5 * 1024 * 1024)})
+            if url == streamed:
+                return FakeResponse(headers={"Content-Type": "application/pdf"}, body=b"x" * (2 * 1024 * 1024))
+            if url == page:
+                return FakeResponse(headers={"Content-Type": "text/html"}, body=b"<html>")
+            return fake_get(url, params, **kwargs)
+
+        with mock.patch("mls.views_precon_source.precon_asset_storage_configured", return_value=True), mock.patch(
+            "mls.services.precon_wp_source.requests.get", side_effect=get
+        ), mock.patch(
+            "mls.services.precon_wp_source.upload_precon_asset", return_value="https://storage.example/x.jpg"
+        ) as upload:
+            response = self.client.post(
+                "/api/mls/studio/precon/source/copy/", {"urls": [declared, small, streamed, page]}, format="json"
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(list(body["files"]), [small])
+        self.assertEqual(set(body["skipped"]), {declared, streamed, page})
+        self.assertIn("larger than 1 MB", body["skipped"][declared])
+        self.assertIn("larger than 1 MB", body["skipped"][streamed])
+        self.assertEqual(upload.call_count, 1)
+
+    def test_copy_skips_a_file_storage_refuses(self, _get):
+        from mls.services.precon_assets import PreconAssetStorageError
+
+        url = MEDIA[0]["source_url"]
+        with mock.patch("mls.views_precon_source.precon_asset_storage_configured", return_value=True), mock.patch(
+            "mls.services.precon_wp_source.upload_precon_asset", side_effect=PreconAssetStorageError("no")
+        ):
+            response = self.client.post("/api/mls/studio/precon/source/copy/", {"urls": [url]}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"files": {}, "skipped": {url: "our storage did not accept it"}})
 
 
 class ImportedLookupTests(TestCase):

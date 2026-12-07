@@ -53,7 +53,7 @@ class StudioPreconSourceDetailAPIView(APIView):
 
 
 class StudioPreconSourceCopyAPIView(APIView):
-    """POST ``{"urls": [...]}`` → ``{"files": {source_url: {url, mime_type}}}``."""
+    """POST ``{"urls": [...]}`` → ``{"files": {source_url: {url, mime_type}}, "skipped": {source_url: reason}}``."""
 
     permission_classes = [IsStaffUser]
 
@@ -71,7 +71,7 @@ class StudioPreconSourceCopyAPIView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         try:
-            files = copy_source_assets(urls)
+            files, skipped = copy_source_assets(urls)
         except SourceError as error:
             return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
         except (PreconAssetStorageError, RuntimeError):
@@ -79,4 +79,4 @@ class StudioPreconSourceCopyAPIView(APIView):
             return Response(
                 {"detail": "The files could not be stored. Please try again."}, status=status.HTTP_502_BAD_GATEWAY
             )
-        return Response({"files": files})
+        return Response({"files": files, "skipped": skipped})
