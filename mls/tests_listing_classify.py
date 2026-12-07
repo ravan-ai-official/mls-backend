@@ -54,7 +54,49 @@ class HomeTypeTests(SimpleTestCase):
         self.assertEqual(classify_home_type(property_sub_type="Att/Row/Townhouse"), "townhouse")
         self.assertEqual(classify_home_type(property_sub_type="Semi-Detached"), "semi")
         self.assertEqual(classify_home_type(property_sub_type="Detached"), "detached")
-        self.assertEqual(classify_home_type(property_sub_type="Vacant Land"), "other")
+        self.assertEqual(classify_home_type(property_sub_type="Vacant Land"), "land")
+
+    def test_former_other_rows(self):
+        """The (structure, sub-type) pairs that used to land in "other" on prod."""
+        cases = {
+            (None, "Vacant Land"): "land",
+            ("No Building", "Vacant Land"): "land",
+            (None, "Agriculture"): "land",
+            (None, "Retail"): "commercial",
+            ("Offices", "Office"): "commercial",
+            (None, "Business"): "commercial",
+            ("Retail", "Retail"): "commercial",
+            ("Residential Commercial Mix", "Retail"): "commercial",
+            ("Residential Commercial Mix", "Single Family"): "commercial",
+            (None, "Industrial"): "commercial",
+            (None, "Sale Of Business"): "commercial",
+            (None, "Commercial Retail"): "commercial",
+            ("Parking", "Parking"): "commercial",
+            ("Other", "Multi-family"): "multiplex",
+            ("Duplex", "Multi-family"): "multiplex",
+            ("Triplex", "Multi-family"): "multiplex",
+            ("Fourplex", "Multi-family"): "multiplex",
+            ("Multi-Family", "Multi-family"): "multiplex",
+            ("Other", "Single Family"): "detached",
+            (None, "Single Family"): "detached",
+            ("Modular", "Single Family"): "detached",
+            ("Mobile Home", "Single Family"): "other",
+        }
+        for (structure, sub), expected in cases.items():
+            with self.subTest(structure=structure, sub=sub):
+                self.assertEqual(classify_home_type(structure_type=structure, property_sub_type=sub), expected)
+
+    def test_trreb_multiplex_and_attached_single_family(self):
+        self.assertEqual(classify_home_type(property_sub_type="Duplex"), "multiplex")
+        self.assertEqual(classify_home_type(property_sub_type="Triplex"), "multiplex")
+        self.assertEqual(classify_home_type(property_sub_type="Farm"), "land")
+        self.assertEqual(
+            classify_home_type(property_sub_type="Single Family", property_attached_yn=True), "semi"
+        )
+
+    def test_condo_and_townhouse_win(self):
+        self.assertEqual(classify_home_type(structure_type="Apartment", property_sub_type="Multi-family"), "condo")
+        self.assertEqual(classify_home_type(structure_type="Row / Townhouse", property_sub_type="Retail"), "townhouse")
 
 
 class StoreysTests(SimpleTestCase):

@@ -120,6 +120,22 @@ class SearchQuerysetTests(SimpleTestCase):
     def test_duplicates_always_hidden(self):
         self.assertIn("Duplicate", sql(""))
 
+    def test_all_homes_hides_commercial(self):
+        excluded = 'NOT ("mls_property"."home_type" IN (commercial)'
+        self.assertIn(excluded, sql("transaction_type=sale"))
+        self.assertNotIn(excluded, sql("home_type=commercial"))
+        self.assertIn('"home_type" IN (commercial)', sql("home_type=commercial"))
+        self.assertNotIn(excluded, sql("search=W1234567"))  # MLS number search finds it
+        self.assertNotIn(excluded, sql("transaction_type=sale", skip=["home_type"]))
+
+    def test_multiplex_units_and_land_acres(self):
+        query = sql("home_type=multiplex&units=2,5%2B")
+        self.assertIn("number_of_units_total", query)
+        self.assertIn("duplex", query.lower())
+        query = sql("home_type=land&lot_acres=1-5")
+        self.assertIn("lot_size_area", query)
+        self.assertNotIn("lot_size_area", sql("home_type=condo&lot_acres=1-5"))
+
     def test_every_group_has_params(self):
         for key, group in FILTER_GROUPS.items():
             self.assertTrue(group.params, key)

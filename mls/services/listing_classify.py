@@ -6,7 +6,8 @@ The listings page filters on four facts the feeds do not state plainly:
   puts monthly rent in ``lease_amount`` / ``total_actual_rent`` (but income
   properties for sale also fill ``total_actual_rent``), AMPRE has
   ``TransactionType``.
-* ``home_type``: detached / semi / townhouse / condo / other, from
+* ``home_type``: detached / semi / townhouse / condo / multiplex / land /
+  commercial / other, from
   ``structure_type`` (DDF) or the TRREB sub-type.
 * ``storeys`` + ``storeys_label`` for houses: DDF ``Stories``, or TRREB's
   ``ArchitecturalStyle`` ("2-Storey", "Bungalow", "Backsplit 4").
@@ -25,7 +26,9 @@ from decimal import Decimal
 SALE = "sale"
 RENT = "rent"
 
-HOME_TYPES = ("detached", "semi", "townhouse", "condo", "other")
+HOME_TYPES = ("detached", "semi", "townhouse", "condo", "multiplex", "land", "commercial", "other")
+# Types that are not homes; hidden from a search unless picked.
+NON_HOME_TYPES = ("commercial",)
 
 # storeys_label values, in display order.
 STOREY_LABELS = ("1", "1.5", "2", "2.5", "3+", "split")
@@ -106,6 +109,18 @@ def classify_transaction(
 # --------------------------------------------------------------------------
 
 
+_COMMERCIAL_STRUCTURES = (
+    "office", "retail", "residential commercial mix", "commercial", "industrial",
+    "parking", "warehouse", "hotel", "motel",
+)
+_COMMERCIAL_SUBTYPES = (
+    "retail", "office", "business", "industrial", "commercial", "parking",
+    "hospitality", "institutional", "investment", "store w/apt", "warehouse",
+)
+_MULTIPLEX_WORDS = ("duplex", "triplex", "fourplex", "multiplex", "multi-family", "multi family", "multi-unit")
+_LAND_SUBTYPES = ("vacant land", "agricultur", "farm", "land")
+
+
 def classify_home_type(
     *,
     structure_type=None,
@@ -113,6 +128,12 @@ def classify_home_type(
     architectural_style=None,
     property_attached_yn=None,
 ) -> str:
+    """detached / semi / townhouse / condo / multiplex / land / commercial / other.
+
+    Order matters: a condo or townhouse stays one even when its sub-type
+    mentions something broader; mixed-use (store with apartment) counts as
+    commercial; a building with 2-4+ units is a multiplex before it is a house.
+    """
     structure = _text(structure_type)
     sub = _text(property_sub_type)
     style = _text(architectural_style)
@@ -129,10 +150,20 @@ def classify_home_type(
         return "townhouse"
     if any(k in text for text in (sub, style) for k in ("semi-detached", "semi detached")) or sub == "link":
         return "semi"
-    if structure == "house" or "house" in structure:
+    if any(k in structure for k in _COMMERCIAL_STRUCTURES) or any(k in sub for k in _COMMERCIAL_SUBTYPES):
+        return "commercial"
+    if structure == "no building":
+        return "land"
+    if any(k in structure or k in sub for k in _MULTIPLEX_WORDS):
+        return "multiplex"
+    if "mobile" in structure or "mobile" in sub:
+        return "other"
+    if "house" in structure or "modular" in structure or sub in {"single family", "single family residence"}:
         return "semi" if property_attached_yn else "detached"
     if sub in {"detached", "single family residence"} or sub.startswith("detached"):
         return "detached"
+    if any(k in sub for k in _LAND_SUBTYPES):
+        return "land"
     return "other"
 
 
@@ -180,7 +211,7 @@ def storeys_from_style(style) -> tuple[Decimal | None, str | None]:
 
 def classify_storeys(*, stories=None, architectural_style=None, home_type=None):
     """Storeys for houses and townhouses; condos use ``unit_floor`` instead."""
-    if home_type == "condo":
+    if home_type in ("condo", "land", "commercial"):
         return None, None
     value, label = storeys_from_style(architectural_style)
     if value is not None or label is not None:

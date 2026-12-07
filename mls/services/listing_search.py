@@ -31,7 +31,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date
 
 from mls.models import Property
-from mls.services.listing_classify import FLOOR_BUCKETS, HOME_TYPES, STOREY_LABELS
+from mls.services.listing_classify import FLOOR_BUCKETS, HOME_TYPES, NON_HOME_TYPES, STOREY_LABELS
 from mls.services.query_helpers import (
     HOME_TYPE_Q,
     _apply_common_filters,
@@ -45,8 +45,18 @@ from mls.services.query_helpers import (
     with_effective_sqft,
 )
 
-HOUSE_TYPES = ("detached", "semi", "townhouse")
-SEARCH_HOME_TYPES = ("detached", "semi", "townhouse", "condo")
+HOUSE_TYPES = ("detached", "semi", "townhouse", "multiplex")
+SEARCH_HOME_TYPES = ("detached", "semi", "townhouse", "condo", "multiplex", "land", "commercial")
+
+# Multiplex units: TRREB names the building, DDF gives a unit count.
+UNIT_OPTIONS = ("2", "3", "4", "5+")
+_UNITS_BY_NAME = {"2": "duplex", "3": "triplex", "4": "fourplex"}
+
+# Lot size in acres (land); feeds give square feet, acres, hectares or m2.
+LOT_ACRE_BUCKETS = (("0-1", 0, 1), ("1-5", 1, 5), ("5-10", 5, 10), ("10-50", 10, 50), ("50+", 50, None))
+_SQFT_PER_ACRE = Decimal("43560")
+_M2_PER_ACRE = Decimal("4046.86")
+_ACRES_PER_HECTARE = Decimal("2.47105")
 
 
 class SearchParamError(ValueError):
@@ -88,6 +98,8 @@ FILTER_GROUPS: dict[str, FilterGroup] = {
             "open_house",
             ("has_open_house", "has_livestream", "open_house", "livestream", "events", "open_house_from", "open_house_to"),
         ),
+        FilterGroup("units", ("units",), ("multiplex",)),
+        FilterGroup("lot_acres", ("lot_acres",), ("land",)),
         FilterGroup("structure_type", ("structure_type",)),
         FilterGroup("common_interest", ("common_interest",)),
         FilterGroup("sold_within_days", ("sold_within_days",)),
@@ -99,7 +111,7 @@ FILTER_GROUPS: dict[str, FilterGroup] = {
 _OWN_GROUPS = (
     "price", "beds", "baths", "sqft", "home_type", "storeys", "basement", "garages",
     "unit_floor", "parking", "locker", "maintenance_fee", "year_built", "listed_since",
-    "open_house",
+    "open_house", "units", "lot_acres",
 )
 _OWN_PARAMS = frozenset(p for key in _OWN_GROUPS for p in FILTER_GROUPS[key].params)
 SCOPED_GROUPS = tuple(key for key, group in FILTER_GROUPS.items() if group.applies_to)
@@ -215,6 +227,48 @@ def transaction_q(txn: str) -> Q | None:
         legacy = Q(lease_amount__isnull=True, total_actual_rent__isnull=True)
         return Q(txn_type="sale") | (Q(txn_type__isnull=True) & legacy)
     return None
+
+
+def units_q(values) -> Q | None:
+    """Multiplex unit counts ("2", "3", "4", "5+"), from the count or the building name."""
+    q = Q()
+    for value in values:
+        if value == "5+":
+            q |= Q(number_of_units_total__gte=5) | (
+                Q(structure_type__icontains="multiplex") & Q(number_of_units_total__isnull=True)
+            )
+        elif value in _UNITS_BY_NAME:
+            q |= Q(number_of_units_total=int(value)) | (
+                Q(number_of_units_total__isnull=True)
+                & (Q(structure_type__icontains=_UNITS_BY_NAME[value]) | Q(property_sub_type__icontains=_UNITS_BY_NAME[value]))
+            )
+    return q or None
+
+
+def _acres_between(low, high) -> Q:
+    """Lot area within [low, high) acres, whatever unit the feed used."""
+    q = Q()
+    for unit_q, factor in (
+        (Q(lot_size_units__icontains="acre"), Decimal(1)),
+        (Q(lot_size_units__icontains="hectare"), _ACRES_PER_HECTARE),
+        (Q(lot_size_units__icontains="square f") | Q(lot_size_units__icontains="sq f") | Q(lot_size_units__icontains="sqft"), 1 / _SQFT_PER_ACRE),
+        (Q(lot_size_units__icontains="square m") | Q(lot_size_units__icontains="sq m"), 1 / _M2_PER_ACRE),
+    ):
+        bound = Q()
+        if low:
+            bound &= Q(lot_size_area__gte=Decimal(low) / factor)
+        if high is not None:
+            bound &= Q(lot_size_area__lt=Decimal(high) / factor)
+        q |= unit_q & bound
+    return q & Q(lot_size_area__gt=0)
+
+
+def lot_acres_q(values) -> Q | None:
+    q = Q()
+    for key, low, high in LOT_ACRE_BUCKETS:
+        if key in values:
+            q |= _acres_between(low, high)
+    return q or None
 
 
 def selected_home_types(params: Params) -> list[str]:
@@ -409,6 +463,10 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
 
     if selected:
         qs = qs.filter(home_type_in(selected))
+    elif "home_type" not in skip and not (p.get("search") or "").strip():
+        # "All" means all homes: commercial listings show only when picked
+        # (or found by a text / MLS number search).
+        qs = qs.exclude(home_type__in=NON_HOME_TYPES)
 
     # Home-type-specific filters (rules 2-4).
     scoped_filters: dict[str, Q | None] = {
@@ -416,6 +474,8 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
         "basement": basement_q(p.get("basement")),
         "unit_floor": unit_floor_q(p.values_csv("unit_floor")),
         "locker": LOCKER_Q if str(p.get("has_locker") or "").lower() in {"1", "true", "yes"} else None,
+        "units": units_q(p.values_csv("units")),
+        "lot_acres": lot_acres_q(p.values_csv("lot_acres")),
     }
     garages = _int(p, "garages_min")
     scoped_filters["garages"] = Q(garages__gte=garages) if garages else None
@@ -490,7 +550,7 @@ TAB_STATUS = {"sale": "active", "rent": "active", "sold": "sold"}
 def _cache_key(params: Params, allow_delisted: bool, can_view_sold: bool) -> str:
     items = [(k, sorted(str(v) for v in params.getlist(k))) for k in params.keys()]
     raw = json.dumps([items, allow_delisted, can_view_sold], sort_keys=True)
-    return "listing-facets:v2:" + hashlib.md5(raw.encode()).hexdigest()
+    return "listing-facets:v3:" + hashlib.md5(raw.encode()).hexdigest()
 
 
 def tab_params(params: Params, txn: str) -> Params:
@@ -609,6 +669,12 @@ def listing_facets(params, *, allow_delisted: bool, can_view_sold: bool) -> dict
     if "parking" in visible:
         options = {str(n): Q(parking_total__gte=n) for n in (1, 2)}
         fields["parking"] = {"options": _conditional_counts(facet_qs("parking"), options)}
+    if "units" in visible:
+        options = {key: units_q([key]) for key in UNIT_OPTIONS}
+        fields["units"] = {"options": _conditional_counts(facet_qs("units"), options)}
+    if "lot_acres" in visible:
+        options = {key: lot_acres_q([key]) for key, _, _ in LOT_ACRE_BUCKETS}
+        fields["lot_acres"] = {"options": _conditional_counts(facet_qs("lot_acres"), options)}
     if "locker" in visible:
         fields["locker"] = {"options": _conditional_counts(facet_qs("locker"), {"1": LOCKER_Q})}
 

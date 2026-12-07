@@ -442,6 +442,21 @@ def get_search_filters_schema() -> dict[str, Any]:
                 {"value": "31+", "label": "Floor 31+"},
                 {"value": "ph", "label": "Penthouse"},
             ],
+            "units": [
+                {"value": "2", "label": "Duplex (2)"},
+                {"value": "3", "label": "Triplex (3)"},
+                {"value": "4", "label": "Fourplex (4)"},
+                {"value": "5+", "label": "5+ units"},
+            ],
+            "lot_acres": [
+                {"value": "0-1", "label": "Under 1 acre"},
+                {"value": "1-5", "label": "1-5 acres"},
+                {"value": "5-10", "label": "5-10 acres"},
+                {"value": "10-50", "label": "10-50 acres"},
+                {"value": "50+", "label": "50+ acres"},
+            ],
+            # Home types the MLS search offers; commercial shows only when picked.
+            "home_types": ["detached", "semi", "townhouse", "condo", "multiplex", "land", "commercial"],
         },
         "reference": "https://www.realtor.ca/map",
         "property_types": HOME_TYPE_OPTIONS,
