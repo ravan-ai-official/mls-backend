@@ -59,10 +59,11 @@ class SearchFiltersSchemaPreconTests(SimpleTestCase):
             entry = schema["sheet_visibility_by_transaction"][txn]
             self.assertIn("common_filters", entry)
             self.assertIn("property_type_filters", entry)
-            self.assertEqual(
-                entry["supported_property_types"],
-                ["detached", "semi", "townhouse", "condo"],
-            )
+            expected = ["detached", "semi", "townhouse", "condo"]
+            if txn == "precon":
+                expected = ["detached", "semi", "townhouse", "freehold_townhouse",
+                            "condo_townhouse", "stacked_townhouse", "condo"]
+            self.assertEqual(entry["supported_property_types"], expected)
         precon = schema["sheet_visibility_by_transaction"]["precon"]
         self.assertEqual(precon["inventory_kind"], "precon")
         self.assertIn("sales_stage", precon["show"])
@@ -369,7 +370,7 @@ class UnifiedListingsAPITests(TestCase):
     def test_schema_endpoint(self):
         response = self.client.get(SCHEMA_URL)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json().get("version"), 4)
+        self.assertEqual(response.json().get("version"), 5)
 
     def test_filter_precon_home_type_garages_and_lot_size(self):
         tax_condo = Taxonomy.objects.create(

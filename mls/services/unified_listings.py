@@ -22,6 +22,9 @@ from mls.serializers_precon import _featured_image_url
 
 NON_MLS_TRANSACTION_TYPES = frozenset({"precon", "assignment"})
 SUPPORTED_HOME_TYPES = frozenset({"detached", "semi", "townhouse", "condo"})
+# Precon adds the client's townhouse refinements (see precon_search_index).
+PRECON_HOME_TYPES = SUPPORTED_HOME_TYPES | {"freehold_townhouse", "condo_townhouse", "stacked_townhouse"}
+PRECON_OWNERSHIP_VALUES = ("Freehold", "Condominium", "Leasehold", "POTL")
 
 
 def is_non_mls_transaction(params: Mapping[str, Any] | None) -> bool:
@@ -29,7 +32,9 @@ def is_non_mls_transaction(params: Mapping[str, Any] | None) -> bool:
     return txn in NON_MLS_TRANSACTION_TYPES
 
 
-def _parse_home_types(params: Mapping[str, Any] | None) -> list[str]:
+def _parse_home_types(
+    params: Mapping[str, Any] | None, allowed: frozenset[str] = SUPPORTED_HOME_TYPES
+) -> list[str]:
     """Parse repeatable or CSV ``home_type`` values into canonical HomeAtlas keys."""
     if not params:
         return []
@@ -43,7 +48,7 @@ def _parse_home_types(params: Mapping[str, Any] | None) -> list[str]:
     for raw in raw_values:
         for item in str(raw or "").split(","):
             key = item.strip().lower()
-            if key in SUPPORTED_HOME_TYPES and key not in seen:
+            if key in allowed and key not in seen:
                 seen.add(key)
                 out.append(key)
     return out
@@ -58,7 +63,7 @@ def _precon_home_type_q(home_types: list[str]) -> Q:
     """
     combined = Q()
     for ht in home_types:
-        if ht in SUPPORTED_HOME_TYPES:
+        if ht in PRECON_HOME_TYPES:
             combined |= Q(home_types__contains=f",{ht},")
     return combined if combined else Q(pk__in=[])
 
@@ -367,9 +372,13 @@ def filter_precon_queryset(params: Mapping[str, Any]):
     if fee_max is not None:
         qs = qs.filter(maintenance_fee__lte=fee_max)
 
+    # Closing years overlap: a project closing 2027–2029 matches "2028 to 2030".
     occ_min = _to_int(params.get("occupancy_year_min"))
     if occ_min is not None:
-        qs = qs.filter(occupancy_year__gte=occ_min)
+        qs = qs.filter(
+            Q(occupancy_year_max__gte=occ_min)
+            | Q(occupancy_year_max__isnull=True, occupancy_year__gte=occ_min)
+        )
     occ_max = _to_int(params.get("occupancy_year_max"))
     if occ_max is not None:
         qs = qs.filter(occupancy_year__lte=occ_max)
@@ -378,7 +387,7 @@ def filter_precon_queryset(params: Mapping[str, Any]):
     if ownership_q:
         qs = qs.filter(ownership_q)
 
-    home_types = _parse_home_types(params)
+    home_types = _parse_home_types(params, PRECON_HOME_TYPES)
     if home_types:
         qs = qs.filter(_precon_home_type_q(home_types))
 
@@ -633,7 +642,7 @@ def _merge_range(*ranges: dict | None) -> dict | None:
 
 def _precon_facets(qs) -> dict:
     types = qs.order_by().aggregate(
-        **{ht: Count("id", filter=Q(home_types__contains=f",{ht},")) for ht in sorted(SUPPORTED_HOME_TYPES)}
+        **{ht: Count("id", filter=Q(home_types__contains=f",{ht},")) for ht in sorted(PRECON_HOME_TYPES)}
     )
     ranges = {
         "price": _range(qs, "price"),
@@ -651,7 +660,13 @@ def _precon_facets(qs) -> dict:
     ]
     stages = _value_counts(qs, "sales_stage")
     cities = _value_counts(qs, "city")
-    ownership = _value_counts(qs, "ownership_type")
+    # One bucket per value of the form's vocabulary; a project with Freehold
+    # and POTL home types counts in both.
+    ownership = [
+        {"value": value, "count": count}
+        for value in PRECON_OWNERSHIP_VALUES
+        if (count := qs.order_by().filter(ownership_type__icontains=value).count())
+    ]
     developers = _value_counts(qs, "developer_name")
 
     available = {"keywords"}

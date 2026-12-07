@@ -263,7 +263,8 @@ def _published_precon(pk):
 class PreComDocumentIntentAPIView(APIView):
     """Release a gated pre-con document (floor plan, price list, brochure).
 
-    POST {"type": "floor_plan" | "price_list" | "brochure"}. Requires a
+    POST {"type": "floor_plan" | "price_list" | "brochure", "home_type"?: name}.
+    ``home_type`` asks for that home type's own floor plan. Requires a
     signed-in user with a verified phone. Returns a short-lived signed proxy
     URL when the source host is allowlisted (ESTATE_DOCUMENT_ALLOWED_HOSTS), so
     the raw document URL never reaches the browser; for any other host it
@@ -294,7 +295,8 @@ class PreComDocumentIntentAPIView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        source_url = resolve_precon_document_url(property.content, doc_type)
+        home_type = str(request.data.get("home_type") or "").strip()[:255] if doc_type == "floor_plan" else ""
+        source_url = resolve_precon_document_url(property.content, doc_type, home_type)
         if not source_url:
             return Response(
                 {"detail": PRECON_DOCUMENT_UNAVAILABLE[doc_type]},
@@ -314,7 +316,7 @@ class PreComDocumentIntentAPIView(APIView):
             return Response({"access_url": source_url}, status=status.HTTP_201_CREATED)
 
         token = signing.dumps(
-            {"property_id": property.pk, "type": doc_type, "user_id": request.user.pk},
+            {"property_id": property.pk, "type": doc_type, "user_id": request.user.pk, "home_type": home_type},
             salt=PRECON_DOCUMENT_TOKEN_SALT,
         )
         proxy_path = reverse("precon-document-proxy")
@@ -345,6 +347,7 @@ class PreComDocumentProxyAPIView(APIView):
             )
             property_id = int(payload["property_id"])
             doc_type = str(payload["type"])
+            home_type = str(payload.get("home_type") or "")[:255]
             int(payload["user_id"])
         except (signing.BadSignature, KeyError, TypeError, ValueError):
             return not_found
@@ -356,7 +359,7 @@ class PreComDocumentProxyAPIView(APIView):
 
         # Re-resolved rather than carried in the token: signed tokens are
         # readable, and the URL is exactly what is being kept private.
-        source_url = resolve_precon_document_url(property.content, doc_type)
+        source_url = resolve_precon_document_url(property.content, doc_type, home_type)
         if not source_url or not _is_allowed_source_url(source_url):
             return not_found
 

@@ -46,7 +46,7 @@ class PreconParsingTests(SimpleTestCase):
         self.assertEqual(home_type_keys_for("Semi-Detached"), {"semi"})
         self.assertEqual(home_type_keys_for("Townhomes"), {"townhouse"})
         self.assertEqual(home_type_keys_for("Condo Apartments"), {"condo"})
-        self.assertEqual(home_type_keys_for("Condo Townhouse"), {"townhouse", "condo"})
+        self.assertEqual(home_type_keys_for("Condo Townhouse"), {"townhouse", "condo_townhouse"})
         self.assertEqual(home_type_keys_for("Pre Construction"), set())
         self.assertEqual(encode_home_types({"condo", "detached"}), ",detached,condo,")
         self.assertEqual(encode_home_types(set()), "")
@@ -96,7 +96,8 @@ class PreconSyncTests(TestCase):
         )
         self.assertEqual(precon.city, "Mississauga")
         self.assertEqual(precon.neighbourhood, "Port Credit")
-        self.assertEqual(precon.home_types, ",townhouse,condo,")
+        # Freehold ownership marks the town type as a freehold townhome too.
+        self.assertEqual(precon.home_types, ",townhouse,condo,freehold_townhouse,")
         self.assertEqual(precon.occupancy_year, 2027)
         self.assertEqual(precon.ownership_type, "Freehold")
         self.assertEqual(precon.stories, 3)
@@ -112,7 +113,7 @@ class PreconSyncTests(TestCase):
         )
         content.taxonomies.add(tax)
         precon.refresh_from_db()
-        self.assertEqual(precon.home_types, ",detached,townhouse,condo,")
+        self.assertEqual(precon.home_types, ",detached,townhouse,condo,freehold_townhouse,")
 
     def test_signals_keep_columns_in_sync(self):
         content, precon = _make_project(910002, "Sync Place", {"city": "Toronto"})

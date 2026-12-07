@@ -36,6 +36,7 @@ from mls.serializers_studio import (
     StudioSubmissionUpdateSerializer,
     SubmissionDecisionSerializer,
 )
+from mls.services.precon_search_index import sync_precon_search_fields
 from mls.services.submission_notifications import send_submission_decision_email
 from vlog.permissions import IsStaffUser
 
@@ -133,6 +134,10 @@ def save_precon(instance: PreComProperty | None, data: dict) -> PreComProperty:
         else:
             ContentMeta.objects.update_or_create(content=content, key=key, defaults={"value": str(value)})
 
+    # Signals already re-sync per meta row; one final pass after every row is
+    # written makes the derived price / size / closing columns deterministic.
+    sync_precon_search_fields(instance)
+    instance.refresh_from_db()
     return instance
 
 

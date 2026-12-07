@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from mls.models import Content, ListingSubmission, ListingSubmissionMedia, PreComProperty
 from mls.serializers_precon import _featured_image_url
+from mls.services.precon_form import FormMetaError, clean_form_meta
 
 # Content statuses a Studio editor can choose. "active" is legacy-only.
 PRECON_EDITABLE_STATUSES = [Content.DRAFT, Content.PUBLISH, Content.PRIVATE, Content.ARCHIVED]
@@ -113,6 +114,16 @@ class StudioPreconWriteSerializer(serializers.Serializer):
                 f"Detail keys use lowercase letters, digits and underscores: {', '.join(bad[:5])}"
             )
         return value
+
+    def validate(self, attrs):
+        # Home types and deposit structures are JSON; report problems on their
+        # own key so the form can point at the right section.
+        if attrs.get("meta"):
+            try:
+                attrs["meta"] = clean_form_meta(attrs["meta"])
+            except FormMetaError as error:
+                raise serializers.ValidationError({error.key: [str(error)]})
+        return attrs
 
 
 # --------------------------------------------------------------------------

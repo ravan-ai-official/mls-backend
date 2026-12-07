@@ -221,6 +221,19 @@ HOME_TYPE_OPTIONS = [
 
 SUPPORTED_HOME_TYPE_VALUES = [opt["value"] for opt in HOME_TYPE_OPTIONS]
 
+# Pre-construction uses the client's form vocabulary: "condo" reads as Condo
+# Apartment and townhomes split into freehold / condo / stacked.
+PRECON_HOME_TYPE_OPTIONS = [
+    {"value": "detached", "label": "Detached", "realtor_group": "residential"},
+    {"value": "semi", "label": "Semi-Detached", "realtor_group": "residential"},
+    {"value": "townhouse", "label": "Townhome", "realtor_group": "residential"},
+    {"value": "freehold_townhouse", "label": "Freehold Townhome", "realtor_group": "residential"},
+    {"value": "condo_townhouse", "label": "Condo Townhome", "realtor_group": "residential"},
+    {"value": "stacked_townhouse", "label": "Stacked Townhome", "realtor_group": "residential"},
+    {"value": "condo", "label": "Condo Apartment", "realtor_group": "condo"},
+]
+PRECON_HOME_TYPE_VALUES = [opt["value"] for opt in PRECON_HOME_TYPE_OPTIONS]
+
 _MLS_ONLY_SHEET_FIELDS = [
     "property_type_group",
     "lot_size_min",
@@ -336,6 +349,10 @@ _PRECON_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
     "condo": ["garages", "association_fee_min", "association_fee_max"],
 }
 
+# Townhome refinements share the townhome filters.
+for _key in ("freehold_townhouse", "condo_townhouse", "stacked_townhouse"):
+    _PRECON_PROPERTY_TYPE_FILTERS[_key] = list(_PRECON_PROPERTY_TYPE_FILTERS["townhouse"])
+
 _ASSIGNMENT_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
     "detached": ["stories_min", "stories_max"],
     "semi": ["stories_min", "stories_max"],
@@ -362,7 +379,7 @@ ASSIGNMENT_PROPERTY_TYPES = [
 ]
 ASSIGNMENT_OWNERSHIP_TITLES = ["Freehold", "Condo / Strata", "Leasehold", "Other"]
 
-_PRECON_OWNERSHIP_TITLES = ["Freehold", "Condo", "Leasehold"]
+_PRECON_OWNERSHIP_TITLES = ["Freehold", "Condominium", "Leasehold", "POTL"]
 
 _BASEMENT_OPTIONS = [
     {"value": None, "label": "Any"},
@@ -377,8 +394,11 @@ _OCCUPANCY_YEARS = list(range(2025, 2034))
 _SALES_STAGE_OPTIONS = [
     {"value": None, "label": "Any"},
     {"value": "coming_soon", "label": "Coming Soon"},
-    {"value": "vip_release", "label": "VIP Release"},
+    {"value": "registering_now", "label": "Registering Now"},
+    {"value": "vip_release", "label": "VIP Launch"},
     {"value": "now_selling", "label": "Now Selling"},
+    {"value": "under_construction", "label": "Under Construction"},
+    {"value": "move_in_ready", "label": "Move-in Ready"},
     {"value": "sold_out", "label": "Sold Out"},
 ]
 
@@ -768,7 +788,8 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "has_locker",
                 ],
                 "property_type_applicable": True,
-                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "supported_property_types": list(PRECON_HOME_TYPE_VALUES),
+                "property_type_options": PRECON_HOME_TYPE_OPTIONS,
                 "common_filters": [
                     "city",
                     "neighbourhood",

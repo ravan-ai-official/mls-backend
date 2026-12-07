@@ -66,6 +66,11 @@ from .views_studio import (
     StudioSubmissionLinkAPIView,
     StudioSubmissionListAPIView,
 )
+from .views_precon_source import (
+    StudioPreconSourceCopyAPIView,
+    StudioPreconSourceDetailAPIView,
+    StudioPreconSourceListAPIView,
+)
 from .views_saved_search import (
     SavedSearchDetailAPIView,
     SavedSearchListCreateAPIView,
@@ -133,6 +138,9 @@ urlpatterns = [
     path('studio/precon/', StudioPreconListCreateAPIView.as_view(), name='studio-precon-list'),
     path('studio/precon/assets/', StudioPreconAssetUploadAPIView.as_view(), name='studio-precon-assets'),
     path('studio/precon/<int:pk>/', StudioPreconDetailAPIView.as_view(), name='studio-precon-detail'),
+    path('studio/precon/source/', StudioPreconSourceListAPIView.as_view(), name='studio-precon-source-list'),
+    path('studio/precon/source/copy/', StudioPreconSourceCopyAPIView.as_view(), name='studio-precon-source-copy'),
+    path('studio/precon/source/<int:wp_id>/', StudioPreconSourceDetailAPIView.as_view(), name='studio-precon-source-detail'),
     path('studio/submissions/', StudioSubmissionListAPIView.as_view(), name='studio-submission-list'),
     path('studio/submissions/<int:pk>/', StudioSubmissionDetailAPIView.as_view(), name='studio-submission-detail'),
     path('studio/submissions/<int:pk>/decision/', StudioSubmissionDecisionAPIView.as_view(), name='studio-submission-decision'),

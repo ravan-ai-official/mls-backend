@@ -526,6 +526,16 @@ ESTATE_DOCUMENT_ALLOWED_HOSTS = [
 ESTATE_DOCUMENT_ACCESS_MAX_AGE = int(os.environ.get("ESTATE_DOCUMENT_ACCESS_MAX_AGE", "300"))
 ESTATE_DOCUMENT_MAX_BYTES = int(os.environ.get("ESTATE_DOCUMENT_MAX_BYTES", str(25 * 1024 * 1024)))
 
+# Studio → Pre-construction → "From the website": the client's WordPress REST
+# API (ACF "property" posts). Studio reads projects from it and copies their
+# photos and floor plans into our own storage on import. https only; media is
+# only ever downloaded from this same host.
+PRECON_WP_SOURCE_URL = os.environ.get(
+    "PRECON_WP_SOURCE_URL",
+    "https://whitesmoke-walrus-553332.hostingersite.com/wp-json/wp/v2",
+).strip().rstrip("/")
+PRECON_WP_SOURCE_CACHE_SECONDS = int(os.environ.get("PRECON_WP_SOURCE_CACHE_SECONDS", "600"))
+
 # JWT
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(hours=1),

@@ -1,3 +1,5 @@
+import json
+
 from rest_framework import serializers
 
 from mls.models import (
@@ -22,15 +24,59 @@ PRECON_DOCUMENT_TYPES = {
 PRECON_GATED_META_KEYS = frozenset(key for key, _ in PRECON_DOCUMENT_TYPES.values())
 
 
+def _public_home_collections(raw):
+    """Home-type JSON without any document link (floor plans are gated)."""
+    try:
+        rows = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(rows, list):
+        return raw
+    cleaned = [
+        {k: v for k, v in row.items() if not str(k).endswith("_url")} if isinstance(row, dict) else row
+        for row in rows
+    ]
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def _public_meta_value(key, value):
+    return _public_home_collections(value) if key == "home_collections_json" and value else value
+
+
 def _is_gated_attachment(attachment):
     title = (attachment.title or "").lower()
     return any(keyword in title for _, keyword in PRECON_DOCUMENT_TYPES.values())
 
 
-def resolve_precon_document_url(content, doc_type):
-    """Source URL for a gated document, or "" when the project has none."""
+def precon_floor_plan_title(home_type: str) -> str:
+    """Attachment title of one home type's floor plan (matches Studio's)."""
+    return f"{(home_type or '').strip() or 'Home type'} Floor Plans"[:255]
+
+
+def resolve_precon_document_url(content, doc_type, home_type=""):
+    """Source URL for a gated document, or "" when the project has none.
+
+    ``home_type`` (a home type's name) picks that type's own floor plan; the
+    project's general floor plan is the fallback.
+    """
     if content is None or doc_type not in PRECON_DOCUMENT_TYPES:
         return ""
+    if doc_type == "floor_plan" and (home_type or "").strip():
+        # A home type's name, or its plan's stored title (kept when the type is
+        # renamed). Only gated "floor" files can match.
+        wanted = {home_type.strip().lower(), precon_floor_plan_title(home_type).lower()}
+        own = next(
+            (
+                item
+                for item in content.attachments.all()
+                if item.url
+                and "floor" in (item.title or "").lower()
+                and (item.title or "").strip().lower() in wanted
+            ),
+            None,
+        )
+        if own:
+            return own.url
     meta_key, keyword = PRECON_DOCUMENT_TYPES[doc_type]
     meta_url = next(
         (str(m.value or "").strip() for m in content.meta.all() if m.key == meta_key),
@@ -188,7 +234,7 @@ class PreComPropertyDetailSerializer(serializers.ModelSerializer):
         if not obj.content_id:
             return {}
         return {
-            m.key: m.value
+            m.key: _public_meta_value(m.key, m.value)
             for m in obj.content.meta.all()
             if m.key not in PRECON_GATED_META_KEYS
         }

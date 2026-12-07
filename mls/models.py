@@ -1463,14 +1463,21 @@ class PreComProperty(models.Model):
         null=True, blank=True, help_text="Position among pinned projects (1 = first)."
     )
 
+    # Keys are stored in saved searches and URLs: add new ones, never rename.
     SALES_STAGE_COMING_SOON = "coming_soon"
+    SALES_STAGE_REGISTERING_NOW = "registering_now"
     SALES_STAGE_VIP_RELEASE = "vip_release"
     SALES_STAGE_NOW_SELLING = "now_selling"
+    SALES_STAGE_UNDER_CONSTRUCTION = "under_construction"
+    SALES_STAGE_MOVE_IN_READY = "move_in_ready"
     SALES_STAGE_SOLD_OUT = "sold_out"
     SALES_STAGE_CHOICES = [
         (SALES_STAGE_COMING_SOON, "Coming Soon"),
-        (SALES_STAGE_VIP_RELEASE, "VIP Release"),
+        (SALES_STAGE_REGISTERING_NOW, "Registering Now"),
+        (SALES_STAGE_VIP_RELEASE, "VIP Launch"),
         (SALES_STAGE_NOW_SELLING, "Now Selling"),
+        (SALES_STAGE_UNDER_CONSTRUCTION, "Under Construction"),
+        (SALES_STAGE_MOVE_IN_READY, "Move-in Ready"),
         (SALES_STAGE_SOLD_OUT, "Sold Out"),
     ]
     sales_stage = models.CharField(
@@ -1485,9 +1492,11 @@ class PreComProperty(models.Model):
     # be edited by hand. They let /properties/filter/ use plain column filters.
     city = models.CharField(max_length=120, blank=True, db_index=True)
     neighbourhood = models.CharField(max_length=160, blank=True)
-    # Canonical comma-delimited keys, e.g. ",detached,townhouse,".
-    home_types = models.CharField(max_length=80, blank=True)
+    # Canonical comma-delimited keys, e.g. ",detached,townhouse,freehold_townhouse,".
+    home_types = models.CharField(max_length=160, blank=True)
+    # Closing years: earliest and latest across the project's home types.
     occupancy_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    occupancy_year_max = models.PositiveSmallIntegerField(null=True, blank=True)
     ownership_type = models.CharField(max_length=80, blank=True)
     stories = models.PositiveSmallIntegerField(null=True, blank=True)
     basement = models.CharField(max_length=80, blank=True)

@@ -1,0 +1,282 @@
+"""Studio import from the client's WordPress site, against a saved sample of
+three real projects (no live calls)."""
+
+import json
+from decimal import Decimal
+from pathlib import Path
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import SimpleTestCase, TestCase, override_settings
+from rest_framework.test import APIClient
+
+from mls.models import ContentMeta, PreComProperty
+from mls.serializers_studio import StudioPreconWriteSerializer
+from mls.services import precon_wp_source as source
+from mls.views_studio import save_precon
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "precon_wp_source"
+POSTS = json.loads((FIXTURES / "properties.json").read_text(encoding="utf-8"))
+MEDIA = json.loads((FIXTURES / "media.json").read_text(encoding="utf-8"))
+BASE = "https://whitesmoke-walrus-553332.hostingersite.com/wp-json/wp/v2"
+
+
+class FakeResponse:
+    def __init__(self, data=None, status=200, headers=None, body=b""):
+        self._data, self.status_code = data, status
+        self.headers = headers or {}
+        self._body = body
+
+    def json(self):
+        return self._data
+
+    def iter_content(self, size):
+        for start in range(0, len(self._body), size):
+            yield self._body[start:start + size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def fake_get(url, params=None, **kwargs):
+    params = params or {}
+    if url == f"{BASE}/property":
+        return FakeResponse(POSTS, headers={"X-WP-TotalPages": "1"})
+    if url == f"{BASE}/media":
+        wanted = {int(i) for i in str(params.get("include", "")).split(",") if i}
+        return FakeResponse([m for m in MEDIA if m["id"] in wanted])
+    if url.startswith("https://whitesmoke-walrus-553332.hostingersite.com/wp-content/"):
+        return FakeResponse(headers={"Content-Type": "image/jpeg"}, body=b"\xff\xd8jpeg")
+    return FakeResponse(status=404)
+
+
+def post(wp_id):
+    return next(p for p in POSTS if p["id"] == wp_id)
+
+
+@override_settings(PRECON_WP_SOURCE_URL=BASE)
+class MappingTests(SimpleTestCase):
+    databases = []
+
+    def test_freehold_towns_project(self):
+        project = source.map_post(post(3193))
+        self.assertEqual(project["title"], "Bridgelands, Woodbridge")
+        self.assertEqual(project["builder"], "Arista Homes")
+        self.assertEqual(project["city"], "Woodbridge")
+        self.assertEqual(project["latitude"], "43.8630620")
+        first = project["types"][0]["record"]
+        self.assertEqual(first["name"], "Urban Towns")
+        self.assertEqual(first["starting_price"], "779990")
+        self.assertEqual((first["area_min"], first["area_max"]), ("1495", "1995"))
+        self.assertEqual((first["bathrooms_min"], first["bathrooms_max"]), ("1.5", "2.5"))
+        self.assertEqual(first["ownership"], "Freehold")
+        self.assertEqual(first["signing_amount"], "20000")
+        # "Contact us" placeholders are dropped, not imported as values.
+        self.assertNotIn("parking", first)
+        self.assertNotIn("incentives", first)
+        self.assertIn("Premium Kitchen Package", first["notes"])
+        self.assertEqual(project["types"][0]["deposits"][0], {"milestone": "With Signing", "amount": "20000"})
+        self.assertIn("Lawford Park", project["amenities"])
+
+    def test_percentage_deposits_and_condo_ownership(self):
+        condo = source.map_post(post(2387))
+        self.assertEqual(condo["city"], "Guelph")
+        self.assertEqual(condo["types"][0]["record"]["ownership"], "Condominium")
+        self.assertEqual(condo["types"][0]["deposits"][0]["percentage"], "5")
+        towns = source.map_post(post(85539))
+        balance = [row for row in towns["types"][0]["deposits"] if "Balance" in row["milestone"]]
+        self.assertTrue(balance)
+        self.assertEqual(balance[0]["percentage"], "2.5")
+
+    def test_builder_and_placeholders(self):
+        self.assertEqual(source._builder(["post-1", "tag-builder-remington-homes"]), "Remington Homes")
+        self.assertEqual(source._value("Contact us"), "")
+        self.assertEqual(source._value("St. David&#8217;s"), "St. David’s")
+
+
+@override_settings(PRECON_WP_SOURCE_URL=BASE, PRECON_WP_SOURCE_CACHE_SECONDS=60)
+@mock.patch("mls.services.precon_wp_source.requests.get", side_effect=fake_get)
+class SourceApiTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.staff = get_user_model().objects.create_user(
+            email="studio-import@example.com", password="safe-password-123", is_staff=True, is_active=True
+        )
+        cls.member = get_user_model().objects.create_user(
+            email="member-import@example.com", password="safe-password-123", is_active=True
+        )
+
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.client.force_authenticate(self.staff)
+
+    def test_staff_only(self, _get):
+        other = APIClient()
+        other.force_authenticate(self.member)
+        self.assertEqual(other.get("/api/mls/studio/precon/source/").status_code, 403)
+
+    def test_list(self, _get):
+        body = self.client.get("/api/mls/studio/precon/source/").json()
+        self.assertEqual(body["count"], 3)
+        row = next(r for r in body["results"] if r["wp_id"] == 3193)
+        self.assertEqual(row["home_type_count"], len(source.map_post(post(3193))["types"]))
+        self.assertTrue(row["image_url"].startswith("https://whitesmoke-walrus-553332.hostingersite.com/"))
+        self.assertIsNone(row["imported_id"])
+
+    def test_list_is_cached(self, get):
+        self.client.get("/api/mls/studio/precon/source/")
+        calls = get.call_count
+        self.client.get("/api/mls/studio/precon/source/")
+        self.assertEqual(get.call_count - calls, 1)  # media for covers only; posts cached
+
+    def test_unreachable_site_is_502(self, get):
+        get.side_effect = source.requests.ConnectionError()
+        response = self.client.get("/api/mls/studio/precon/source/")
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("could not be reached", response.json()["detail"])
+
+    def test_detail_payload_saves_as_a_valid_project(self, _get):
+        response = self.client.get("/api/mls/studio/precon/source/3193/")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["payload"]
+        self.assertEqual(payload["status"], "draft")
+        self.assertEqual(payload["meta"]["source_wp_id"], "3193")
+        plans = [a for a in payload["attachments"] if "Floor Plans" in a["title"]]
+        self.assertTrue(plans)
+        types = json.loads(payload["meta"]["home_collections_json"])
+        self.assertTrue(any(t.get("floor_plan") == plans[0]["title"] for t in types))
+        self.assertNotIn("http", payload["meta"]["home_collections_json"])
+
+        serializer = StudioPreconWriteSerializer(data=payload)
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        project = save_precon(None, serializer.validated_data)
+        self.assertEqual(project.price, Decimal("779990"))
+        self.assertIn(",townhouse,", project.home_types)
+        self.assertIn(",freehold_townhouse,", project.home_types)
+        self.assertEqual(project.occupancy_year, 2028)
+
+        # Re-opening it now points at the project, so Studio updates it instead.
+        cache.clear()
+        again = self.client.get("/api/mls/studio/precon/source/3193/").json()
+        self.assertEqual(again["imported_id"], project.pk)
+        listed = self.client.get("/api/mls/studio/precon/source/").json()["results"]
+        self.assertEqual(next(r for r in listed if r["wp_id"] == 3193)["imported_id"], project.pk)
+
+    def test_public_api_never_shows_floor_plans(self, _get):
+        payload = self.client.get("/api/mls/studio/precon/source/3193/").json()["payload"]
+        serializer = StudioPreconWriteSerializer(data={**payload, "status": "publish"})
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        project = save_precon(None, serializer.validated_data)
+        body = APIClient().get(f"/api/mls/precon-properties/{project.pk}/").json()
+        titles = [a["title"] for a in body.get("attachments") or []]
+        self.assertFalse(any("Floor Plans" in t for t in titles))
+        self.assertTrue(body["has_floor_plan"])
+
+    def test_every_sample_project_validates(self, _get):
+        for wp_id in (3193, 2387, 85539):
+            with self.subTest(wp_id=wp_id):
+                payload = self.client.get(f"/api/mls/studio/precon/source/{wp_id}/").json()["payload"]
+                serializer = StudioPreconWriteSerializer(data=payload)
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_missing_project_is_404(self, _get):
+        self.assertEqual(self.client.get("/api/mls/studio/precon/source/1/").status_code, 404)
+
+    def test_copy_only_from_the_source_host(self, _get):
+        with mock.patch("mls.views_precon_source.precon_asset_storage_configured", return_value=True):
+            response = self.client.post(
+                "/api/mls/studio/precon/source/copy/", {"urls": ["https://evil.example/x.jpg"]}, format="json"
+            )
+        self.assertEqual(response.status_code, 400)
+
+    def test_copy_stores_files(self, _get):
+        url = MEDIA[0]["source_url"]
+        with mock.patch("mls.views_precon_source.precon_asset_storage_configured", return_value=True), mock.patch(
+            "mls.services.precon_wp_source.upload_precon_asset", return_value="https://storage.example/x.jpg"
+        ) as upload:
+            response = self.client.post("/api/mls/studio/precon/source/copy/", {"urls": [url]}, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["files"][url], {"url": "https://storage.example/x.jpg", "mime_type": "image/jpeg"})
+        self.assertEqual(upload.call_args.kwargs["folder"], "precon/imported")
+
+
+class ImportedLookupTests(TestCase):
+    def test_imported_projects_maps_wp_ids(self):
+        project = save_precon(None, {"title": "Imported", "meta": {"source_wp_id": "42"}})
+        ContentMeta.objects.create(content=project.content, key="unrelated", value="x")
+        self.assertEqual(source.imported_projects(), {42: project.pk})
+        self.assertTrue(PreComProperty.objects.filter(pk=project.pk).exists())
+
+
+class PerTypeFloorPlanTests(TestCase):
+    """Each home type's floor plan is released on its own, still gated."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.project = save_precon(
+            None,
+            {
+                "title": "Typed Plans",
+                "status": "publish",
+                "attachments": [
+                    {"url": "https://storage.googleapis.com/b/cover.jpg", "title": "Cover", "mime_type": "image/jpeg"},
+                    {"url": "https://storage.googleapis.com/b/towns.pdf", "title": "Urban Towns Floor Plans", "mime_type": "application/pdf"},
+                    {"url": "https://storage.googleapis.com/b/singles.pdf", "title": "Singles Floor Plans", "mime_type": "application/pdf"},
+                ],
+                "meta": {
+                    "home_collections_json": json.dumps(
+                        [{"name": "Urban Towns", "floor_plan": "Urban Towns Floor Plans"},
+                         {"name": "Singles", "floor_plan": "Singles Floor Plans"}]
+                    )
+                },
+            },
+        )
+        cls.user = get_user_model().objects.create_user(
+            email="buyer-plans@example.com", password="safe-password-123", is_active=True
+        )
+        cls.user.phone_verified = True
+        cls.user.save(update_fields=["phone_verified"])
+
+    def test_resolver_picks_the_type(self):
+        from mls.serializers_precon import resolve_precon_document_url
+
+        content = self.project.content
+        self.assertEqual(resolve_precon_document_url(content, "floor_plan", "Singles"), "https://storage.googleapis.com/b/singles.pdf")
+        self.assertEqual(resolve_precon_document_url(content, "floor_plan", "singles"), "https://storage.googleapis.com/b/singles.pdf")
+        # The plan's stored title works too (the type may have been renamed).
+        self.assertEqual(
+            resolve_precon_document_url(content, "floor_plan", "Singles Floor Plans"), "https://storage.googleapis.com/b/singles.pdf"
+        )
+        # Never a non-floor-plan file, even by exact title.
+        self.assertEqual(resolve_precon_document_url(content, "floor_plan", "Cover"), "https://storage.googleapis.com/b/towns.pdf")
+        # Unknown type → the project's general floor plan (first "floor" file).
+        self.assertEqual(resolve_precon_document_url(content, "floor_plan", "Nope"), "https://storage.googleapis.com/b/towns.pdf")
+
+    @override_settings(ESTATE_DOCUMENT_ALLOWED_HOSTS=["storage.googleapis.com"])
+    def test_intent_and_proxy_carry_the_type(self):
+        client = APIClient()
+        client.force_authenticate(self.user)
+        response = client.post(
+            f"/api/mls/precon-properties/{self.project.pk}/document-intent/",
+            {"type": "floor_plan", "home_type": "Singles"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        access = response.json()["access_url"]
+        self.assertNotIn("singles.pdf", access)  # proxied, never the raw URL
+        token = access.split("token=", 1)[1]
+        upstream = mock.MagicMock(status_code=200, headers={"Content-Type": "application/pdf"})
+        upstream.iter_content.return_value = [b"%PDF"]
+        with mock.patch("mls.views_precon.requests.get", return_value=upstream) as get:
+            APIClient().get("/api/mls/precon-properties/document-proxy/", {"token": token})
+        self.assertEqual(get.call_args.args[0], "https://storage.googleapis.com/b/singles.pdf")
+
+    def test_public_page_hides_every_plan(self):
+        body = APIClient().get(f"/api/mls/precon-properties/{self.project.pk}/").json()
+        self.assertEqual([a["title"] for a in body["attachments"]], ["Cover"])
+        self.assertTrue(body["has_floor_plan"])
