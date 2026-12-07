@@ -95,16 +95,25 @@ class Command(BaseCommand):
             f"Confirmed present on re-check: {len(still_live):,}; gone: {len(gone):,}."
         )
 
-        if active_count and len(gone) > active_count * MAX_RETIRE_SHARE:
+        # The safety limit counts only rows that would change. Rows AMPRE
+        # still lists as Active (TRREB listings not syndicated to DDF) are
+        # kept, so they do not count against it.
+        max_changes = int(active_count * MAX_RETIRE_SHARE) if active_count else 0
+        outcome = self._resolve_with_ampre(gone, apply=apply, max_changes=max_changes)
+        if outcome.get("refused"):
+            self.stdout.write(
+                f"Would keep {outcome['ampre_active']:,} still active on AMPRE, "
+                f"give {outcome['ampre_status']:,} their AMPRE status, "
+                f"mark {outcome['expired']:,} Expired."
+            )
             self.stderr.write(
                 self.style.ERROR(
-                    f"Refusing to retire {len(gone):,} of {active_count:,} active "
-                    "rows in one run (safety limit). Investigate first."
+                    f"Refusing to retire {outcome['ampre_status'] + outcome['expired']:,} "
+                    f"of {active_count:,} active rows in one run (safety limit "
+                    f"{max_changes:,}). Investigate first."
                 )
             )
             return
-
-        outcome = self._resolve_with_ampre(gone, apply=apply)
         self.stdout.write(
             ("Applied" if apply else "Dry run")
             + f": {outcome['ampre_active']:,} still active on AMPRE (kept), "
@@ -211,7 +220,7 @@ class Command(BaseCommand):
             self.stdout.write(f"  {skipped:,} rows kept because their re-check failed.")
         return live
 
-    def _resolve_with_ampre(self, gone, *, apply):
+    def _resolve_with_ampre(self, gone, *, apply, max_changes=0):
         from mls.services.listing_merge import fetch_ampre_rows, apply_primary
         from mls.services.listing_refresh import map_ampre_row
 
@@ -225,7 +234,9 @@ class Command(BaseCommand):
             self.stderr.write(self.style.WARNING(f"AMPRE lookup failed: {exc}"))
             ampre = {}
 
-        now = timezone.now()
+        # Decide every row first, so the safety limit is checked before
+        # anything is written.
+        plan = []  # (prop, AMPRE values, or None for Expired)
         ids = [p.id for p in gone]
         for prop in Property.objects.filter(id__in=ids):
             row = ampre.get((prop.listing_id or prop.listing_key).strip())
@@ -237,14 +248,25 @@ class Command(BaseCommand):
                     outcome["ampre_active"] += 1
                     continue
                 outcome["ampre_status"] += 1
-                if apply:
-                    values.pop("category_type", None)
-                    changed = apply_primary(prop, values)
-                    if changed:
-                        prop.save(update_fields=changed)
-                continue
-            outcome["expired"] += 1
-            if apply:
+                plan.append((prop, values))
+            else:
+                outcome["expired"] += 1
+                plan.append((prop, None))
+
+        if max_changes and len(plan) > max_changes:
+            outcome["refused"] = True
+            return outcome
+        if not apply:
+            return outcome
+
+        now = timezone.now()
+        for prop, values in plan:
+            if values is not None:
+                values.pop("category_type", None)
+                changed = apply_primary(prop, values)
+                if changed:
+                    prop.save(update_fields=changed)
+            else:
                 prop.standard_status = "Expired"
                 prop.status_change_timestamp = now
                 prop.save(update_fields=["standard_status", "status_change_timestamp"])
