@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.1/ref/settings/
 """
 import os
+import sys
 from pathlib import Path
 from datetime import timedelta
 import dj_database_url
@@ -537,6 +538,10 @@ PRECON_WP_SOURCE_URL = os.environ.get(
 PRECON_WP_SOURCE_CACHE_SECONDS = int(os.environ.get("PRECON_WP_SOURCE_CACHE_SECONDS", "600"))
 # Website imports copy the client's floor-plan PDFs, some well over 25 MB.
 PRECON_IMPORT_MAX_UPLOAD_MB = int(os.environ.get("PRECON_IMPORT_MAX_UPLOAD_MB", "200"))
+# Studio saves look up a map pin for projects that have none (off under `manage.py test`).
+PRECON_AUTO_GEOCODE = os.environ.get(
+    "PRECON_AUTO_GEOCODE", "0" if sys.argv[1:2] == ["test"] else "1"
+).strip().lower() in {"1", "true", "yes"}
 
 # JWT
 SIMPLE_JWT = {

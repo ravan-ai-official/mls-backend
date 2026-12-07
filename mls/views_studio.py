@@ -36,6 +36,7 @@ from mls.serializers_studio import (
     StudioSubmissionUpdateSerializer,
     SubmissionDecisionSerializer,
 )
+from mls.services.precon_geocode import ensure_precon_coordinates
 from mls.services.precon_search_index import sync_precon_search_fields
 from mls.services.submission_notifications import send_submission_decision_email
 from vlog.permissions import IsStaffUser
@@ -187,6 +188,7 @@ class StudioPreconListCreateAPIView(APIView):
                     {"detail": "Could not create that project. Try a different name or slug."},
                     status=status.HTTP_409_CONFLICT,
                 )
+        ensure_precon_coordinates(instance)
         instance = _precon_queryset().get(pk=instance.pk)
         return Response(StudioPreconDetailSerializer(instance).data, status=status.HTTP_201_CREATED)
 
@@ -202,7 +204,9 @@ class StudioPreconDetailAPIView(APIView):
         instance = get_object_or_404(_precon_queryset(), pk=pk)
         serializer = StudioPreconWriteSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        save_precon(instance, serializer.validated_data)
+        instance = save_precon(instance, serializer.validated_data)
+        # Outside save_precon's transaction: an address lookup is a network call.
+        ensure_precon_coordinates(instance)
         instance = _precon_queryset().get(pk=pk)
         return Response(StudioPreconDetailSerializer(instance).data)
 

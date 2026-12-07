@@ -4,7 +4,7 @@ from home types, ownership vocabulary and closing-year overlap."""
 import json
 from decimal import Decimal
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from mls.models import Content, ContentMeta, PreComProperty
@@ -24,6 +24,7 @@ from mls.services.precon_search_index import (
     normalize_ownership,
 )
 from mls.services.unified_listings import filter_precon_queryset, non_mls_facets
+from mls.views_studio import save_precon
 
 DETACHED = {
     "name": "36' Detached Homes",
@@ -250,3 +251,36 @@ class IndexFromHomeTypesTests(TestCase):
         owned = {row["value"]: row["count"] for row in body["ownership_types"]}
         self.assertEqual(owned.get("POTL"), 1)
         self.assertEqual(owned.get("Condominium"), 1)
+
+
+class PreconMapPinTests(TestCase):
+    """Projects saved without a pin get one from the address (map search needs it)."""
+
+    @override_settings(PRECON_AUTO_GEOCODE=True)
+    def test_missing_pin_is_filled_from_the_address(self):
+        from unittest import mock
+
+        from mls.services.precon_geocode import ensure_precon_coordinates
+
+        project = save_precon(None, {"title": "Terra", "address": "Mapleview Dr, Barrie, ON"})
+        with mock.patch("mls.services.precon_geocode.geocode_address", return_value=(44.35, -79.66)) as lookup:
+            self.assertTrue(ensure_precon_coordinates(project))
+            self.assertFalse(ensure_precon_coordinates(project))  # already placed: no second lookup
+        self.assertEqual(lookup.call_count, 1)
+        project.refresh_from_db()
+        self.assertEqual((float(project.latitude), float(project.longitude)), (44.35, -79.66))
+
+    @override_settings(PRECON_AUTO_GEOCODE=True)
+    def test_wrong_or_failed_lookups_leave_no_pin(self):
+        from unittest import mock
+
+        from mls.services.precon_geocode import ensure_precon_coordinates
+
+        project = save_precon(None, {"title": "Somewhere", "address": "1 Main St"})
+        for result in [(51.5, -0.12), (None, None)]:
+            with mock.patch("mls.services.precon_geocode.geocode_address", return_value=result):
+                self.assertFalse(ensure_precon_coordinates(project))
+        with mock.patch("mls.services.precon_geocode.geocode_address", side_effect=RuntimeError("down")):
+            self.assertFalse(ensure_precon_coordinates(project))
+        project.refresh_from_db()
+        self.assertIsNone(project.latitude)
