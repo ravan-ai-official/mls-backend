@@ -26,7 +26,7 @@ from mls.helpers import get_access_token
 from mls.models import ListingSyncStatus, Property
 from mls.services.ddf.client import DDF_PROPERTIES_URL, get_page_with_retries
 
-VERIFY_CHUNK = 20
+VERIFY_CHUNK = 5
 # Refuse to retire more than this share of the active catalogue in one run.
 MAX_RETIRE_SHARE = 0.10
 # The ID scan must return at least this share of DDF's reported total.
@@ -146,24 +146,45 @@ class Command(BaseCommand):
 
     def _verify_live(self, headers, candidates) -> set[int]:
         live: set[int] = set()
+        skipped = 0
         for start in range(0, len(candidates), VERIFY_CHUNK):
             chunk = candidates[start:start + VERIFY_CHUNK]
-            clauses = []
-            for prop in chunk:
-                for value in {prop.listing_key, prop.listing_id}:
-                    if value:
-                        safe = value.replace("'", "''")
-                        clauses.append(f"ListingKey eq '{safe}'")
-                        clauses.append(f"ListingId eq '{safe}'")
-            response = get_page_with_retries(
-                DDF_PROPERTIES_URL,
-                headers=headers,
-                params={
-                    "$top": 100,
-                    "$select": "ListingKey,ListingId",
-                    "$filter": " or ".join(clauses),
-                },
+            values = sorted(
+                {
+                    value.strip()
+                    for prop in chunk
+                    for value in (prop.listing_key, prop.listing_id)
+                    if value and value.strip()
+                }
             )
+            if not values:
+                continue
+            # Small chunks: 20 rows produced up to 80 `eq` clauses, which is
+            # over DDF's filter limit (HTTP 400).
+            clauses = []
+            for value in values:
+                safe = value.replace("'", "''")
+                clauses.append(f"ListingKey eq '{safe}'")
+                clauses.append(f"ListingId eq '{safe}'")
+            try:
+                response = get_page_with_retries(
+                    DDF_PROPERTIES_URL,
+                    headers=headers,
+                    params={
+                        "$top": 100,
+                        "$select": "ListingKey,ListingId",
+                        "$filter": " or ".join(clauses),
+                    },
+                )
+            except Exception as exc:
+                # Could not re-check: keep the whole chunk as live, so a
+                # lookup failure never retires a listing.
+                skipped += len(chunk)
+                live.update(prop.id for prop in chunk)
+                self.stderr.write(
+                    self.style.WARNING(f"  re-check failed for {len(chunk)} rows, kept: {exc}")
+                )
+                continue
             found = set()
             for row in response.json().get("value") or []:
                 found.add(str(row.get("ListingKey") or "").strip())
@@ -171,6 +192,8 @@ class Command(BaseCommand):
             for prop in chunk:
                 if prop.listing_key in found or (prop.listing_id or "") in found:
                     live.add(prop.id)
+        if skipped:
+            self.stdout.write(f"  {skipped:,} rows kept because their re-check failed.")
         return live
 
     def _resolve_with_ampre(self, gone, *, apply):

@@ -232,6 +232,18 @@ def property_details(prop: Optional[Property]) -> dict[str, Any]:
         "garage_spaces": _garage_spaces(parking_features),
         "parking_total": prop.parking_total,
         "parking_features": parking_features,
+        # Same sources as the property page's Key Facts.
+        "ownership": _text(prop.common_interest),
+        "fronting_on": _text(prop.direction_faces),
+        "exterior": _text(prop.construction_materials) or _text(prop.exterior_features),
+        "laundry_level": _text(prop.laundry_features),
+        "fireplace": (
+            prop.fireplace_yn
+            if isinstance(prop.fireplace_yn, bool)
+            else (prop.fireplaces_total > 0 if prop.fireplaces_total is not None else None)
+        ),
+        "status": _text(prop.standard_status),
+        "mls_number": _text(prop.listing_id),
     }
 
 
@@ -249,6 +261,7 @@ DETAIL_KEYS = (
     "family_room", "kitchens", "rental_items",
     "fireplaces", "renovation_year", "renovation_type", "heating", "air_conditioning", "pool",
     "garage_type", "garage_area", "garage_spaces", "parking_total", "parking_features",
+    "ownership", "fronting_on", "exterior", "laundry_level", "fireplace", "status", "mls_number",
 )
 
 

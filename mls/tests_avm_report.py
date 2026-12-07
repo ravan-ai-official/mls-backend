@@ -35,3 +35,32 @@ class AvmHelperTests(SimpleTestCase):
         self.assertEqual(details["frontage_ft"], 38.0)
         self.assertIsNone(details["heating"])
         self.assertEqual(set(details), set(avm.DETAIL_KEYS))
+
+    def test_property_details_carry_key_facts_fields(self):
+        from unittest import mock
+
+        from mls.models import Property
+
+        prop = Property(
+            listing_key="K1",
+            listing_id="W1234567",
+            standard_status="Closed",
+            common_interest="Freehold",
+            direction_faces="North",
+            construction_materials="Brick",
+            laundry_features="Ensuite",
+            fireplace_yn=None,
+            fireplaces_total=2,
+        )
+        with mock.patch.object(avm, "_room_signals", return_value=(None, None, None)), mock.patch.object(
+            avm, "_days_on_market", return_value=None
+        ):
+            details = avm.property_details(prop)
+        self.assertEqual(details["ownership"], "Freehold")
+        self.assertEqual(details["fronting_on"], "North")
+        self.assertEqual(details["exterior"], "Brick")
+        self.assertEqual(details["laundry_level"], "Ensuite")
+        self.assertTrue(details["fireplace"])
+        self.assertEqual(details["status"], "Closed")
+        self.assertEqual(details["mls_number"], "W1234567")
+        self.assertEqual(set(details), set(avm.DETAIL_KEYS))
