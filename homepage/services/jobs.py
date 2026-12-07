@@ -38,6 +38,7 @@ def refresh_sold_below_purchase(cities=GTA_CITIES) -> dict[str, int]:
     from homepage.models import ProfitableInvestment, SoldBelowPurchase
 
     summary: dict[str, int] = {}
+    rail_keys: list[str] = []
     for city in cities:
         try:
             rows = ampre.fetch_closed_sales(city, days=SOLD_HISTORY_DAYS, max_rows=SOLD_ROWS_PER_CITY)
@@ -90,6 +91,16 @@ def refresh_sold_below_purchase(cities=GTA_CITIES) -> dict[str, int]:
             )
         summary[city] = len(losses)
         summary[f"{city}:gains"] = len(gains)
+        rail_keys.extend(row.listing_key for row in [*losses, *gains])
+
+    # Save the rails' homes locally, so their cards show the brokerage and
+    # their detail pages open.
+    try:
+        from mls.services.listing_refresh import import_listings_from_ampre
+
+        summary["imported"] = len(import_listings_from_ampre(rail_keys))
+    except Exception:  # noqa: BLE001 — the rails are already rebuilt
+        logger.exception("Repeat-sale listing import failed")
     return summary
 
 

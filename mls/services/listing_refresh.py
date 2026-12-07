@@ -630,3 +630,62 @@ def maybe_refresh_stale_listing(prop: Property, *, force: bool = False) -> Prope
 
 # Explicit alias for callers / management commands.
 overlay_listing_from_ampre = refresh_listing_from_ampre
+
+
+TRREB_MLS_NUMBER = re.compile(r"^[A-Z]\d{6,9}$")
+
+
+def import_listings_from_ampre(keys, *, with_media: bool = True) -> list[Property]:
+    """Save TRREB listings we don't have yet, straight from AMPRE.
+
+    The Sold-below / Profitable rails list homes from AMPRE's sold history,
+    and the full AMPRE import may not have saved them all. Without a local
+    row their detail page says "not found" and their card has no brokerage.
+    Keys already saved (as listing_key or listing_id) are left alone.
+    Returns the rows created.
+    """
+    from django.db import IntegrityError
+    from django.db.models import Q
+
+    from mls.services.listing_merge import fetch_ampre_rows
+
+    wanted = list(
+        dict.fromkeys(
+            str(k).strip().upper()
+            for k in keys
+            if k and TRREB_MLS_NUMBER.match(str(k).strip().upper())
+        )
+    )
+    if not wanted:
+        return []
+    have: set[str] = set()
+    for listing_key, listing_id in Property.objects.filter(
+        Q(listing_key__in=wanted) | Q(listing_id__in=wanted)
+    ).values_list("listing_key", "listing_id"):
+        have.update(k for k in (listing_key, listing_id) if k)
+    missing = [k for k in wanted if k not in have]
+    if not missing:
+        return []
+
+    rows = fetch_ampre_rows(missing)
+    created: list[Property] = []
+    for key in missing:
+        row = rows.get(key)
+        if not row:
+            continue
+        values = map_ampre_row(row)
+        values["standard_status"] = (values.get("standard_status") or "Closed")[:50]
+        values["category_type"] = Property.DDF
+        try:
+            prop = Property.objects.create(listing_key=key, **values)
+        except IntegrityError:
+            continue  # saved meanwhile by another request or the sync
+        created.append(prop)
+        if with_media:
+            try:
+                from mls.services.ampre_media import refresh_property_media_from_ampre
+
+                refresh_property_media_from_ampre(prop)
+            except Exception:  # photos are optional; the row is what matters
+                logger.exception("AMPRE media import failed for %s", key)
+    return created

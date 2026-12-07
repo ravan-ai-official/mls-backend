@@ -2225,6 +2225,22 @@ class PropertyDetailView(APIView):
                 .filter(listing_id=PropertyKey)
                 .first()
             )
+        # Sold TRREB homes on the Sold-below / Profitable rails come from
+        # AMPRE and may never have been saved: fetch and save them once.
+        if property_obj is None:
+            try:
+                from mls.services.listing_refresh import import_listings_from_ampre
+
+                created = import_listings_from_ampre([PropertyKey])
+            except Exception:
+                created = []
+            if created:
+                property_obj = (
+                    Property.objects
+                    .prefetch_related("media", "rooms")
+                    .filter(pk=created[0].pk)
+                    .first()
+                )
 
         if property_obj is None:
             return Response(
