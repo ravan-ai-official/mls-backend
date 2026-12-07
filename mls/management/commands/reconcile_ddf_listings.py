@@ -144,54 +144,67 @@ class Command(BaseCommand):
                 self.stdout.write(f"  scanned {pages:,} pages ({len(keys):,} IDs)")
         return keys, mls, reported
 
+    @staticmethod
+    def _lookup(headers, props) -> set[str]:
+        """ListingKey/ListingId values DDF returns for these rows. Raises on HTTP errors."""
+        # Two conditions per row: its key against ListingKey and its MLS
+        # number against ListingId. Rows written by AMPRE store the MLS
+        # number as the key, so that goes against ListingId too.
+        clauses = set()
+        for prop in props:
+            key = (prop.listing_key or "").strip()
+            mls = (prop.listing_id or "").strip() or key
+            if key:
+                clauses.add("ListingKey eq '" + key.replace("'", "''") + "'")
+            if mls:
+                clauses.add("ListingId eq '" + mls.replace("'", "''") + "'")
+        if not clauses:
+            return set()
+        clauses = sorted(clauses)
+        response = get_page_with_retries(
+            DDF_PROPERTIES_URL,
+            headers=headers,
+            params={
+                "$top": 100,
+                "$select": "ListingKey,ListingId",
+                "$filter": " or ".join(clauses),
+            },
+        )
+        found = set()
+        for row in response.json().get("value") or []:
+            found.add(str(row.get("ListingKey") or "").strip())
+            found.add(str(row.get("ListingId") or "").strip())
+        return found
+
     def _verify_live(self, headers, candidates) -> set[int]:
         live: set[int] = set()
         skipped = 0
         for start in range(0, len(candidates), VERIFY_CHUNK):
             chunk = candidates[start:start + VERIFY_CHUNK]
-            values = sorted(
-                {
-                    value.strip()
-                    for prop in chunk
-                    for value in (prop.listing_key, prop.listing_id)
-                    if value and value.strip()
-                }
-            )
-            if not values:
-                continue
-            # Small chunks: 20 rows produced up to 80 `eq` clauses, which is
-            # over DDF's filter limit (HTTP 400).
-            clauses = []
-            for value in values:
-                safe = value.replace("'", "''")
-                clauses.append(f"ListingKey eq '{safe}'")
-                clauses.append(f"ListingId eq '{safe}'")
+            # DDF rejects filters with many `or` clauses (HTTP 400/500), so a
+            # failed chunk is re-checked one row at a time.
             try:
-                response = get_page_with_retries(
-                    DDF_PROPERTIES_URL,
-                    headers=headers,
-                    params={
-                        "$top": 100,
-                        "$select": "ListingKey,ListingId",
-                        "$filter": " or ".join(clauses),
-                    },
-                )
-            except Exception as exc:
-                # Could not re-check: keep the whole chunk as live, so a
-                # lookup failure never retires a listing.
-                skipped += len(chunk)
-                live.update(prop.id for prop in chunk)
-                self.stderr.write(
-                    self.style.WARNING(f"  re-check failed for {len(chunk)} rows, kept: {exc}")
-                )
-                continue
-            found = set()
-            for row in response.json().get("value") or []:
-                found.add(str(row.get("ListingKey") or "").strip())
-                found.add(str(row.get("ListingId") or "").strip())
-            for prop in chunk:
-                if prop.listing_key in found or (prop.listing_id or "") in found:
-                    live.add(prop.id)
+                lookups = [(chunk, self._lookup(headers, chunk))]
+            except Exception:
+                lookups = []
+                for prop in chunk:
+                    try:
+                        lookups.append(([prop], self._lookup(headers, [prop])))
+                    except Exception as exc:
+                        # Could not re-check: keep it, so a lookup failure
+                        # never retires a listing.
+                        skipped += 1
+                        live.add(prop.id)
+                        self.stderr.write(
+                            self.style.WARNING(f"  re-check failed for {prop.listing_key}, kept: {exc}")
+                        )
+            for props, found in lookups:
+                for prop in props:
+                    if prop.listing_key in found or (prop.listing_id or "") in found:
+                        live.add(prop.id)
+            done = min(start + VERIFY_CHUNK, len(candidates))
+            if done % 500 < VERIFY_CHUNK:
+                self.stdout.write(f"  re-checked {done:,}/{len(candidates):,}")
         if skipped:
             self.stdout.write(f"  {skipped:,} rows kept because their re-check failed.")
         return live
