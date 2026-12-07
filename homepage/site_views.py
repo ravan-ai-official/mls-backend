@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 MAX_REVISIONS = 20
 HERO_MIN = (1600, 900)
 SECTION_MIN = (800, 450)
+# Brokerage and partner logos are small marks, not photos.
+LOGO_MIN = (120, 40)
 MAX_UPLOAD_MB = 8
 
 
@@ -247,7 +249,7 @@ class StudioSiteRestoreView(APIView):
 
 
 class StudioSiteMediaView(APIView):
-    """Image upload for hero and section photos. Dimensions are checked before storage."""
+    """Image upload for hero and section photos and logos. Dimensions are checked before storage."""
 
     permission_classes = [IsStaffUser]
     parser_classes = [MultiPartParser, FormParser]
@@ -262,7 +264,7 @@ class StudioSiteMediaView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         role = (request.query_params.get("role") or request.data.get("role") or "section").strip()
-        minimum = HERO_MIN if role == "hero" else SECTION_MIN
+        minimum = HERO_MIN if role == "hero" else LOGO_MIN if role == "logo" else SECTION_MIN
         try:
             with Image.open(upload) as image:
                 width, height = image.size

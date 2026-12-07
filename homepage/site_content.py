@@ -366,6 +366,8 @@ def _default_contact() -> dict:
         "title": "REALTOR®",
         "email": "info@homeatlas.ca",
         "brokerage": "RE/MAX EXCELLENCE REAL ESTATE. BROKERAGE",
+        "brokerageLogoUrl": "/images/company/remax-excellence-logo.png",
+        "brokerageLogoAlt": "RE/MAX Excellence Real Estate Brokerage",
         "phones": [
             {"label": "Direct", "display": "+1 (416) 821-4200"},
             {"label": "Sales", "display": "+1 (647) 515-2000"},
@@ -855,12 +857,27 @@ def _company_contact(contact: dict, errors: dict, whatsapp: str) -> dict:
         raw_map = contact.get("mapUrl")
         map_url = "" if not isinstance(raw_map, str) or not raw_map.strip() else _link_value(raw_map, "contact.mapUrl", errors, allow_empty=True)
     email = defaults["email"] if "email" not in contact else _email(contact.get("email"), "contact.email", errors)
+    # Brokerage logo: missing keeps the default (older publishes); blank hides it.
+    if "brokerageLogoUrl" not in contact:
+        logo_url = defaults["brokerageLogoUrl"]
+    else:
+        raw_logo = contact.get("brokerageLogoUrl")
+        logo_url = (
+            ""
+            if not isinstance(raw_logo, str) or not raw_logo.strip()
+            else _link_value(raw_logo, "contact.brokerageLogoUrl", errors, allow_empty=True)
+        )
+    logo_alt = text_field("brokerageLogoAlt", 140)
+    if logo_url and not logo_alt.strip():
+        _err(errors, "contact.brokerageLogoAlt", "Describe the logo for people who cannot see it.")
     return {
         "whatsapp": whatsapp,
         "name": text_field("name", 80),
         "title": text_field("title", 80),
         "email": email,
         "brokerage": text_field("brokerage", 120),
+        "brokerageLogoUrl": logo_url,
+        "brokerageLogoAlt": logo_alt,
         "phones": _detail_rows(
             contact.get("phones") if "phones" in contact else None,
             "contact.phones",

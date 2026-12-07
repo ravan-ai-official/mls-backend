@@ -31,6 +31,37 @@ class SiteContentValidationTests(SimpleTestCase):
             validate_document("homepage", document)
         self.assertIn("sections.hero.scrim", caught.exception.fields)
 
+    def test_brokerage_logo_is_kept_cleared_or_defaulted(self):
+        document = default_documents()["chrome"]
+        document["contact"]["brokerageLogoUrl"] = "https://cdn.example.com/logo.png"
+        document["contact"]["brokerageLogoAlt"] = "Brokerage logo"
+        saved = validate_document("chrome", document)
+        self.assertEqual(saved["contact"]["brokerageLogoUrl"], "https://cdn.example.com/logo.png")
+        self.assertEqual(saved["contact"]["brokerageLogoAlt"], "Brokerage logo")
+
+        document["contact"]["brokerageLogoUrl"] = ""
+        self.assertEqual(validate_document("chrome", document)["contact"]["brokerageLogoUrl"], "")
+
+        # Documents published before the field existed keep the default logo.
+        del document["contact"]["brokerageLogoUrl"]
+        del document["contact"]["brokerageLogoAlt"]
+        saved = validate_document("chrome", document)
+        self.assertTrue(saved["contact"]["brokerageLogoUrl"])
+        self.assertTrue(saved["contact"]["brokerageLogoAlt"])
+
+    def test_brokerage_logo_needs_a_safe_link_and_alt_text(self):
+        document = default_documents()["chrome"]
+        document["contact"]["brokerageLogoUrl"] = "javascript:alert(1)"
+        with self.assertRaises(SiteValidationError) as caught:
+            validate_document("chrome", document)
+        self.assertIn("contact.brokerageLogoUrl", caught.exception.fields)
+
+        document["contact"]["brokerageLogoUrl"] = "/images/company/remax-excellence-logo.png"
+        document["contact"]["brokerageLogoAlt"] = ""
+        with self.assertRaises(SiteValidationError) as caught:
+            validate_document("chrome", document)
+        self.assertIn("contact.brokerageLogoAlt", caught.exception.fields)
+
     def test_footer_rejects_a_fifth_column(self):
         document = default_documents()["chrome"]
         document["footer"]["columns"].append(document["footer"]["columns"][0])
