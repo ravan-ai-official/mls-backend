@@ -130,6 +130,94 @@ def office_names(keys: Iterable[str | None], *, use_ampre: bool = True) -> dict[
     return found
 
 
+DDF_OFFICE_URL = "https://ddfapi.realtor.ca/odata/v1/Office"
+# DDF rejects filters with many `or` conditions; 10 is well inside its limit.
+DDF_OFFICE_BATCH = 10
+
+
+def _ddf_office_lookup(headers, office_keys: list[str]) -> dict[str, str]:
+    """OfficeKey -> OfficeName from DDF's Office resource. Raises on HTTP errors."""
+    from mls.services.ddf.client import get_page_with_retries
+
+    clause = " or ".join(f"OfficeKey eq '{k}'" for k in office_keys)
+    response = get_page_with_retries(
+        DDF_OFFICE_URL,
+        headers=headers,
+        params={
+            "$top": len(office_keys),
+            "$select": "OfficeKey,OfficeName",
+            "$filter": clause,
+        },
+    )
+    found: dict[str, str] = {}
+    for row in response.json().get("value") or []:
+        key = str(row.get("OfficeKey") or "").strip()
+        name = (row.get("OfficeName") or "").strip()
+        if key and name:
+            found[key] = name
+    return found
+
+
+def fill_ddf_office_names(headers=None, progress_callback=None) -> int:
+    """Fill ``list_office_name`` on DDF rows from DDF's Office resource.
+
+    DDF's Property resource has no ListOfficeName: it only carries
+    ListOfficeKey, and the brokerage name lives on the Office resource. So
+    every DDF-only row (other boards than TRREB, which AMPRE fills) had no
+    "Listed by". Only rows stored under a numeric DDF key are touched; rows
+    AMPRE wrote carry TRREB office keys, which mean something else.
+
+    The DDF sync keeps a filled name when DDF sends a blank one, so this only
+    has to cover rows that still lack it. Returns the number of rows updated.
+    """
+    from mls.models import Property
+
+    if headers is None:
+        from mls.helpers import get_access_token
+
+        token = get_access_token()
+        if not token:
+            logger.warning("DDF office fill skipped: no DDF access token.")
+            return 0
+        headers = {"Authorization": f"Bearer {token}"}
+
+    office_keys = sorted(
+        {
+            str(k).strip()
+            for k in Property.objects.filter(
+                Q(list_office_name__isnull=True) | Q(list_office_name=""),
+                listing_key__regex=r"^[0-9]+$",
+            )
+            .exclude(list_office_key__isnull=True)
+            .exclude(list_office_key="")
+            .values_list("list_office_key", flat=True)
+            .distinct()
+            if str(k).strip().isdigit()
+        }
+    )
+    if progress_callback:
+        progress_callback(f"Office names to look up on DDF: {len(office_keys):,}")
+
+    updated = 0
+    for i in range(0, len(office_keys), DDF_OFFICE_BATCH):
+        batch = office_keys[i : i + DDF_OFFICE_BATCH]
+        try:
+            names = _ddf_office_lookup(headers, batch)
+        except Exception as exc:
+            logger.warning("DDF office lookup failed for %d keys: %s", len(batch), exc)
+            continue
+        for key, name in names.items():
+            updated += Property.objects.filter(
+                Q(list_office_name__isnull=True) | Q(list_office_name=""),
+                list_office_key=key,
+                listing_key__regex=r"^[0-9]+$",
+            ).update(list_office_name=name[:2000])
+        done = i + len(batch)
+        if progress_callback and (done % 500 < DDF_OFFICE_BATCH or done == len(office_keys)):
+            progress_callback(f"  offices {done:,}/{len(office_keys):,}, rows filled {updated:,}")
+    return updated
+
+
 def fill_listing_brokerage(
     rows: list[dict[str, Any]],
     *,

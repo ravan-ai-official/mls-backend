@@ -533,6 +533,19 @@ class Command(BaseCommand):
                 )
             )
 
+        # DDF's Property resource has no ListOfficeName; fill the brokerage
+        # of new rows from the Office resource ("Listed by" on cards).
+        if downloaded_count:
+            try:
+                from mls.services.listing_offices import fill_ddf_office_names
+
+                filled = fill_ddf_office_names(headers=headers)
+                self.stdout.write(f"Filled the brokerage on {filled:,} rows.")
+            except Exception as exc:
+                self.stderr.write(
+                    self.style.WARNING(f"Brokerage fill skipped: {exc}")
+                )
+
         # Open-house tab reads Postgres OpenHouse rows; keep them in sync
         # with the Active catalogue after every property pull.
         try:
