@@ -39,6 +39,16 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--apply", action="store_true", help="Write status changes.")
         parser.add_argument(
+            "--max-share",
+            type=float,
+            default=MAX_RETIRE_SHARE,
+            help=(
+                "Safety limit: refuse when more than this share of active rows "
+                f"would change (default {MAX_RETIRE_SHARE}). Raise it only after "
+                "checking a dry run, e.g. for a first clean-up."
+            ),
+        )
+        parser.add_argument(
             "--max-pages",
             type=int,
             default=0,
@@ -98,7 +108,8 @@ class Command(BaseCommand):
         # The safety limit counts only rows that would change. Rows AMPRE
         # still lists as Active (TRREB listings not syndicated to DDF) are
         # kept, so they do not count against it.
-        max_changes = int(active_count * MAX_RETIRE_SHARE) if active_count else 0
+        max_share = min(1.0, max(0.0, float(options["max_share"])))
+        max_changes = int(active_count * max_share)
         outcome = self._resolve_with_ampre(gone, apply=apply, max_changes=max_changes)
         if outcome.get("refused"):
             self.stdout.write(
@@ -220,7 +231,7 @@ class Command(BaseCommand):
             self.stdout.write(f"  {skipped:,} rows kept because their re-check failed.")
         return live
 
-    def _resolve_with_ampre(self, gone, *, apply, max_changes=0):
+    def _resolve_with_ampre(self, gone, *, apply, max_changes=None):
         from mls.services.listing_merge import fetch_ampre_rows, apply_primary
         from mls.services.listing_refresh import map_ampre_row
 
@@ -253,7 +264,7 @@ class Command(BaseCommand):
                 outcome["expired"] += 1
                 plan.append((prop, None))
 
-        if max_changes and len(plan) > max_changes:
+        if max_changes is not None and len(plan) > max_changes:
             outcome["refused"] = True
             return outcome
         if not apply:
