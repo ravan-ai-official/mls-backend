@@ -147,15 +147,17 @@ class Command(BaseCommand):
     @staticmethod
     def _lookup(headers, props) -> set[str]:
         """ListingKey/ListingId values DDF returns for these rows. Raises on HTTP errors."""
-        # Two conditions per row: its key against ListingKey and its MLS
-        # number against ListingId. Rows written by AMPRE store the MLS
-        # number as the key, so that goes against ListingId too.
+        # At most two conditions per row: its key against ListingKey and its
+        # MLS number against ListingId. DDF keys are numeric and DDF answers
+        # HTTP 500 when ListingKey is compared with a value like 'C14130898',
+        # so a non-numeric key (rows written by AMPRE store the MLS number as
+        # the key) is only checked against ListingId.
         clauses = set()
         for prop in props:
             key = (prop.listing_key or "").strip()
             mls = (prop.listing_id or "").strip() or key
-            if key:
-                clauses.add("ListingKey eq '" + key.replace("'", "''") + "'")
+            if key.isdigit():
+                clauses.add("ListingKey eq '" + key + "'")
             if mls:
                 clauses.add("ListingId eq '" + mls.replace("'", "''") + "'")
         if not clauses:
