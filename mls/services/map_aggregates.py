@@ -27,6 +27,7 @@ def _iter_active_property_coordinates():
             longitude__isnull=False,
         )
         .exclude(standard_status__iexact="Sold")
+        .exclude(standard_status="Duplicate")
         .values_list("latitude", "longitude")
     )
     for lat, lng in qs.iterator(chunk_size=5000):

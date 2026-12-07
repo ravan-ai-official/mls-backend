@@ -1,3 +1,4 @@
+import os
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -585,6 +586,24 @@ class Command(BaseCommand):
                     )
                 )
 
+        # Hide copies of homes listed on more than one board, and show a
+        # copy again when the kept row left the market. Off until
+        # CROSS_LISTING_DEDUPE_ENABLED=1, so the first run is reviewed by hand
+        # (manage.py dedupe_cross_listings, a dry run).
+        if downloaded_count and os.environ.get("CROSS_LISTING_DEDUPE_ENABLED", "0") == "1":
+            try:
+                from mls.services.cross_listings import sync_cross_listings
+
+                result = sync_cross_listings(apply=True)
+                self.stdout.write(
+                    f"Cross-listings: {result['hidden_total']:,} copies hidden "
+                    f"({result['newly_hidden']:,} new), {result['restored']:,} restored."
+                )
+            except Exception as exc:
+                self.stderr.write(
+                    self.style.WARNING(f"Cross-listing pass skipped: {exc}")
+                )
+
         ListingSyncStatus.objects.update_or_create(
             key="ddf_properties",
             defaults={
@@ -942,6 +961,13 @@ class Command(BaseCommand):
                     )
                     or ""
                 ).strip()
+
+                # A hidden copy of a home listed on another board stays
+                # hidden while DDF still lists it as Active; the cross-listing
+                # pass after the sync decides when to show it again.
+                if old_status == "Duplicate" and new_status.lower() == "active":
+                    defaults["standard_status"] = "Duplicate"
+                    new_status = "Duplicate"
 
                 new_modification_timestamp = (
                     defaults.get(
