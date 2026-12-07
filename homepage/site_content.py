@@ -356,7 +356,17 @@ def _default_chrome() -> dict:
             ],
         },
         "contact": _default_contact(),
+        "testimonials": _default_testimonials(),
     }
+
+
+TESTIMONIALS_MAX = 12
+
+
+def _default_testimonials() -> dict:
+    # No stock quotes: only real, attributable client reviews are published,
+    # and the sell page hides the section while the list is empty.
+    return {"eyebrow": "Client stories", "heading": "What our sellers say", "items": []}
 
 
 def _default_contact() -> dict:
@@ -958,6 +968,40 @@ def _chrome(document: dict, errors: dict) -> dict:
             "columns": cleaned_columns,
         },
         "contact": _company_contact(contact, errors, digits),
+        "testimonials": _testimonials(document.get("testimonials"), errors),
+    }
+
+
+def _testimonials(value, errors: dict) -> dict:
+    """Seller reviews for the sell page. A document saved before this block
+    existed gets the empty default instead of an error."""
+    default = _default_testimonials()
+    if value is None:
+        return default
+    block = _obj(value)
+    raw_items = block.get("items", [])
+    if not isinstance(raw_items, list):
+        _err(errors, "testimonials.items", "Add the reviews as a list.")
+        raw_items = []
+    if len(raw_items) > TESTIMONIALS_MAX:
+        _err(errors, "testimonials.items", f"Use at most {TESTIMONIALS_MAX} reviews.")
+    items = []
+    for i, item in enumerate(raw_items[:TESTIMONIALS_MAX]):
+        row = _obj(item)
+        path = f"testimonials.items.{i}"
+        rating = row.get("rating", 0)
+        items.append({
+            "quote": _text(row.get("quote"), f"{path}.quote", errors, 400),
+            "name": _text(row.get("name"), f"{path}.name", errors, 60),
+            "detail": _text(row.get("detail", ""), f"{path}.detail", errors, 80, required=False),
+            "source": _text(row.get("source", ""), f"{path}.source", errors, 40, required=False),
+            "rating": _int(rating if rating is not None else 0, f"{path}.rating", errors, 0, 5),
+            "photoUrl": _link_value(row.get("photoUrl", ""), f"{path}.photoUrl", errors, allow_empty=True),
+        })
+    return {
+        "eyebrow": _text(block.get("eyebrow", default["eyebrow"]), "testimonials.eyebrow", errors, 40),
+        "heading": _text(block.get("heading", default["heading"]), "testimonials.heading", errors, 80),
+        "items": items,
     }
 
 

@@ -62,6 +62,32 @@ class SiteContentValidationTests(SimpleTestCase):
             validate_document("chrome", document)
         self.assertIn("contact.brokerageLogoAlt", caught.exception.fields)
 
+    def test_testimonials_are_cleaned_and_default_to_none(self):
+        document = default_documents()["chrome"]
+        self.assertEqual(validate_document("chrome", document)["testimonials"]["items"], [])
+
+        document["testimonials"]["items"] = [
+            {"quote": "  Sold in   a week. ", "name": "A. Client", "detail": "Sold in Mississauga", "rating": 5, "photoUrl": ""},
+        ]
+        item = validate_document("chrome", document)["testimonials"]["items"][0]
+        self.assertEqual(item["quote"], "Sold in a week.")
+        self.assertEqual(item["rating"], 5)
+        self.assertEqual(item["source"], "")
+
+        # Documents published before the block existed still save.
+        del document["testimonials"]
+        self.assertEqual(validate_document("chrome", document)["testimonials"]["items"], [])
+
+    def test_testimonials_need_a_quote_name_valid_rating_and_safe_photo(self):
+        document = default_documents()["chrome"]
+        document["testimonials"]["items"] = [
+            {"quote": "", "name": "", "rating": 7, "photoUrl": "javascript:alert(1)"},
+        ]
+        with self.assertRaises(SiteValidationError) as caught:
+            validate_document("chrome", document)
+        for field in ("quote", "name", "rating", "photoUrl"):
+            self.assertIn(f"testimonials.items.0.{field}", caught.exception.fields)
+
     def test_footer_rejects_a_fifth_column(self):
         document = default_documents()["chrome"]
         document["footer"]["columns"].append(document["footer"]["columns"][0])

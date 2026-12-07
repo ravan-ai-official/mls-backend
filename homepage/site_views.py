@@ -39,6 +39,8 @@ HERO_MIN = (1600, 900)
 SECTION_MIN = (800, 450)
 # Brokerage and partner logos are small marks, not photos.
 LOGO_MIN = (120, 40)
+# Reviewer photos are shown as small circles.
+AVATAR_MIN = (120, 120)
 MAX_UPLOAD_MB = 8
 
 
@@ -264,7 +266,7 @@ class StudioSiteMediaView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         role = (request.query_params.get("role") or request.data.get("role") or "section").strip()
-        minimum = HERO_MIN if role == "hero" else LOGO_MIN if role == "logo" else SECTION_MIN
+        minimum = {"hero": HERO_MIN, "logo": LOGO_MIN, "avatar": AVATAR_MIN}.get(role, SECTION_MIN)
         try:
             with Image.open(upload) as image:
                 width, height = image.size
