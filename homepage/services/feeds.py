@@ -773,6 +773,18 @@ def _repeat_sale_feed(
     if pinned_count:
         computed_at = computed_at or timezone.now().isoformat()
         source = f"pinned+{source}"
+    if not results and preferred:
+        # The visitor's city (often IP-derived, so possibly outside the GTA)
+        # had no repeat sales: show the GTA-wide rail rather than an empty one.
+        return _repeat_sale_feed(
+            rail=rail,
+            limit=limit,
+            preferred=[],
+            from_table=from_table,
+            from_local=from_local,
+            from_ampre=from_ampre,
+            is_complete=is_complete,
+        )
     results = _with_brokerage_rows(results)
     return {
         "results": results,

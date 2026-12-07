@@ -172,3 +172,29 @@ class RepeatSaleFeedTests(SimpleTestCase):
         payload, _ = self._feed([_row(f"T{i}") for i in range(5)], pins=[_row("P1")])
         self.assertEqual([r["listing_key"] for r in payload["results"]], ["P1", "T0", "T1"])
         self.assertEqual(payload["pinned_count"], 1)
+
+    def test_city_with_no_repeat_sales_falls_back_to_the_whole_gta(self):
+        # e.g. an IP city outside the GTA: rows exist only for Brampton.
+        def table(limit, cities):
+            rows = [_row(f"T{i}") for i in range(5)]
+            if cities:
+                rows = [r for r in rows if r["city"].lower() in {c.lower() for c in cities}]
+            return rows, "2026-12-01T00:00:00"
+
+        with mock.patch.object(
+            feeds, "_attach_sold_below_photos",
+            side_effect=lambda rows, deadline=None: [{**r, "image_url": "https://img.example/a.jpg"} for r in rows],
+        ), mock.patch.object(feeds, "rail_pin_rows", return_value=[]), mock.patch.object(
+            feeds, "_with_brokerage_rows", side_effect=lambda rows: rows
+        ):
+            payload = feeds._repeat_sale_feed(
+                rail="profitable",
+                limit=3,
+                preferred=["Dehradun"],
+                from_table=table,
+                from_local=lambda limit, cities: [],
+                from_ampre=lambda limit, cities: [],
+                is_complete=feeds._is_complete_profitable_row,
+            )
+        self.assertEqual([r["listing_key"] for r in payload["results"]], ["T0", "T1", "T2"])
+        self.assertEqual(payload["cities"], [])
