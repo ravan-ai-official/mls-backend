@@ -108,16 +108,126 @@ def coalesce_snapshots(
     return out
 
 
+SOLD_EVENTS = {"Sold", "Leased"}
+# Earlier listings of the same home shown in Buy/Sell History.
+ADDRESS_HISTORY_LIMIT = 30
+ADDRESS_HISTORY_CACHE_TTL = 60 * 60
+
+_ADDRESS_FIELDS = (
+    "id",
+    "listing_key",
+    "listing_id",
+    "standard_status",
+    "unparsed_address",
+    "street_number",
+    "street_name",
+    "unit_number",
+    "postal_code",
+    "list_price",
+    "close_price",
+    "close_date",
+    "lease_amount",
+    "total_actual_rent",
+    "original_entry_timestamp",
+    "status_change_timestamp",
+    "modification_timestamp",
+)
+
+
+def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
+    """One Buy/Sell History row for an earlier listing of the same home."""
+    from mls.services.cross_listings import DUPLICATE_STATUS, _is_rent
+
+    status = (row.get("standard_status") or "").strip()
+    if not status or status == DUPLICATE_STATUS:
+        return None
+    rent = _is_rent(row)
+    closed = status.lower() in {"sold", "closed", "leased", "rented"} or row.get("close_date")
+    if closed:
+        event = "Leased" if rent else "Sold"
+        price = row.get("close_price") or row.get("list_price")
+        end = row.get("close_date")
+    else:
+        event = event_label(status)
+        if rent and event == "For Sale":
+            event = "For Lease"
+        price = (row.get("lease_amount") or row.get("total_actual_rent")) if rent else row.get("list_price")
+        end = None if status.lower() == "active" else (
+            row.get("status_change_timestamp") or row.get("modification_timestamp")
+        )
+    start = row.get("original_entry_timestamp") or row.get("modification_timestamp")
+    if not start and not end:
+        return None
+    return {
+        "date_start": start,
+        "date_end": end,
+        "price": float(price) if price is not None else None,
+        "event": event,
+        "standard_status": status,
+        "listing_id": (row.get("listing_id") or "").strip() or None,
+        "listing_key": row.get("listing_key"),
+    }
+
+
+def address_history(prop_row: dict[str, Any]) -> list[dict[str, Any]]:
+    """Earlier listings of the same home (same street number, street, unit and
+    postal area), e.g. its previous sales under older MLS numbers, like the
+    history HouseSigma shows. Newest first."""
+    from django.core.cache import cache
+
+    from mls.models import Property
+    from mls.services.cross_listings import _area, address_of
+
+    addr = address_of(prop_row)
+    area = _area(prop_row)
+    if not addr or not addr.number or not addr.street or not area:
+        return []
+
+    cache_key = f"address-history:v1:{area}:{addr.number}:{addr.street}:{addr.unit}"
+    cached = cache.get(cache_key)
+    if cached is None:
+        # Narrow in SQL (postal area + street word), then match exactly in Python.
+        street_word = addr.street.split()[0]
+        candidates = (
+            Property.objects.filter(
+                postal_code__startswith=area,
+                unparsed_address__icontains=street_word,
+            )
+            .values(*_ADDRESS_FIELDS)[:500]
+        )
+        cached = []
+        for row in candidates:
+            other = address_of(row)
+            if (
+                other
+                and other.number == addr.number
+                and other.street == addr.street
+                and other.unit == addr.unit
+            ):
+                cached.append(row)
+        cache.set(cache_key, cached, ADDRESS_HISTORY_CACHE_TTL)
+
+    events = []
+    for row in cached:
+        if row["listing_key"] == prop_row.get("listing_key"):
+            continue  # this listing's own history comes from its snapshots
+        event = _past_listing_event(row)
+        if event:
+            events.append(event)
+    events.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
+    return events[:ADDRESS_HISTORY_LIMIT]
+
+
 def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, Any]:
     from mls.models import Property, PropertySnapshot
 
     key = (listing_key or "").strip()
-    prop = (
-        Property.objects.filter(listing_key=key).only("listing_id", "listing_key").first()
+    prop_row = (
+        Property.objects.filter(listing_key=key).values(*_ADDRESS_FIELDS).first()
         if key
         else None
     )
-    mls_id = (getattr(prop, "listing_id", None) or "").strip() or None
+    mls_id = ((prop_row or {}).get("listing_id") or "").strip() or None
 
     qs = list(
         PropertySnapshot.objects.filter(listing_key=key)
@@ -128,8 +238,22 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         listing_id=mls_id,
         listing_key=key or None,
     )
+    for row in history:
+        row["source"] = "this_listing"
+
+    past = []
+    if prop_row:
+        try:
+            past = address_history(prop_row)
+        except Exception:
+            past = []
+    for row in past:
+        row["source"] = "address"
+
+    combined = history + past
+    combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return {
         "listing_key": key,
         "listing_id": mls_id,
-        "history": history,
+        "history": combined,
     }

@@ -4072,6 +4072,12 @@ class PropertySnapshotsAPIView(APIView):
             is_vow_restricted_property(prop) or history_looks_sold
         ):
             payload = redact_sold_history_payload(payload)
+        elif not viewer_can_view_sold(request.user):
+            # Earlier sales of the same home (address history) are sold data:
+            # their prices need a signed-in viewer, like any sold listing.
+            for row in payload["history"]:
+                if row.get("event") in {"Sold", "Leased"}:
+                    row["price"] = None
         return Response(payload)
 
 
