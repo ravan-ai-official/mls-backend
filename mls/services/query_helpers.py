@@ -676,6 +676,63 @@ def _apply_common_filters(
     return qs
 
 
+# Basement kinds a buyer can pick, several at once (OR). "apartment" and
+# "walkout" are separate: a walk-out basement is not a rental suite.
+BASEMENT_KINDS = ("yes", "finished", "unfinished", "apartment", "walkout", "none")
+BASEMENT_APARTMENT_Q = (
+    Q(basement__icontains="apartment")
+    | Q(basement__icontains="separate entrance")
+    | Q(basement__icontains="in-law")
+    | Q(basement__icontains="in law")
+)
+BASEMENT_WALKOUT_Q = (
+    Q(basement__icontains="walk-out")
+    | Q(basement__icontains="walkout")
+    | Q(basement__icontains="walk out")
+)
+
+
+def basement_kind_q(kind: str) -> Q | None:
+    """One basement kind as a filter on a `basement` text column; None if unknown."""
+    kind = (kind or "").strip().lower()
+    if kind == "yes":
+        return ~Q(basement__isnull=True) & ~Q(basement="") & ~Q(basement__icontains="none")
+    if kind == "finished":
+        return Q(basement__icontains="finished") & ~Q(basement__icontains="unfinished")
+    if kind == "unfinished":
+        return Q(basement__icontains="unfinished")
+    if kind == "apartment":
+        return BASEMENT_APARTMENT_Q
+    if kind == "walkout":
+        return BASEMENT_WALKOUT_Q
+    if kind == "none":
+        return Q(basement__isnull=True) | Q(basement="") | Q(basement__icontains="none")
+    return None
+
+
+def split_basement_kinds(values) -> list[str]:
+    """`"finished,walkout"`, a list, or repeated values -> known kinds, de-duplicated."""
+    if values is None:
+        return []
+    items = [values] if isinstance(values, str) else list(values)
+    out: list[str] = []
+    for raw in items:
+        for part in str(raw or "").split(","):
+            kind = part.strip().lower()
+            if kind in BASEMENT_KINDS and kind not in out:
+                out.append(kind)
+    return out
+
+
+def basements_q(values) -> Q | None:
+    """Any of the picked kinds (OR); None when nothing valid was picked."""
+    combined = None
+    for kind in split_basement_kinds(values):
+        q = basement_kind_q(kind)
+        combined = q if combined is None else combined | q
+    return combined
+
+
 def apply_structure_filters(qs, params):
     """
     Garages, floors (stories), basement and year-built — shared by
@@ -697,28 +754,11 @@ def apply_structure_filters(qs, params):
     except (TypeError, ValueError):
         pass
 
-    basement = (params.get("basement") or "").strip().lower()
-    if basement == "yes":
-        qs = qs.exclude(Q(basement__isnull=True) | Q(basement="")).exclude(
-            basement__icontains="none"
-        )
-    elif basement == "finished":
-        qs = qs.filter(basement__icontains="finished").exclude(
-            basement__icontains="unfinished"
-        )
-    elif basement == "unfinished":
-        qs = qs.filter(basement__icontains="unfinished")
-    elif basement == "apartment":
-        qs = qs.filter(
-            Q(basement__icontains="apartment")
-            | Q(basement__icontains="separate entrance")
-            | Q(basement__icontains="walk-out")
-            | Q(basement__icontains="walkout")
-        )
-    elif basement == "none":
-        qs = qs.filter(
-            Q(basement__isnull=True) | Q(basement="") | Q(basement__icontains="none")
-        )
+    getlist = getattr(params, "getlist", None)
+    raw = getlist("basement") if callable(getlist) else params.get("basement")
+    basement = basements_q(raw)
+    if basement is not None:
+        qs = qs.filter(basement)
     return qs
 
 

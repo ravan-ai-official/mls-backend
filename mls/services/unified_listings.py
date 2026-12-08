@@ -16,7 +16,7 @@ from django.db.models import Count, F, Max, Min, Q
 from django.db.models.functions import ExtractYear
 
 from mls.models import Content, ListingSubmission, ListingSubmissionMedia, PreComProperty
-from mls.services.query_helpers import keyword_terms
+from mls.services.query_helpers import BASEMENT_APARTMENT_Q, BASEMENT_WALKOUT_Q, keyword_terms
 from mls.serializers_precon import _featured_image_url
 
 
@@ -111,6 +111,10 @@ def _basement_q(raw: str) -> Q:
             combined |= Q(basement__icontains="unfinished")
         elif item in {"none", "no"}:
             combined |= Q(basement="") | Q(basement__iexact="none") | Q(basement__icontains="no basement")
+        elif item == "apartment":
+            combined |= BASEMENT_APARTMENT_Q
+        elif item in {"walkout", "walk-out"}:
+            combined |= BASEMENT_WALKOUT_Q
         else:
             combined |= Q(basement__icontains=item)
     return combined

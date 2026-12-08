@@ -406,6 +406,7 @@ _BASEMENT_OPTIONS = [
     {"value": "yes", "label": "Has basement"},
     {"value": "finished", "label": "Finished"},
     {"value": "unfinished", "label": "Unfinished"},
+    {"value": "walkout", "label": "Walk-out"},
     {"value": "none", "label": "No basement"},
 ]
 
@@ -1194,7 +1195,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                         },
                         {
                             "id": "basement",
-                            "type": "select",
+                            "type": "multi_select",
                             "param": "basement",
                             "label": "Basement",
                             "options": _BASEMENT_OPTIONS,
@@ -1235,7 +1236,7 @@ def get_search_filters_schema() -> dict[str, Any]:
             "occupancy_year_max": "year (precon, assignment)",
             "has_parking": "1 = parking included (assignment)",
             "has_locker": "1 = locker included (assignment)",
-            "basement": "yes|finished|unfinished|none (precon)",
+            "basement": "CSV, any of: yes|finished|unfinished|apartment|walkout|none (MLS and precon)",
             "precon_property": "PreComProperty id (assignment)",
             "exclude_stage": "CSV of sales_stage to drop (precon; default sold_out)",
             "price_min": "number",

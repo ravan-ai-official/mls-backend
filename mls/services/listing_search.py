@@ -33,6 +33,7 @@ from django.utils.dateparse import parse_date
 from mls.models import Property
 from mls.services.listing_classify import FLOOR_BUCKETS, HOME_TYPES, NON_HOME_TYPES, STOREY_LABELS
 from mls.services.query_helpers import (
+    basements_q,
     HOME_TYPE_Q,
     _apply_common_filters,
     _apply_open_house_event_filters,
@@ -117,7 +118,7 @@ _OWN_PARAMS = frozenset(p for key in _OWN_GROUPS for p in FILTER_GROUPS[key].par
 SCOPED_GROUPS = tuple(key for key, group in FILTER_GROUPS.items() if group.applies_to)
 
 UNIT_FLOOR_OPTIONS = tuple(key for key, _, _ in FLOOR_BUCKETS) + ("ph",)
-BASEMENT_OPTIONS = ("finished", "unfinished", "apartment", "none")
+BASEMENT_OPTIONS = ("finished", "unfinished", "apartment", "walkout", "none")
 GARAGE_OPTIONS = (1, 2, 3)
 BED_OPTIONS = (1, 2, 3, 4, 5)
 BATH_OPTIONS = (1, 2, 3, 4)
@@ -349,24 +350,9 @@ def unit_floor_q(values) -> Q | None:
     return q or None
 
 
-def basement_q(value: str) -> Q | None:
-    value = (value or "").strip().lower()
-    if value == "yes":
-        return ~Q(basement__isnull=True) & ~Q(basement="") & ~Q(basement__icontains="none")
-    if value == "finished":
-        return Q(basement__icontains="finished") & ~Q(basement__icontains="unfinished")
-    if value == "unfinished":
-        return Q(basement__icontains="unfinished")
-    if value == "apartment":
-        return (
-            Q(basement__icontains="apartment")
-            | Q(basement__icontains="separate entrance")
-            | Q(basement__icontains="walk-out")
-            | Q(basement__icontains="walkout")
-        )
-    if value == "none":
-        return Q(basement__isnull=True) | Q(basement="") | Q(basement__icontains="none")
-    return None
+def basement_q(values) -> Q | None:
+    """Picked basement kinds (CSV, list or one value), OR'd together."""
+    return basements_q(values)
 
 
 LOCKER_Q = ~Q(locker__isnull=True) & ~Q(locker="") & ~Q(locker__iexact="none") & ~Q(locker__iexact="no")
@@ -471,7 +457,7 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
     # Home-type-specific filters (rules 2-4).
     scoped_filters: dict[str, Q | None] = {
         "storeys": storeys_q(p),
-        "basement": basement_q(p.get("basement")),
+        "basement": basement_q(p.values_csv("basement")),
         "unit_floor": unit_floor_q(p.values_csv("unit_floor")),
         "locker": LOCKER_Q if str(p.get("has_locker") or "").lower() in {"1", "true", "yes"} else None,
         "units": units_q(p.values_csv("units")),
