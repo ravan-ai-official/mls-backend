@@ -5,6 +5,7 @@ import requests
 
 DDF_PROPERTIES_URL = "https://ddfapi.realtor.ca/odata/v1/Property"
 DDF_OPEN_HOUSES_URL = "https://ddfapi.realtor.ca/odata/v1/OpenHouse"
+DDF_MEMBERS_URL = "https://ddfapi.realtor.ca/odata/v1/Member"
 
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_REQUEST_ATTEMPTS = 5
@@ -577,3 +578,26 @@ def fetch_open_houses_by_listing_keys(
         total_pages,
         completed_batches,
     )
+
+def fetch_members_by_keys(headers, member_keys, progress_callback=None):
+    """
+    DDF Member records (agents) for specific MemberKey values, 20 per request.
+
+    Returns raw dicts; only the key, name and office fields are requested.
+    """
+    cleaned = [str(key).strip() for key in member_keys if key is not None and str(key).strip()]
+    members = []
+    for index in range(0, len(cleaned), 20):
+        chunk = cleaned[index:index + 20]
+        quoted = ", ".join("'" + key.replace("'", "''") + "'" for key in chunk)
+        response = get_page_with_retries(
+            DDF_MEMBERS_URL,
+            headers=headers,
+            params={
+                "$filter": f"MemberKey in ({quoted})",
+                "$top": len(chunk),
+            },
+            progress_callback=progress_callback,
+        )
+        members.extend(response.json().get("value", []) or [])
+    return members

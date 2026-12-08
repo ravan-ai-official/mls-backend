@@ -343,6 +343,8 @@ class HomepageRailPin(models.Model):
     class Rail(models.TextChoices):
         SOLD_BELOW = "sold-below", "Sold below last purchase"
         PROFITABLE = "profitable", "Profitable investments"
+        # MLS listings pinned to lead the Sponsored listings rail and page.
+        SPONSORED = "sponsored", "Sponsored listings"
 
     rail = models.CharField(max_length=24, choices=Rail.choices, db_index=True)
     listing_key = models.CharField(max_length=64)
@@ -359,6 +361,52 @@ class HomepageRailPin(models.Model):
 
     def __str__(self) -> str:
         return f"{self.rail}: {self.snapshot.get('address') or self.listing_key}"
+
+
+class SponsoredListingsConfig(models.Model):
+    """Which MLS listings count as "Sponsored" (one row, edited in the Studio).
+
+    A listing is sponsored when it matches ANY of the brokerages, agents or
+    MLS numbers below; the result is then narrowed by transaction and city,
+    and the excluded MLS numbers are removed. Pinned listings
+    (HomepageRailPin, rail "sponsored") always lead. With no brokerages,
+    agents or MLS numbers, only pins (and, if enabled, the team's own
+    brokerage listings) are shown.
+    """
+
+    class Transaction(models.TextChoices):
+        SALE = "sale", "For sale"
+        RENT = "rent", "For rent"
+        ANY = "any", "Sale and rent"
+
+    class Sort(models.TextChoices):
+        NEWEST = "newest", "Newest first"
+        PRICE_DESC = "price_desc", "Price: high to low"
+        PRICE_ASC = "price_asc", "Price: low to high"
+
+    brokerages = models.JSONField(default=list, blank=True, help_text="Listing brokerage (office) names.")
+    agents = models.JSONField(default=list, blank=True, help_text='[{"key": "<ListAgentKey>", "name": "..."}]')
+    mls_numbers = models.JSONField(default=list, blank=True)
+    excluded_mls_numbers = models.JSONField(default=list, blank=True)
+    cities = models.JSONField(default=list, blank=True, help_text="Optional: only these cities.")
+    transaction = models.CharField(max_length=8, choices=Transaction.choices, default=Transaction.SALE)
+    sort = models.CharField(max_length=12, choices=Sort.choices, default=Sort.NEWEST)
+    include_brokerage_listings = models.BooleanField(
+        default=True, help_text="Also show the team's own listings (Studio → Brokerage listings)."
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "sponsored listings settings"
+        verbose_name_plural = "sponsored listings settings"
+
+    def __str__(self) -> str:
+        return "Sponsored listings"
+
+    @classmethod
+    def load(cls) -> "SponsoredListingsConfig":
+        config, _ = cls.objects.get_or_create(pk=1)
+        return config
 
 
 class MarketSnapshot(models.Model):

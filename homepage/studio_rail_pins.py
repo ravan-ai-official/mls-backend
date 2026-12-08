@@ -6,6 +6,8 @@ One endpoint, ``/api/mls/studio/rail-pins/<rail>/``, for:
   public rail already orders pinned rows first via ``ordering=featured``).
 * ``sold-below`` / ``profitable`` — HomepageRailPin rows; the feeds in
   ``homepage.services.feeds`` put these ahead of the computed ranking.
+* ``sponsored`` — HomepageRailPin rows for active MLS listings; they lead the
+  Sponsored listings rail and page (``homepage.services.sponsored``).
 
 Every rail answers with the same row shape so the Studio can use one board:
 ``{key, title, subtitle, image, pinned, order}``.
@@ -26,7 +28,7 @@ from homepage.services import feeds
 from mls.models import ListingSubmission
 from vlog.permissions import IsStaffUser
 
-RAILS = ("new-assignments", "sold-below", "profitable")
+RAILS = ("new-assignments", "sold-below", "profitable", "sponsored")
 SUGGESTIONS = 12
 MAX_ORDER = 99
 
@@ -187,6 +189,106 @@ def _assignment_patch(key: str, pinned: bool, order: int | None) -> Response:
     return Response(_assignment_row(_assignment_qs().prefetch_related("media").get(pk=sub.pk)))
 
 
+# ------------------------------------------------------------------ sponsored
+
+
+def _listing_image(prop) -> str | None:
+    media = prop.media.filter(is_preferred=True).first() or prop.media.order_by("order").first()
+    if media is None:
+        return None
+    if media.media_file:
+        try:
+            return media.media_file.url
+        except Exception:  # noqa: BLE001
+            pass
+    return media.media_url or None
+
+
+def _listing_snapshot(prop) -> dict[str, Any]:
+    return {
+        "address": prop.unparsed_address or "",
+        "city": prop.city or "",
+        "mls_number": (prop.listing_id or "").strip() or prop.listing_key,
+        "list_price": float(prop.list_price) if prop.list_price is not None else None,
+        "brokerage": prop.list_office_name or "",
+        "image_url": _listing_image(prop),
+    }
+
+
+def _listing_row(key: str, snap: dict[str, Any], *, pinned: bool, order: int | None, live: bool = True) -> dict[str, Any]:
+    parts = [
+        _money(snap.get("list_price")) if snap.get("list_price") else "",
+        snap.get("city") or "",
+        snap.get("brokerage") or "",
+        f"MLS® {snap.get('mls_number') or key}",
+        "" if live else "No longer active",
+    ]
+    return {
+        "key": key,
+        "title": snap.get("address") or key,
+        "subtitle": " · ".join(p for p in parts if p),
+        "image": snap.get("image_url") or None,
+        "pinned": pinned,
+        "order": order,
+    }
+
+
+def _sponsored_list(query: str) -> dict[str, Any]:
+    from homepage.models import SponsoredListingsConfig
+    from homepage.services import sponsored
+
+    pins = list(
+        HomepageRailPin.objects.filter(rail="sponsored").order_by(F("order").asc(nulls_last=True), "-created_at")
+    )
+    pinned_keys = {pin.listing_key for pin in pins}
+    live_keys = set(
+        sponsored.active_listings().filter(listing_key__in=pinned_keys).values_list("listing_key", flat=True)
+    )
+    if query:
+        candidates = sponsored.active_listings().filter(
+            Q(unparsed_address__icontains=query)
+            | Q(city__icontains=query)
+            | Q(listing_id__iexact=query)
+            | Q(listing_key__iexact=query)
+            | Q(list_office_name__icontains=query)
+        )[:20]
+    else:
+        config = SponsoredListingsConfig.load()
+        candidates = (
+            sponsored.matching_queryset(config).order_by(*sponsored.order_for(config.sort))[:SUGGESTIONS]
+        )
+    return {
+        "pins": [
+            _listing_row(pin.listing_key, pin.snapshot or {}, pinned=True, order=pin.order, live=pin.listing_key in live_keys)
+            for pin in pins
+        ],
+        "results": [
+            _listing_row(prop.listing_key, _listing_snapshot(prop), pinned=prop.listing_key in pinned_keys, order=None)
+            for prop in candidates
+        ],
+    }
+
+
+def _sponsored_patch(key: str, pinned: bool, order: int | None) -> Response:
+    from homepage.services import sponsored
+
+    if not pinned:
+        HomepageRailPin.objects.filter(rail="sponsored", listing_key=key).delete()
+        return Response({"key": key, "pinned": False, "order": None})
+    pin = HomepageRailPin.objects.filter(rail="sponsored", listing_key=key).first()
+    if pin is None:
+        prop = sponsored.active_listings().filter(listing_key=key).first()
+        if prop is None:
+            return Response(
+                {"detail": "That listing isn't active any more. Search again and pick another."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        pin = HomepageRailPin(rail="sponsored", listing_key=key, snapshot=_listing_snapshot(prop))
+    pin.order = order
+    pin.save()
+    return Response(_listing_row(key, pin.snapshot or {}, pinned=True, order=pin.order))
+
+
 # ---------------------------------------------------------------------- view
 
 
@@ -201,6 +303,8 @@ class StudioRailPinsAPIView(APIView):
         query = (request.query_params.get("q") or "").strip()[:120]
         if rail == "new-assignments":
             return Response(_assignment_list(query))
+        if rail == "sponsored":
+            return Response(_sponsored_list(query))
         return Response(_sale_list(rail, query))
 
     def patch(self, request, rail: str):
@@ -222,4 +326,6 @@ class StudioRailPinsAPIView(APIView):
             )
         if rail == "new-assignments":
             return _assignment_patch(key.strip(), pinned, order)
+        if rail == "sponsored":
+            return _sponsored_patch(key.strip(), pinned, order)
         return _sale_patch(rail, key.strip(), pinned, order)

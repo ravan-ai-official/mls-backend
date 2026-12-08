@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import integration_views, site_views, studio_editorial, views
+from . import integration_views, site_views, sponsored_views, studio_editorial, views
 
 app_name = "homepage"
 
@@ -25,7 +25,15 @@ urlpatterns = [
     path("unsubscribe/", views.UnsubscribeView.as_view(), name="unsubscribe"),
     # Published site documents (admin console). Anonymous read.
     path("content/<str:key>/", site_views.PublicSiteContentView.as_view(), name="site-content"),
+    path("sponsored-listings/", sponsored_views.PublicSponsoredListingsView.as_view(), name="sponsored-listings"),
     # Staff console.
+    path("studio/sponsored/", sponsored_views.StudioSponsoredSettingsView.as_view(), name="studio-sponsored"),
+    path(
+        "studio/sponsored/brokerages/",
+        sponsored_views.StudioSponsoredBrokeragesView.as_view(),
+        name="studio-sponsored-brokerages",
+    ),
+    path("studio/sponsored/agents/", sponsored_views.StudioSponsoredAgentsView.as_view(), name="studio-sponsored-agents"),
     path("studio/content/<str:key>/", site_views.StudioSiteContentView.as_view(), name="studio-site-content"),
     path("studio/content/<str:key>/publish/", site_views.StudioSitePublishView.as_view(), name="studio-site-publish"),
     path("studio/content/<str:key>/discard/", site_views.StudioSiteDiscardView.as_view(), name="studio-site-discard"),

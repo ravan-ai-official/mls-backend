@@ -1084,6 +1084,24 @@ class PropertySoldProxy(models.Model):
         return f"SoldProxy<{self.listing_key}>"
 
 
+class DdfMember(models.Model):
+    """A REALTOR® from the DDF Member resource, cached so listings' agent keys
+    (Property.list_agent_key) can be searched and shown by name."""
+
+    member_key = models.CharField(max_length=64, unique=True)
+    full_name = models.CharField(max_length=200, blank=True, db_index=True)
+    office_key = models.CharField(max_length=64, blank=True)
+    # True when DDF had no record for the key, so it isn't asked again.
+    missing = models.BooleanField(default=False)
+    fetched_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "DDF agent"
+
+    def __str__(self) -> str:
+        return self.full_name or self.member_key
+
+
 class Agent(models.Model):
     """Local agent shown on valuation / contact flows."""
 
