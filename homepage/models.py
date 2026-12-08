@@ -370,8 +370,7 @@ class SponsoredListingsConfig(models.Model):
     MLS numbers below; the result is then narrowed by transaction and city,
     and the excluded MLS numbers are removed. Pinned listings
     (HomepageRailPin, rail "sponsored") always lead. With no brokerages,
-    agents or MLS numbers, only pins (and, if enabled, the team's own
-    brokerage listings) are shown.
+    agents or MLS numbers, only pins are shown.
     """
 
     class Transaction(models.TextChoices):
@@ -391,9 +390,6 @@ class SponsoredListingsConfig(models.Model):
     cities = models.JSONField(default=list, blank=True, help_text="Optional: only these cities.")
     transaction = models.CharField(max_length=8, choices=Transaction.choices, default=Transaction.SALE)
     sort = models.CharField(max_length=12, choices=Sort.choices, default=Sort.NEWEST)
-    include_brokerage_listings = models.BooleanField(
-        default=True, help_text="Also show the team's own listings (Studio → Brokerage listings)."
-    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

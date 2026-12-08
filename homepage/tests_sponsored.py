@@ -91,7 +91,6 @@ class SponsoredRulesTests(TestCase):
         body = response.json()
         self.assertEqual((body["count"], len(body["results"])), (2, 1))
         self.assertEqual(body["results"][0]["badge"], "Sponsored")
-        self.assertTrue(body["include_brokerage_listings"])
 
     def test_brokerage_suggestions_count_active_listings(self):
         rows = sponsored.brokerage_suggestions("homeatlas")
@@ -124,7 +123,6 @@ class SponsoredStudioTests(TestCase):
                 "mls_numbers": "w1234567, W7654321\nw1234567",
                 "transaction": "any",
                 "sort": "price_desc",
-                "include_brokerage_listings": False,
             },
             format="json",
         )
@@ -132,7 +130,6 @@ class SponsoredStudioTests(TestCase):
         body = response.json()
         self.assertEqual(body["settings"]["brokerages"], ["HomeAtlas Realty"])
         self.assertEqual(body["settings"]["mls_numbers"], ["W1234567", "W7654321"])
-        self.assertFalse(body["settings"]["include_brokerage_listings"])
         self.assertEqual(body["preview"]["count"], 2)
 
     def test_put_rejects_bad_values(self):
@@ -141,7 +138,7 @@ class SponsoredStudioTests(TestCase):
             {"mls_numbers": ["<script>"]},
             {"agents": [{"name": "no key"}]},
             {"brokerages": "not a list"},
-            {"include_brokerage_listings": "yes"},
+            {"sort": "random"},
         ):
             self.assertEqual(self.client.put("/api/home/studio/sponsored/", payload, format="json").status_code, 400, payload)
 

@@ -40,7 +40,6 @@ def config_payload(config: SponsoredListingsConfig) -> dict:
         "cities": config.cities or [],
         "transaction": config.transaction,
         "sort": config.sort,
-        "include_brokerage_listings": config.include_brokerage_listings,
         "updated_at": config.updated_at.isoformat() if config.updated_at else None,
     }
 
@@ -67,7 +66,6 @@ class PublicSponsoredListingsView(APIView):
             "page": page,
             "page_size": page_size,
             "pinned_count": pinned_count,
-            "include_brokerage_listings": config.include_brokerage_listings,
             "results": _cards(rows, request, pinned_ids),
         }
         cache.set(key, payload, CACHE_SECONDS)
@@ -123,10 +121,6 @@ class StudioSponsoredSettingsView(APIView):
             if data["sort"] not in SponsoredListingsConfig.Sort.values:
                 return Response({"detail": "Choose a sort order."}, status=status.HTTP_400_BAD_REQUEST)
             config.sort = data["sort"]
-        if "include_brokerage_listings" in data:
-            if not isinstance(data["include_brokerage_listings"], bool):
-                return Response({"detail": "include_brokerage_listings must be true or false."}, status=400)
-            config.include_brokerage_listings = data["include_brokerage_listings"]
         config.save()
         return self._response(request, config)
 
