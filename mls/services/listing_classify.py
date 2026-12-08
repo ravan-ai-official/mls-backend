@@ -349,4 +349,16 @@ def classify_property(prop) -> list[str]:
         if getattr(prop, name, None) != value:
             setattr(prop, name, value)
             changed.append(name)
+    # AMPRE gives a lease's monthly rent as ListPrice only. Rentals are found
+    # by their rent everywhere (comparables, rails, valuation excludes them),
+    # so a rental without one was treated as a home for sale at $2,700.
+    if (
+        getattr(prop, "txn_type", None) == RENT
+        and getattr(prop, "lease_amount", None) is None
+        and getattr(prop, "total_actual_rent", None) is None
+        and getattr(prop, "list_price", None) is not None
+        and hasattr(prop, "lease_amount")
+    ):
+        prop.lease_amount = prop.list_price
+        changed.append("lease_amount")
     return changed

@@ -198,12 +198,31 @@ def city_match_q(city: str) -> Q:
     # "Toronto W05", "London East". Those belong to the city too; without them
     # "Toronto" counted barely half its listings. The prefix test can use the
     # city index; the regex then keeps "Richmond Hill" out of "Richmond".
+    # "Clarington (Courtice)" is a city and its community. DDF writes it that
+    # way; AMPRE writes city "Clarington" with CityRegion "Courtice". Match both.
+    qualified = re.match(r"^(.+?)\s*\((.+)\)$", city)
+    if qualified:
+        base, community = qualified.group(1).strip(), qualified.group(2).strip()
+        return Q(city__iexact=city) | (_base_city_q(base) & Q(city_region__iexact=community))
+    q = _base_city_q(city) | Q(city__istartswith=f"{city} (")
+    if city and not _is_city_name(city):
+        # A community on its own ("Courtice"): its listings under either spelling.
+        q |= Q(city__iendswith=f"({city})") | Q(city_region__iexact=city)
+    return q
+
+
+def _is_city_name(name: str) -> bool:
+    """True when listings use this name as their city ("Toronto"), so it is
+    not read as a community (CityRegion) of some other city."""
+    from mls.models import Property
+
+    return Property.objects.filter(Q(city__iexact=name) | Q(city__istartswith=f"{name} (")).exists()
+
+
+def _base_city_q(city: str) -> Q:
+    """The city itself and its TRREB district spellings ("Toronto C01")."""
     district = rf"^{re.escape(city)} ({_district_pattern(city)})( \(.*\))?$"
-    return (
-        Q(city__iexact=city)
-        | Q(city__istartswith=f"{city} (")
-        | (Q(city__istartswith=f"{city} ") & Q(city__iregex=district))
-    )
+    return Q(city__iexact=city) | (Q(city__istartswith=f"{city} ") & Q(city__iregex=district))
 
 
 # District codes TRREB appends to a city name: "Toronto C01", "Toronto W05".

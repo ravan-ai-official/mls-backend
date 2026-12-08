@@ -517,3 +517,117 @@ class HistoryConsistencyTests(TestCase):
         self.assertEqual(active["event"], "For Sale")
         self.assertIsNotNone(active["date_end"])  # closed by the sale, not left open
         self.assertLessEqual(active["date_start"], sold["date_start"])
+
+
+class BoardCopiesTests(TestCase):
+    """317 Rexford Dr, Hamilton: listed on Cornerstone (40864700) and TRREB
+    (X13794616) at once. TRREB: sold 2026-12-03. HouseSigma shows one row,
+    40864700 Sold. We showed 40864700 Terminated and X13794616 For Sale."""
+
+    NOW = datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        from mls.models import PropertySnapshot
+
+        cache.clear()
+        no_ampre = patch("mls.services.ampre_client.fetch_property_page", return_value=[])
+        no_ampre.start()
+        self.addCleanup(no_ampre.stop)
+        home = dict(street_number="317", street_name="Rexford Drive", postal_code="L8W 1W2",
+                    unparsed_address="317 Rexford Drive, Hamilton, ON L8W 1W2")
+        _ddf_listing(listing_key="30299186", listing_id="40864700", standard_status="Expired",
+                     list_price=Decimal("699000"),
+                     original_entry_timestamp=datetime(2026, 9, 18, 16, 59, tzinfo=ZoneInfo("UTC")),
+                     status_change_timestamp=datetime(2026, 11, 21, 17, tzinfo=ZoneInfo("UTC")), **home)
+        PropertySnapshot.objects.create(
+            listing_key="30299186", list_price=Decimal("699000"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 9, 18, 16, 59, tzinfo=ZoneInfo("UTC")),
+        )
+        _ddf_listing(listing_key="30290664", listing_id="X13794616", standard_status="Closed",
+                     list_price=Decimal("699000"), close_price=Decimal("665000"), close_date=date(2026, 12, 3),
+                     original_entry_timestamp=datetime(2026, 9, 16, 16, tzinfo=ZoneInfo("UTC")), **home)
+
+    def history(self, key):
+        from mls.services.listing_history import build_listing_history
+
+        with patch("django.utils.timezone.now", return_value=self.NOW):
+            return build_listing_history(key)["history"]
+
+    def test_the_other_boards_copy_shows_the_trreb_sale(self):
+        rows = self.history("30299186")
+        self.assertEqual({r["listing_id"] for r in rows}, {"40864700"})
+        final = rows[0]
+        self.assertEqual((final["event"], final["price"], final["date_end"]), ("Sold", 665000.0, date(2026, 12, 3)))
+        self.assertNotIn("Terminated", [r["event"] for r in rows])
+        self.assertNotIn("Expired", [r["event"] for r in rows])
+
+    def test_the_trreb_copy_hides_the_other_boards_copy(self):
+        rows = self.history("30290664")
+        self.assertEqual({r["listing_id"] for r in rows}, {"X13794616"})
+        self.assertEqual(rows[0]["event"], "Sold")
+
+    def test_a_real_earlier_listing_of_the_home_still_shows(self):
+        _ddf_listing(listing_key="9", listing_id="X12000000", standard_status="Expired",
+                     list_price=Decimal("759000"),
+                     original_entry_timestamp=datetime(2026, 2, 1, tzinfo=ZoneInfo("UTC")),
+                     status_change_timestamp=datetime(2026, 5, 1, tzinfo=ZoneInfo("UTC")),
+                     street_number="317", street_name="Rexford Drive", postal_code="L8W 1W2",
+                     unparsed_address="317 Rexford Drive, Hamilton, ON L8W 1W2")
+        rows = self.history("30299186")
+        self.assertIn("X12000000", {r["listing_id"] for r in rows})
+
+
+class FinalStatusTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        no_ampre = patch("mls.services.ampre_client.fetch_property_page", return_value=[])
+        no_ampre.start()
+        self.addCleanup(no_ampre.stop)
+
+    def test_a_status_change_without_a_snapshot_still_ends_the_history(self):
+        from mls.models import PropertySnapshot
+        from mls.services.listing_history import build_listing_history
+
+        ended = datetime(2026, 11, 27, 17, tzinfo=ZoneInfo("UTC"))
+        _ddf_listing(listing_key="7", listing_id="40000007", standard_status="Expired",
+                     status_change_timestamp=ended,
+                     original_entry_timestamp=datetime(2026, 9, 1, tzinfo=ZoneInfo("UTC")))
+        PropertySnapshot.objects.create(
+            listing_key="7", list_price=Decimal("329900"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 9, 1, tzinfo=ZoneInfo("UTC")),
+        )
+        expired, active = build_listing_history("7")["history"]
+        self.assertEqual((expired["event"], expired["date_end"]), ("Expired", ended))
+        self.assertEqual(active["date_end"], expired["date_start"])
+
+    def test_a_lease_shows_its_rent_and_never_ends_before_it_starts(self):
+        """W14173120: lease entered 05:27 UTC on its contract day; the contract
+        date (pinned to noon) moved its start after its end."""
+        from mls.models import PropertySnapshot
+        from mls.services.listing_history import _as_dt, build_listing_history
+
+        _ddf_listing(listing_key="30504981", listing_id="W14173120", standard_status="Active", txn_type="rent",
+                     list_price=None, lease_amount=Decimal("3200"),
+                     original_entry_timestamp=datetime(2026, 11, 12, 5, 27, tzinfo=ZoneInfo("UTC")))
+        PropertySnapshot.objects.create(
+            listing_key="30504981", list_price=None, standard_status="Active",
+            source_modification_timestamp=datetime(2026, 11, 12, 5, 27, tzinfo=ZoneInfo("UTC")),
+        )
+        rows = [{"ListingKey": "W14173120", "ListingId": "W14173120", "StandardStatus": "Active",
+                 "ListingContractDate": "2026-11-12", "StreetNumber": "1", "StreetName": "X"}]
+        with patch("mls.services.listing_history.contract_dates", return_value={
+            "W14173120": datetime(2026, 11, 12, 12, tzinfo=TORONTO)}):
+            (row,) = build_listing_history("30504981")["history"]
+        self.assertEqual(row["event"], "For Lease")
+        self.assertEqual(row["price"], 3200.0)
+        self.assertEqual(_as_dt(row["date_start"]), datetime(2026, 11, 12, 5, 27, tzinfo=ZoneInfo("UTC")))
+
+    def test_a_board_deleted_entry_is_not_shown(self):
+        from mls.services.listing_history import _past_listing_event
+
+        self.assertIsNone(_past_listing_event({"standard_status": "Delete", "list_price": 1,
+                                               "original_entry_timestamp": datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC"))}))

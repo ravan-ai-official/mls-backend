@@ -165,8 +165,8 @@ def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
     from mls.services.cross_listings import DUPLICATE_STATUS
 
     status = (row.get("standard_status") or "").strip()
-    if not status or status == DUPLICATE_STATUS:
-        return None
+    if not status or status == DUPLICATE_STATUS or status.lower() in {"delete", "deleted"}:
+        return None  # a copy we hid, or an entry the board deleted
     rent = _is_rental(row)
     closed = status.lower() in {"sold", "closed", "leased", "rented"} or row.get("close_date")
     if closed:
@@ -194,6 +194,8 @@ def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
         "standard_status": status,
         "listing_id": (row.get("listing_id") or "").strip() or None,
         "listing_key": row.get("listing_key"),
+        "_list_price": float(row["list_price"]) if row.get("list_price") is not None else None,
+        "_rent": rent,
     }
 
 
@@ -406,7 +408,10 @@ def start_at_contract_date(rows: list[dict[str, Any]], contracts: dict[str, Any]
         ):
             first[key] = row
     for key, row in first.items():
-        row["date_start"] = contracts[key]
+        # Earlier only: the contract date is pinned to noon, and a listing
+        # entered that morning already started.
+        if contracts[key] < _as_dt(row["date_start"]):
+            row["date_start"] = contracts[key]
 
 
 def _as_dt(value: Any):
@@ -452,6 +457,77 @@ def end_at_relist(rows: list[dict[str, Any]]) -> None:
             row["event"] = "Terminated"
 
 
+# Two boards' copies of one listing start within this many days of each other
+# and ask within this share of the same price.
+TWIN_START_DAYS = 10
+TWIN_PRICE_SHARE = 0.05
+
+
+def _family(listing_id: Any) -> str:
+    mls = str(listing_id or "").strip()
+    return "trreb" if mls[:1].isalpha() else "other"
+
+
+def _same_listing(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """One home listed on TRREB and on another board at the same time (each
+    board gives it its own MLS number): same sale/lease, start within
+    TWIN_START_DAYS, asking price within TWIN_PRICE_SHARE."""
+    if _family(a.get("listing_id")) == _family(b.get("listing_id")):
+        return False
+    if bool(a.get("_rent")) != bool(b.get("_rent")):
+        return False
+    sa, sb = _as_dt(a.get("date_start")), _as_dt(b.get("date_start"))
+    if not sa or not sb or abs(sa - sb).days > TWIN_START_DAYS:
+        return False
+    pa, pb = a.get("_list_price"), b.get("_list_price")
+    if pa and pb:
+        return abs(pa - pb) <= TWIN_PRICE_SHARE * max(pa, pb)
+    return abs(sa - sb).days <= 3
+
+
+def merge_board_twins(own: list[dict[str, Any]], past: list[dict[str, Any]], prop_row: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Show a home listed on two boards at once as one listing, as HouseSigma
+    does. For a listing from another board (only on DDF, where "Expired" is our
+    guess), its TRREB copy's outcome is the real one: a TRREB sale is this
+    listing's sale. Returns the address rows that remain."""
+    if not own or not prop_row:
+        return past
+    own_first = min(own, key=lambda r: str(r.get("date_start") or ""))
+    me = {
+        "listing_id": prop_row.get("listing_id"),
+        "date_start": own_first.get("date_start"),
+        "_list_price": float(prop_row["list_price"]) if prop_row.get("list_price") is not None else own_first.get("price"),
+        "_rent": _is_rental(prop_row),
+    }
+    remaining = []
+    for row in past:
+        if not _same_listing(me, row):
+            remaining.append(row)
+            continue
+        if _family(me["listing_id"]) == "other" and row.get("event") not in ON_MARKET_EVENTS:
+            final = own[0]
+            outcome = {
+                **row,
+                "listing_id": prop_row.get("listing_id"),
+                "listing_key": prop_row.get("listing_key"),
+                "source": "this_listing",
+            }
+            if final.get("event") in ON_MARKET_EVENTS:
+                own.insert(0, outcome)
+            else:
+                own[0] = {**outcome, "date_start": final.get("date_start")}
+            order_own_rows(own, rental=me["_rent"], prop_row=None)
+    # Two earlier listings that are copies of each other: keep the TRREB one.
+    kept = []
+    for row in remaining:
+        if _family(row.get("listing_id")) == "other" and any(
+            _same_listing(row, other) for other in remaining if other is not row
+        ):
+            continue
+        kept.append(row)
+    return kept
+
+
 def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, Any]:
     from mls.models import Property, PropertySnapshot
 
@@ -481,16 +557,32 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
     # Sold rows loaded from AMPRE (and other rows the sync never changed)
     # have no snapshots. Use the listing itself, so a sold home still shows
     # its sale, and add the sale when the snapshots stop before it.
+    # The listing's current status ends its history even when no snapshot
+    # recorded the change (sold rows loaded from AMPRE, a listing the nightly
+    # check retired, ...).
     own_event = _past_listing_event(prop_row) if prop_row else None
+    if own_event:
+        own_event.pop("_list_price", None)
+        own_event.pop("_rent", None)
     if own_event and (
         not history
         or (
-            own_event["event"] in SOLD_EVENTS
-            and not any(row["event"] in SOLD_EVENTS for row in history)
+            own_event["event"] not in ON_MARKET_EVENTS
+            and history[0]["event"] != own_event["event"]
+            and not (
+                own_event["event"] in SOLD_EVENTS
+                and any(row["event"] in SOLD_EVENTS for row in history)
+            )
         )
     ):
         history.insert(0, own_event)
-    order_own_rows(history, rental=_is_rental(prop_row), prop_row=prop_row)
+    rental = _is_rental(prop_row)
+    order_own_rows(history, rental=rental, prop_row=prop_row)
+    if rental:
+        rent = (prop_row or {}).get("lease_amount") or (prop_row or {}).get("total_actual_rent")
+        for row in history:
+            if row.get("price") is None and rent is not None:
+                row["price"] = float(rent)
     for row in history:
         row["source"] = "this_listing"
 
@@ -503,10 +595,14 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
     for row in past:
         row["source"] = "address"
 
+    past = merge_board_twins(history, past, prop_row)
     combined = history + past
     start_at_contract_date(combined, contract_dates(prop_row))
     end_at_relist(combined)
     no_future_dates(combined)
+    for row in combined:
+        row.pop("_list_price", None)
+        row.pop("_rent", None)
     combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return {
         "listing_key": key,
