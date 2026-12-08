@@ -62,25 +62,34 @@ class AssignmentFormRulesTests(TestCase):
         self.assertTrue(serializer.is_valid(), serializer.errors)
         self.assertEqual(serializer.validated_data["incentives"], ["Free upgrades", "Capped levies"])
 
-    def test_every_field_is_required(self):
-        serializer = ListingSubmissionSerializer(
-            data=full_payload(garage="", signing_amount=None, lot_size="", storeys=None)
-        )
+    def test_core_fields_are_required(self):
+        serializer = ListingSubmissionSerializer(data=full_payload(signing_amount=None, storeys=None))
         self.assertFalse(serializer.is_valid())
-        for field in ("garage", "signing_amount", "lot_size", "storeys"):
+        for field in ("signing_amount", "storeys"):
             self.assertIn(field, serializer.errors)
 
-    def test_condo_needs_floor_and_unit_not_storeys_or_lot(self):
+    def test_optional_fields_can_be_left_out(self):
+        # Unit, parking, garage, assignment fee and maintenance fee are optional;
+        # lot size is no longer asked.
         serializer = ListingSubmissionSerializer(
-            data=full_payload(property_type="Condo apartment", storeys=None, lot_size="")
+            data=full_payload(
+                address_line_2="", parking="", garage="", assignment_fee=None,
+                maintenance_fees=None, lot_size="", locker="",
+            )
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_condo_needs_floor_and_locker_not_storeys(self):
+        serializer = ListingSubmissionSerializer(
+            data=full_payload(property_type="Condo apartment", storeys=None, lot_size="", locker="")
         )
         self.assertFalse(serializer.is_valid())
         self.assertIn("floors", serializer.errors)
-        self.assertIn("address_line_2", serializer.errors)
+        self.assertIn("locker", serializer.errors)
         self.assertNotIn("storeys", serializer.errors)
-        self.assertNotIn("lot_size", serializer.errors)
+        self.assertNotIn("address_line_2", serializer.errors)
         ok = ListingSubmissionSerializer(
-            data=full_payload(property_type="Condo apartment", storeys=None, lot_size="", floors="12", address_line_2="1204")
+            data=full_payload(property_type="Condo apartment", storeys=None, lot_size="", floors="12", locker="None", garage="")
         )
         self.assertTrue(ok.is_valid(), ok.errors)
 
@@ -178,6 +187,40 @@ class AssignmentPinTests(TestCase):
             assignment_geocode.refresh_assignment_coordinates(sub, ["address_line_1"])
         sub.refresh_from_db()
         self.assertEqual(sub.latitude, Decimal("43.900000"))
+
+    @override_settings(PRECON_AUTO_GEOCODE=True)
+    def test_intersection_tries_each_street(self):
+        sub = approved(address_line_1="Douro St & Manuel St", city="Stratford")
+        replies = {"Douro St & Manuel St": (None, None), "Douro St": (43.37, -80.98)}
+        with mock.patch.object(
+            assignment_geocode, "geocode_address", side_effect=lambda q, **_: replies.get(q, (None, None))
+        ) as lookup:
+            self.assertTrue(assignment_geocode.ensure_assignment_coordinates(sub))
+        self.assertEqual([c.args[0] for c in lookup.call_args_list], ["Douro St & Manuel St", "Douro St"])
+        self.assertEqual(sub.latitude, Decimal("43.370000"))
+
+    @override_settings(PRECON_AUTO_GEOCODE=True)
+    def test_unknown_address_uses_the_project_pin(self):
+        sub = approved()
+        with mock.patch.object(assignment_geocode, "geocode_address", return_value=(None, None)), mock.patch.object(
+            assignment_geocode, "_project_pin", return_value=(43.37, -80.98)
+        ):
+            self.assertTrue(assignment_geocode.ensure_assignment_coordinates(sub))
+        sub.refresh_from_db()
+        self.assertEqual(sub.longitude, Decimal("-80.980000"))
+
+    @override_settings(PRECON_AUTO_GEOCODE=True, RUN_SIDE_WORK_INLINE=True)
+    def test_viewing_an_unpinned_assignment_looks_it_up_once(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        sub = approved()
+        with mock.patch.object(assignment_geocode, "geocode_address", return_value=(43.8, -79.5)) as lookup:
+            self.client.get(f"/api/mls/listing-submissions/public/{sub.pk}/")
+            self.client.get(f"/api/mls/listing-submissions/public/{sub.pk}/")
+        self.assertEqual(lookup.call_count, 1)
+        sub.refresh_from_db()
+        self.assertIsNotNone(sub.latitude)
 
     @override_settings(PRECON_AUTO_GEOCODE=True)
     def test_a_lookup_outside_ontario_is_ignored(self):

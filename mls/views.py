@@ -1009,6 +1009,17 @@ class PublicListingSubmissionDetailAPIView(APIView):
         submission = _public_submissions().filter(pk=pk).first()
         if not submission:
             return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        if (
+            submission.purpose == ListingSubmission.Purpose.ASSIGNMENT
+            and (submission.latitude is None or submission.longitude is None)
+            # One lookup per listing every 6 hours, off the request: the map
+            # pin and Schools tab appear on a later visit.
+            and cache.add(f"assignment-geocode-tried:{submission.pk}", 1, timeout=6 * 3600)
+        ):
+            from mls.services.assignment_geocode import ensure_assignment_coordinates
+            from mls.services.background import run_in_background
+
+            run_in_background(ensure_assignment_coordinates, submission)
         return Response(PublicListingSubmissionSerializer(submission, context={"request": request}).data)
 
 

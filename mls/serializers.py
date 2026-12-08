@@ -726,14 +726,19 @@ def clean_text_list(value, label: str) -> list[str]:
 
 
 def is_condo_apartment(property_type: str | None) -> bool:
-    """Condo apartments have a floor (and a unit); other homes have storeys and a lot."""
+    """Condo apartments have a floor and a locker; other homes have storeys and a garage."""
     text = (property_type or "").lower()
     return ("condo" in text and "town" not in text) or "apartment" in text
 
 
 def assignment_required_fields(property_type: str | None) -> dict[str, str]:
     """Every field an assignment must have before it can be saved, with the
-    message shown when it is missing. Mirrors components/sell/form.ts."""
+    message shown when it is missing. Mirrors components/sell/form.ts.
+
+    Optional for every home: unit number, parking, assignment fee and
+    maintenance fee. A condo apartment also needs its floor and locker; any
+    other home its storeys (its garage is optional).
+    """
     required = {
         "property_type": "Choose a property type.",
         "address_line_1": "Enter the street address.",
@@ -742,17 +747,12 @@ def assignment_required_fields(property_type: str | None) -> dict[str, str]:
         "bedrooms": "Enter the number of bedrooms.",
         "bathrooms": "Enter the number of bathrooms.",
         "interior_area_sqft": "Enter the interior size.",
-        "parking": "Enter parking details (or None).",
-        "locker": "Enter locker details (or None).",
-        "garage": "Enter garage details (or None).",
-        "maintenance_fees": "Enter the maintenance fee (0 if none).",
         "project_name": "Enter the pre-construction project name.",
         "builder_name": "Enter the builder name.",
         "agreement_date": "Enter the agreement date.",
         "occupancy_date": "Enter the expected occupancy date.",
         "original_purchase_price": "Enter the original purchase price.",
         "deposit_paid": "Enter the deposit paid.",
-        "assignment_fee": "Enter the assignment fee.",
         "signing_amount": "Enter the signing amount.",
         "asking_price": "Enter an asking price.",
         "available_from": "Enter the possession date.",
@@ -760,10 +760,9 @@ def assignment_required_fields(property_type: str | None) -> dict[str, str]:
     }
     if is_condo_apartment(property_type):
         required["floors"] = "Enter the floor the unit is on."
-        required["address_line_2"] = "Enter the unit number."
+        required["locker"] = "Enter locker details (or None)."
     else:
         required["storeys"] = "Enter the number of storeys."
-        required["lot_size"] = "Enter the lot size."
     return required
 
 
