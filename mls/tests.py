@@ -361,6 +361,21 @@ class MapAggregationAndFilterTests(TestCase):
         self.assertNotIn("Sudbury", rows)
         self.assertIsNone(rows["Barrie"]["sold_count_90d"])
 
+    def test_market_communities_lists_every_active_community(self):
+        Property.objects.create(listing_key="hood-1", city="Toronto C02", city_region="Annex", standard_status="Active", list_price=1)
+        Property.objects.create(listing_key="hood-2", city="Toronto C02", city_region="Annex", standard_status="Active", list_price=1)
+        Property.objects.create(listing_key="hood-3", city="Toronto (Leaside)", standard_status="Active", list_price=1)
+        Property.objects.create(listing_key="hood-4", city="Toronto", city_region="Rosedale", standard_status="Sold", list_price=1)
+        Property.objects.create(listing_key="hood-5", city="Torontoville", city_region="Elsewhere", standard_status="Active", list_price=1)
+        response = self.client.get("/api/mls/market/communities/", {"city": "Toronto"})
+        self.assertEqual(response.status_code, 200)
+        names = [row["name"] for row in response.json()["communities"]]
+        self.assertEqual(names[0], "Annex")
+        self.assertIn("Leaside", names)
+        self.assertNotIn("Rosedale", names)
+        self.assertNotIn("Elsewhere", names)
+        self.assertEqual(self.client.get("/api/mls/market/communities/").status_code, 400)
+
     def test_facets_group_statuses_and_skip_ungrouped(self):
         Property.objects.create(listing_key="junk-1", standard_status="high")
         response = self.client.get("/api/mls/properties/facets/")

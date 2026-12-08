@@ -445,6 +445,78 @@ def _active_stats_all_cities() -> list[dict[str, Any]]:
     return results[:ALL_CITIES_MAX]
 
 
+MARKET_COMMUNITIES_CACHE_TTL = 60 * 30
+
+
+def _active_communities(city: str) -> list[dict[str, Any]]:
+    """Every community (TRREB ``CityRegion``) with active listings in a city.
+
+    The listing's own ``city_region`` wins; a DDF spelling such as
+    'Toronto (Annex)' supplies it when that is blank. Names that are just the
+    city itself are left out. Busiest first.
+    """
+    city = (city or "").strip()
+    rows = (
+        Property.objects.filter(city_match_q(city), standard_status__iexact="Active")
+        .values("city_region", "city")
+        .annotate(n=Count("id"))
+    )
+    counts: dict[str, int] = defaultdict(int)
+    names: dict[str, str] = {}
+    for row in rows:
+        name = (row["city_region"] or "").strip()
+        if not name:
+            raw_city = (row["city"] or "").strip()
+            if " (" in raw_city and raw_city.endswith(")"):
+                name = raw_city.split(" (", 1)[1][:-1].strip()
+        if len(name) < 2 or name.lower() == city.lower():
+            continue
+        key = name.lower()
+        names.setdefault(key, name)
+        counts[key] += int(row["n"] or 0)
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], names[item[0]].lower()))
+    return [{"name": names[key], "active_count": n} for key, n in ranked]
+
+
+class MarketCommunitiesAPIView(APIView):
+    """GET /api/market/communities/?city= — the Market Trends community picker."""
+
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        summary="Communities with active listings in a city",
+        description=(
+            "Every community (TRREB CityRegion) with active listings in the city, "
+            "busiest first. Public: comes from this site's catalogue, not the sold feed."
+        ),
+        parameters=[OpenApiParameter("city", OpenApiTypes.STR, OpenApiParameter.QUERY, required=True)],
+        responses={
+            200: OpenApiResponse(
+                response=inline_serializer(
+                    name="MarketCommunitiesResponse",
+                    fields={
+                        "city": serializers.CharField(),
+                        "communities": serializers.ListField(child=serializers.DictField()),
+                    },
+                )
+            ),
+            400: OpenApiResponse(description="city is required."),
+        },
+        auth=[],
+    )
+    def get(self, request):
+        city = (request.query_params.get("city") or "").strip()[:60]
+        if len(city) < 2:
+            return Response({"error": "city is required."}, status=status.HTTP_400_BAD_REQUEST)
+        digest = hashlib.md5(city.lower().encode()).hexdigest()
+        cache_key = f"market-communities:v1:{digest}"
+        payload = cache.get(cache_key)
+        if payload is None:
+            payload = {"city": city, "communities": _active_communities(city)}
+            cache.set(cache_key, payload, MARKET_COMMUNITIES_CACHE_TTL)
+        return Response(payload)
+
+
 class MarketCitiesAPIView(APIView):
     """GET /api/market/cities/ — cities for the Market Insights dropdown."""
 
@@ -618,7 +690,8 @@ SOLD_PROPERTY_TYPES: dict[str, list[str]] = {
     "condo_apartment": ["Condo Apartment"],
 }
 # Communities listed per city payload, most active first.
-MAX_COMMUNITIES = 60
+# The picker also lists communities with active listings; this only bounds the payload.
+MAX_COMMUNITIES = 500
 # Concurrent AMPRE requests per sold-trends build. Pages inside one query must
 # follow @odata.nextLink in order, so parallelism comes from splitting the
 # window into (city, month) chunks instead.
