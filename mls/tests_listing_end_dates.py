@@ -286,3 +286,50 @@ class AmpreAddressHistoryTests(TestCase):
         with patch("mls.services.ampre_client.fetch_property_page", side_effect=RuntimeError("down")):
             rows = build_listing_history("29811111")["history"]
         self.assertEqual([r["listing_id"] for r in rows], ["S13722014"])
+
+
+class ContractDateStartTests(TestCase):
+    """Unit 8 - 3070 Thomas Street, Mississauga (W14242968), as HouseSigma
+    shows it: each listing starts on its contract date, not on the day it
+    was typed into the system (W14242968: contract Dec 7, entered Dec 8)."""
+
+    def _row(self, key, status, contract, entry, **extra):
+        return {
+            "ListingKey": key, "ListingId": key, "StandardStatus": status,
+            "StreetNumber": "3070", "StreetName": "Thomas", "UnitNumber": "8",
+            "PostalCode": "L5M 0T2", "UnparsedAddress": "3070 Thomas Street 8, Mississauga, ON L5M 0T2",
+            "ListPrice": 739900.0, "TransactionType": "For Sale", "ListingContractDate": contract,
+            "OriginalEntryTimestamp": entry, "ModificationTimestamp": entry, **extra,
+        }
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        from mls.models import PropertySnapshot
+
+        cache.clear()
+        _ddf_listing(
+            listing_key="29900001", listing_id="W14242968", list_price=Decimal("739900"),
+            unparsed_address="3070 Thomas Street 8, Mississauga, Ontario L5M0T2",
+            street_number="3070", street_name="Thomas Street", unit_number="8", postal_code="L5M 0T2",
+            original_entry_timestamp=datetime(2026, 12, 8, 15, 11, tzinfo=ZoneInfo("UTC")),
+        )
+        PropertySnapshot.objects.create(
+            listing_key="29900001", list_price=Decimal("739900"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 12, 8, 15, 47, tzinfo=ZoneInfo("UTC")),
+        )
+        self.rows = [
+            self._row("W14242968", "Active", "2026-12-07", "2026-12-08T15:11:39Z"),
+            self._row("W13775074", "Cancelled", "2026-09-11", "2026-09-11T21:29:19Z", TerminatedDate="2026-12-07"),
+        ]
+
+    def test_listings_start_on_their_contract_date(self):
+        from mls.services.listing_history import build_listing_history
+
+        with patch("mls.services.ampre_client.fetch_property_page", return_value=self.rows):
+            new, old = build_listing_history("29900001")["history"]
+        self.assertEqual(new["listing_id"], "W14242968")
+        self.assertEqual(new["date_start"].astimezone(TORONTO).date(), date(2026, 12, 7))
+        self.assertEqual(old["listing_id"], "W13775074")
+        self.assertEqual(old["date_start"].astimezone(TORONTO).date(), date(2026, 9, 11))
+        self.assertEqual(old["date_end"].astimezone(TORONTO).date(), date(2026, 12, 7))

@@ -124,7 +124,10 @@ AMPRE_ADDRESS_CACHE_TTL = 6 * 60 * 60
 AMPRE_ADDRESS_FAIL_TTL = 10 * 60
 AMPRE_ADDRESS_TIMEOUT = 8
 AMPRE_ADDRESS_MAX_ROWS = 50
-_AMPRE_ADDRESS_SELECT = ("StreetNumber", "StreetName", "UnitNumber", "UnparsedAddress", "PostalCode")
+_AMPRE_ADDRESS_SELECT = (
+    "StreetNumber", "StreetName", "UnitNumber", "UnparsedAddress", "PostalCode",
+    "ListingContractDate",
+)
 
 _ADDRESS_FIELDS = (
     "id",
@@ -259,7 +262,7 @@ def ampre_address_rows(addr, area: str) -> list[dict[str, Any]]:
 
     if not addr or not addr.number or not addr.street or not area:
         return []
-    cache_key = f"address-history-ampre:v1:{area}:{addr.number}:{addr.street}:{addr.unit}"
+    cache_key = f"address-history-ampre:v2:{area}:{addr.number}:{addr.street}:{addr.unit}"
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -293,6 +296,7 @@ def ampre_address_rows(addr, area: str) -> list[dict[str, Any]]:
         row["listing_key"] = raw.get("ListingKey") or row.get("listing_id")
         if row.get("txn_type") == RENT:
             row["lease_amount"] = row.get("list_price")  # AMPRE's monthly rent
+        row["listing_contract_date"] = _noon_toronto(raw.get("ListingContractDate"))
         other = address_of(row)
         if (
             other
@@ -300,9 +304,54 @@ def ampre_address_rows(addr, area: str) -> list[dict[str, Any]]:
             and other.street == addr.street
             and other.unit == addr.unit
         ):
-            found.append({field: row.get(field) for field in _ADDRESS_FIELDS})
+            found.append({field: row.get(field) for field in (*_ADDRESS_FIELDS, "listing_contract_date")})
     cache.set(cache_key, found, AMPRE_ADDRESS_CACHE_TTL)
     return found
+
+
+def _noon_toronto(value: Any):
+    """A board date ('2026-12-07') pinned to noon Toronto, so it shows as that day."""
+    from datetime import time
+    from zoneinfo import ZoneInfo
+
+    from django.utils.dateparse import parse_date
+
+    day = parse_date(str(value)[:10]) if value else None
+    return datetime.combine(day, time(12), tzinfo=ZoneInfo("America/Toronto")) if day else None
+
+
+def contract_dates(prop_row: dict[str, Any] | None) -> dict[str, Any]:
+    """MLS number -> the day its listing contract began (AMPRE
+    ListingContractDate), for the TRREB listings at this home's address. This
+    is the start date the board and HouseSigma show; OriginalEntryTimestamp is
+    when the agent typed it in, often the next day."""
+    from mls.services.cross_listings import _area, address_of
+
+    if not prop_row:
+        return {}
+    try:
+        rows = ampre_address_rows(address_of(prop_row), _area(prop_row))
+    except Exception:
+        return {}
+    return {
+        str(row.get("listing_key") or "").strip().upper(): row["listing_contract_date"]
+        for row in rows
+        if row.get("listing_contract_date")
+    }
+
+
+def start_at_contract_date(rows: list[dict[str, Any]], contracts: dict[str, Any]) -> None:
+    """Each listing's first period starts on its contract date, when AMPRE has one."""
+    first: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = str(row.get("listing_id") or "").strip().upper()
+        start = _as_dt(row.get("date_start"))
+        if key in contracts and start and (
+            key not in first or start < _as_dt(first[key]["date_start"])
+        ):
+            first[key] = row
+    for key, row in first.items():
+        row["date_start"] = contracts[key]
 
 
 def _as_dt(value: Any):
@@ -397,6 +446,7 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         row["source"] = "address"
 
     combined = history + past
+    start_at_contract_date(combined, contract_dates(prop_row))
     end_at_relist(combined)
     combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return {
