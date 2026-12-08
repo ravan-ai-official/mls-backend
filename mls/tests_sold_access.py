@@ -96,6 +96,9 @@ class SoldAccessHelperTests(SimpleTestCase):
 class SoldAccessAPITests(TestCase):
     def setUp(self):
         cache.clear()
+        no_ampre = patch("mls.services.ampre_client.fetch_property_page", return_value=[])
+        no_ampre.start()
+        self.addCleanup(no_ampre.stop)
         self.client = APIClient()
         self.sold = Property.objects.create(
             listing_key="sold-gate-1",

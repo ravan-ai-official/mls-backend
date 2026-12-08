@@ -20,8 +20,10 @@ _STATUS_EVENT = {
     "sold": "Sold",
     "expired": "Expired",
     "withdrawn": "Withdrawn",
-    "canceled": "Cancelled",
-    "cancelled": "Cancelled",
+    # AMPRE's StandardStatus "Cancelled" is TRREB's "Terminated" (MlsStatus),
+    # the word HouseSigma and the board use.
+    "canceled": "Terminated",
+    "cancelled": "Terminated",
     "terminated": "Terminated",
 }
 
@@ -115,6 +117,14 @@ SOLD_EVENTS = {"Sold", "Leased"}
 # Earlier listings of the same home shown in Buy/Sell History.
 ADDRESS_HISTORY_LIMIT = 30
 ADDRESS_HISTORY_CACHE_TTL = 60 * 60
+# Earlier TRREB listings of the same home, looked up in AMPRE by address. Our
+# own copy only has them for the cities the AMPRE sync covers, and only from
+# when we started syncing.
+AMPRE_ADDRESS_CACHE_TTL = 6 * 60 * 60
+AMPRE_ADDRESS_FAIL_TTL = 10 * 60
+AMPRE_ADDRESS_TIMEOUT = 8
+AMPRE_ADDRESS_MAX_ROWS = 50
+_AMPRE_ADDRESS_SELECT = ("StreetNumber", "StreetName", "UnitNumber", "UnparsedAddress", "PostalCode")
 
 _ADDRESS_FIELDS = (
     "id",
@@ -210,15 +220,89 @@ def address_history(prop_row: dict[str, Any]) -> list[dict[str, Any]]:
                 cached.append(row)
         cache.set(cache_key, cached, ADDRESS_HISTORY_CACHE_TTL)
 
+    # Add AMPRE's listings at this address that we don't have ourselves.
+    known = {
+        str(v).strip().upper()
+        for row in cached
+        for v in (row.get("listing_key"), row.get("listing_id"))
+        if v
+    }
+    cached = cached + [
+        row
+        for row in ampre_address_rows(addr, area)
+        if str(row.get("listing_key") or "").strip().upper() not in known
+    ]
+
+    own = {
+        str(v).strip().upper()
+        for v in (prop_row.get("listing_key"), prop_row.get("listing_id"))
+        if v
+    }
     events = []
     for row in cached:
-        if row["listing_key"] == prop_row.get("listing_key"):
+        ids = {str(row.get(f) or "").strip().upper() for f in ("listing_key", "listing_id")}
+        if own & ids:
             continue  # this listing's own history comes from its snapshots
         event = _past_listing_event(row)
         if event:
             events.append(event)
     events.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return events[:ADDRESS_HISTORY_LIMIT]
+
+
+def ampre_address_rows(addr, area: str) -> list[dict[str, Any]]:
+    """Every AMPRE listing at this address (same street number, street, unit
+    and postal area), mapped to our field names. Cached; [] when AMPRE fails."""
+    from django.core.cache import cache
+
+    from mls.services.cross_listings import address_of
+
+    if not addr or not addr.number or not addr.street or not area:
+        return []
+    cache_key = f"address-history-ampre:v1:{area}:{addr.number}:{addr.street}:{addr.unit}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    from mls.services.ampre_client import fetch_property_page
+    from mls.services.listing_classify import RENT
+    from mls.services.listing_refresh import SELECT_FIELDS_CORE, map_ampre_row
+
+    def quote(value: str) -> str:
+        return value.replace("'", "''")
+
+    clause = (
+        f"StreetNumber eq '{quote(addr.number)}' "
+        f"and startswith(PostalCode,'{quote(area)}')"
+    )
+    try:
+        rows = fetch_property_page(
+            filter_expression=clause,
+            select_fields=list(dict.fromkeys([*SELECT_FIELDS_CORE, *_AMPRE_ADDRESS_SELECT])),
+            top=AMPRE_ADDRESS_MAX_ROWS,
+            max_rows=AMPRE_ADDRESS_MAX_ROWS,
+            timeout=AMPRE_ADDRESS_TIMEOUT,
+        )
+    except Exception:
+        cache.set(cache_key, [], AMPRE_ADDRESS_FAIL_TTL)
+        return []
+
+    found = []
+    for raw in rows or []:
+        row = map_ampre_row(raw)
+        row["listing_key"] = raw.get("ListingKey") or row.get("listing_id")
+        if row.get("txn_type") == RENT:
+            row["lease_amount"] = row.get("list_price")  # AMPRE's monthly rent
+        other = address_of(row)
+        if (
+            other
+            and other.number == addr.number
+            and other.street == addr.street
+            and other.unit == addr.unit
+        ):
+            found.append({field: row.get(field) for field in _ADDRESS_FIELDS})
+    cache.set(cache_key, found, AMPRE_ADDRESS_CACHE_TTL)
+    return found
 
 
 def _as_dt(value: Any):

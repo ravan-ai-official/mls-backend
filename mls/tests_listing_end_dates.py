@@ -152,6 +152,9 @@ class RelistHistoryTests(TestCase):
         from mls.models import PropertySnapshot
 
         cache.clear()
+        no_ampre = patch("mls.services.ampre_client.fetch_property_page", return_value=[])
+        no_ampre.start()
+        self.addCleanup(no_ampre.stop)
         home = dict(
             unparsed_address="510 Queenston Road Unit 406, Hamilton, Ontario L8K1H7",
             street_number="510", street_name="Queenston", unit_number="406", postal_code="L8K 1H7",
@@ -197,3 +200,89 @@ class RelistHistoryTests(TestCase):
         end_at_relist(rows)
         self.assertEqual(rows[1]["event"], "Expired")
         self.assertEqual(rows[1]["date_end"], ended)
+
+
+class NumberedRoadAddressTests(SimpleTestCase):
+    def test_numbered_road_spellings_are_one_street(self):
+        from mls.services.cross_listings import _street_core
+
+        same = {_street_core(name) for name in ("County Road 42", "County Rd 42", "County 42 Road", "County 42")}
+        self.assertEqual(same, {"COUNTY 42"})
+        self.assertEqual(_street_core("Hwy 7"), _street_core("Highway 7"))
+        self.assertEqual(_street_core("Manse Road"), "MANSE")
+        self.assertEqual(_street_core("Queen St W"), "QUEEN")
+
+
+def _ampre(key, status, mls_status, start, *, street="County Road 42", price=1075000.0, **dates):
+    return {
+        "ListingKey": key, "ListingId": key, "StandardStatus": status, "MlsStatus": mls_status,
+        "StreetNumber": "2553", "StreetName": street, "PostalCode": "L0M 1S0",
+        "UnparsedAddress": f"2553 {street}, Clearview, ON L0M 1S0", "City": "Clearview",
+        "ListPrice": price, "TransactionType": "For Sale",
+        "OriginalEntryTimestamp": start, "ModificationTimestamp": start, **dates,
+    }
+
+
+class AmpreAddressHistoryTests(TestCase):
+    """2553 County Road 42, Clearview (S13722014), as HouseSigma shows it: the
+    earlier TRREB listing S12896830, Terminated 2026-03-18 to 2026-08-28. Our
+    AMPRE sync skips Clearview, so it is only in AMPRE."""
+
+    ROWS = [
+        _ampre("S13722014", "Active", "New", "2026-08-28T15:14:03Z", price=999900.0),
+        _ampre("S12896830", "Cancelled", "Terminated", "2026-03-18T18:52:45Z", TerminatedDate="2026-08-28"),
+        _ampre("S12022484", "Expired", "Expired", "2025-03-17T12:56:19Z", street="County 42",
+               price=1195000.0, ExpirationDate="2025-10-17"),
+        _ampre("S99", "Cancelled", "Terminated", "2026-01-01T00:00:00Z", street="Other Road"),
+    ]
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        _ddf_listing(
+            listing_key="29811111", listing_id="S13722014", list_price=Decimal("999900"),
+            unparsed_address="2553 County Road 42, Clearview, Ontario L0M1S0",
+            street_number="2553", street_name="County Road 42", postal_code="L0M 1S0",
+            original_entry_timestamp=datetime(2026, 8, 28, 15, 14, tzinfo=ZoneInfo("UTC")),
+        )
+
+    def history(self):
+        from mls.services.listing_history import build_listing_history
+
+        with patch("mls.services.ampre_client.fetch_property_page", return_value=self.ROWS) as fetch:
+            rows = build_listing_history("29811111")["history"]
+        return rows, fetch
+
+    def test_shows_earlier_listings_only_ampre_has(self):
+        rows, _ = self.history()
+        self.assertEqual([r["listing_id"] for r in rows], ["S13722014", "S12896830", "S12022484"])
+        old = rows[1]
+        self.assertEqual(old["event"], "Terminated")
+        self.assertEqual(old["date_start"].astimezone(TORONTO).date(), date(2026, 3, 18))
+        self.assertEqual(old["date_end"].astimezone(TORONTO).date(), date(2026, 8, 28))
+        self.assertEqual(old["price"], 1075000.0)
+        self.assertEqual(rows[2]["event"], "Expired")
+        self.assertEqual(rows[2]["date_end"].astimezone(TORONTO).date(), date(2025, 10, 17))
+
+    def test_ampre_is_asked_once_per_address(self):
+        self.history()
+        _, fetch = self.history()
+        fetch.assert_not_called()
+
+    def test_a_listing_we_have_is_not_shown_twice(self):
+        _ddf_listing(
+            listing_key="S12896830", listing_id="S12896830", standard_status="Cancelled",
+            unparsed_address="2553 County Road 42, Clearview, Ontario L0M1S0",
+            street_number="2553", street_name="County Road 42", postal_code="L0M 1S0",
+            original_entry_timestamp=datetime(2026, 3, 18, 18, 52, tzinfo=ZoneInfo("UTC")),
+        )
+        rows, _ = self.history()
+        self.assertEqual([r["listing_id"] for r in rows].count("S12896830"), 1)
+
+    def test_ampre_failure_still_shows_our_history(self):
+        from mls.services.listing_history import build_listing_history
+
+        with patch("mls.services.ampre_client.fetch_property_page", side_effect=RuntimeError("down")):
+            rows = build_listing_history("29811111")["history"]
+        self.assertEqual([r["listing_id"] for r in rows], ["S13722014"])

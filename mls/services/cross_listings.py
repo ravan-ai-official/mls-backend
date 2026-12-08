@@ -72,9 +72,23 @@ def _unit(value) -> str:
     return f"PH{joined}" if penthouse and joined else joined
 
 
+# Numbered roads are written many ways: 'County Road 42', 'County Rd 42' and
+# 'County 42 Road' are one street, and 'Hwy 7' is 'Highway 7'.
+NUMBERED_ROAD_WORDS = {
+    "RD": "ROAD", "HWY": "HIGHWAY", "CONC": "CONCESSION", "SDRD": "SIDEROAD",
+    "ST": "STREET", "AVE": "AVENUE", "AV": "AVENUE", "DR": "DRIVE",
+}
+
+
 def _street_core(text: str) -> str:
-    """'MANSE ROAD' / 'Manse Rd' -> 'MANSE'; 'QUEEN ST W' -> 'QUEEN'."""
+    """'MANSE ROAD' / 'Manse Rd' -> 'MANSE'; 'QUEEN ST W' -> 'QUEEN';
+    'County Rd 42' / 'County 42 Road' -> 'COUNTY 42'."""
     tokens = [t for t in re.split(r"[\s\.,]+", _clean(text)) if t]
+    if any(t.isdigit() for t in tokens):
+        tokens = [NUMBERED_ROAD_WORDS.get(t, t) for t in tokens]
+        named = [t for t in tokens if not t.isdigit() and t not in STREET_SUFFIXES]
+        if named:  # keep 'HIGHWAY 7' as is; 'COUNTY ROAD 42' -> 'COUNTY 42'
+            tokens = [t for t in tokens if t not in STREET_SUFFIXES]
     while tokens and (tokens[-1] in STREET_SUFFIXES or tokens[-1] in DIRECTIONS):
         tokens.pop()
     while tokens and tokens[0] in DIRECTIONS and len(tokens) > 1:
