@@ -410,3 +410,110 @@ class EnrichSoldSizeTests(TestCase):
         self.assertEqual(prop.close_date, date(2026, 11, 23))  # enrichment never moves dates
         self.assertIsNone(active.living_area_minimum)  # --sold leaves active rows alone
         fetch.assert_called_once_with(["W14084446"])
+
+
+class HistoryConsistencyTests(TestCase):
+    """Edge cases found auditing 1,152 live listings' Buy/Sell History."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        no_ampre = patch("mls.services.ampre_client.fetch_property_page", return_value=[])
+        no_ampre.start()
+        self.addCleanup(no_ampre.stop)
+
+    def test_a_lease_that_leased_reads_for_lease_then_leased(self):
+        """W14230530: a lease listed Dec 2, leased Dec 7, lease starting Dec 15.
+        It showed "For Sale" from Dec 3 and a "Leased" row from Dec 2 to Dec 15."""
+        from mls.models import PropertySnapshot
+        from mls.services.listing_history import build_listing_history
+
+        _ddf_listing(
+            listing_key="30567728", listing_id="W14230530", standard_status="Closed", txn_type="rent",
+            list_price=Decimal("2800"), lease_amount=Decimal("2800"), close_price=Decimal("2800"),
+            close_date=date(2026, 12, 7),
+            original_entry_timestamp=datetime(2026, 12, 2, 17, tzinfo=ZoneInfo("UTC")),
+        )
+        PropertySnapshot.objects.create(
+            listing_key="30567728", list_price=Decimal("2800"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 12, 3, 12, 6, tzinfo=ZoneInfo("UTC")),
+        )
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))):
+            leased, active = build_listing_history("30567728")["history"]
+        self.assertEqual(active["event"], "For Lease")
+        self.assertEqual(leased["event"], "Leased")
+        self.assertGreaterEqual(leased["date_start"], active["date_start"])
+        self.assertEqual(active["date_end"], leased["date_start"])
+        self.assertEqual(leased["date_end"], date(2026, 12, 7))
+
+    def test_a_closing_date_still_ahead_is_never_shown(self):
+        from mls.services.listing_history import build_listing_history
+
+        now = datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))
+        _ddf_listing(
+            listing_key="30408695", listing_id="W14084446", standard_status="Closed",
+            close_price=Decimal("762500"), close_date=date(2027, 1, 27),
+            status_change_timestamp=datetime(2026, 11, 24, 16, tzinfo=ZoneInfo("UTC")),
+            original_entry_timestamp=datetime(2026, 10, 15, 16, tzinfo=ZoneInfo("UTC")),
+        )
+        with patch("django.utils.timezone.now", return_value=now):
+            rows = build_listing_history("30408695")["history"]
+        for row in rows:
+            for field in ("date_start", "date_end"):
+                value = row[field]
+                if value is not None:
+                    from mls.services.listing_history import _as_dt
+
+                    self.assertLessEqual(_as_dt(value), now, f"{field} {value}")
+        self.assertEqual(rows[0]["event"], "Sold")
+        self.assertEqual(rows[0]["date_end"].date(), date(2026, 11, 24))
+
+    def test_active_under_contract_reads_sold_conditional(self):
+        from mls.services.listing_history import event_label
+
+        self.assertEqual(event_label("Active Under Contract"), "Sold Conditional")
+
+    def test_an_expired_listing_has_an_end_date(self):
+        from mls.models import PropertySnapshot
+        from mls.services.listing_history import build_listing_history
+
+        ended = datetime(2026, 11, 27, 17, tzinfo=ZoneInfo("UTC"))
+        _ddf_listing(listing_key="5", listing_id="40000005", standard_status="Expired",
+                     status_change_timestamp=ended,
+                     original_entry_timestamp=datetime(2026, 9, 1, tzinfo=ZoneInfo("UTC")))
+        PropertySnapshot.objects.create(
+            listing_key="5", list_price=Decimal("329900"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 9, 1, tzinfo=ZoneInfo("UTC")),
+        )
+        PropertySnapshot.objects.create(
+            listing_key="5", list_price=Decimal("329900"), standard_status="Expired",
+            source_modification_timestamp=ended,
+        )
+        expired, active = build_listing_history("5")["history"]
+        self.assertEqual(expired["event"], "Expired")
+        self.assertIsNotNone(expired["date_end"])
+        self.assertEqual(active["date_end"], expired["date_start"])
+
+    def test_templemead_sold_listing_ends_on_the_sale_after_its_for_sale_period(self):
+        """467 Templemead Dr, Hamilton (X14138028): listed Nov 2, sold Nov 26
+        for $650,000, closing Jan 7, 2027. Showed "For Sale" above "Sold" with
+        the closing date as its end."""
+        from mls.models import PropertySnapshot
+        from mls.services.listing_history import build_listing_history
+
+        _ddf_listing(
+            listing_key="30467401", listing_id="X14138028", standard_status="Closed",
+            list_price=Decimal("689900"), close_price=Decimal("650000"), close_date=date(2026, 11, 26),
+            original_entry_timestamp=datetime(2026, 11, 2, 17, tzinfo=ZoneInfo("UTC")),
+        )
+        PropertySnapshot.objects.create(
+            listing_key="30467401", list_price=Decimal("689900"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 11, 2, 14, 36, tzinfo=ZoneInfo("UTC")),
+        )
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))):
+            sold, active = build_listing_history("30467401")["history"]
+        self.assertEqual((sold["event"], sold["price"], sold["date_end"]), ("Sold", 650000.0, date(2026, 11, 26)))
+        self.assertEqual(active["event"], "For Sale")
+        self.assertIsNotNone(active["date_end"])  # closed by the sale, not left open
+        self.assertLessEqual(active["date_start"], sold["date_start"])

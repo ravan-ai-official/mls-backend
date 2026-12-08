@@ -6,16 +6,19 @@ Date Start / Date End / Price / Event / Listing ID.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 
 _STATUS_EVENT = {
     "active": "For Sale",
     "pending": "Pending",
+    # AMPRE's StandardStatus for TRREB's "Sold Conditional" (MlsStatus).
+    "active under contract": "Sold Conditional",
     "closed": "Sold",
     "sold": "Sold",
     "expired": "Expired",
@@ -147,22 +150,31 @@ _ADDRESS_FIELDS = (
     "original_entry_timestamp",
     "status_change_timestamp",
     "modification_timestamp",
+    "txn_type",
 )
+
+
+def _is_rental(row: dict[str, Any] | None) -> bool:
+    from mls.services.cross_listings import _is_rent
+
+    return bool(row) and (_is_rent(row) or (row.get("txn_type") or "").lower() == "rent")
 
 
 def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
     """One Buy/Sell History row for an earlier listing of the same home."""
-    from mls.services.cross_listings import DUPLICATE_STATUS, _is_rent
+    from mls.services.cross_listings import DUPLICATE_STATUS
 
     status = (row.get("standard_status") or "").strip()
     if not status or status == DUPLICATE_STATUS:
         return None
-    rent = _is_rent(row)
+    rent = _is_rental(row)
     closed = status.lower() in {"sold", "closed", "leased", "rented"} or row.get("close_date")
     if closed:
         event = "Leased" if rent else "Sold"
         price = row.get("close_price") or row.get("list_price")
         end = row.get("close_date")
+        if end and _as_dt(end) and _as_dt(end) > timezone.now():
+            end = row.get("status_change_timestamp") or row.get("modification_timestamp")
     else:
         event = event_label(status)
         if rent and event == "For Sale":
@@ -309,6 +321,49 @@ def ampre_address_rows(addr, area: str) -> list[dict[str, Any]]:
     return found
 
 
+ON_MARKET_EVENTS = {"For Sale", "For Lease", "Pending", "Sold Conditional"}
+
+
+def order_own_rows(rows: list[dict[str, Any]], *, rental: bool, prop_row: dict[str, Any] | None) -> None:
+    """This listing's periods, newest first, made consistent:
+    - a rental's active periods read "For Lease", not "For Sale";
+    - the final status (Sold, Leased, Terminated, ...) is the last period: it
+      starts no earlier than the periods before it, which end where it starts;
+    - a listing that has left the market has an end date."""
+    if not rows:
+        return
+    if rental:
+        for row in rows:
+            if row.get("event") == "For Sale":
+                row["event"] = "For Lease"
+    final = rows[0]
+    earlier = rows[1:]
+    if final.get("event") not in ON_MARKET_EVENTS and earlier:
+        latest = max((_as_dt(r.get("date_start")) for r in earlier if _as_dt(r.get("date_start"))), default=None)
+        start = _as_dt(final.get("date_start"))
+        if latest and (start is None or start < latest):
+            final["date_start"] = latest
+        for row in earlier:
+            if row.get("date_end") is None:
+                row["date_end"] = final["date_start"]
+    if final.get("event") not in ON_MARKET_EVENTS and final.get("date_end") is None:
+        final["date_end"] = (prop_row or {}).get("status_change_timestamp") or final.get("date_start")
+
+
+def no_future_dates(rows: list[dict[str, Any]]) -> None:
+    """A date after today is a closing or lease start, not when the listing
+    ended (or a typo in the feed). Never show one: leave it blank."""
+    now = timezone.now()
+    for row in rows:
+        start = _as_dt(row.get("date_start"))
+        if start and start > now:
+            row["date_start"] = None
+            start = None
+        end = _as_dt(row.get("date_end"))
+        if end and end > now:
+            row["date_end"] = None
+
+
 def _noon_toronto(value: Any):
     """A board date ('2026-12-07') pinned to noon Toronto, so it shows as that day."""
     from datetime import time
@@ -347,7 +402,7 @@ def start_at_contract_date(rows: list[dict[str, Any]], contracts: dict[str, Any]
         key = str(row.get("listing_id") or "").strip().upper()
         start = _as_dt(row.get("date_start"))
         if key in contracts and start and (
-            key not in first or start < _as_dt(first[key]["date_start"])
+            key not in first or start <= _as_dt(first[key]["date_start"])
         ):
             first[key] = row
     for key, row in first.items():
@@ -357,6 +412,8 @@ def start_at_contract_date(rows: list[dict[str, Any]], contracts: dict[str, Any]
 def _as_dt(value: Any):
     if isinstance(value, datetime):
         return value
+    if isinstance(value, date):
+        return _noon_toronto(value.isoformat())
     if isinstance(value, str) and value:
         return parse_datetime(value.replace("Z", "+00:00"))
     return None
@@ -433,6 +490,7 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         )
     ):
         history.insert(0, own_event)
+    order_own_rows(history, rental=_is_rental(prop_row), prop_row=prop_row)
     for row in history:
         row["source"] = "this_listing"
 
@@ -448,6 +506,7 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
     combined = history + past
     start_at_contract_date(combined, contract_dates(prop_row))
     end_at_relist(combined)
+    no_future_dates(combined)
     combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return {
         "listing_key": key,
