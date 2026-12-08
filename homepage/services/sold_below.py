@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Iterable
 
+from django.utils import timezone
+
 from .ampre import parse_date
 from .common import base_city, to_float
 
@@ -131,7 +133,7 @@ def find_repeat_sale_gains(
     Skips too-quick resales and unrealistically large gains (same odd-case
     filters as repeat-sale losses, inverted for appreciation).
     """
-    today = as_of or date.today()
+    today = as_of or timezone.localdate()
     window_start = today - timedelta(days=GAIN_LOOKBACK_DAYS)
 
     by_address: dict[str, list[dict[str, Any]]] = defaultdict(list)

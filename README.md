@@ -50,12 +50,12 @@ never removes listings, and covers the first 2,000 filtered matches.
 `docker-compose.yml` runs one `celery-beat` service. Each job only runs when
 its flag is `1`:
 
-| Flag | Job | When (UTC) |
+| Flag | Job | When (Toronto time) |
 |---|---|---|
-| `DAILY_NEWSLETTER_BEAT_ENABLED` | Daily listing newsletter | `DAILY_NEWSLETTER_HOUR_UTC` (11:00) |
+| `DAILY_NEWSLETTER_BEAT_ENABLED` | Daily listing newsletter | `DAILY_NEWSLETTER_HOUR` (7:00 AM) |
 | `HOMEPAGE_BEAT_ENABLED` | News, market snapshot, sold-below-purchase, neighbour alerts | hourly to daily |
 | `SOLD_TRENDS_WARM_BEAT_ENABLED` | Rebuild Market Trends sold data (8 cities + GTA) | every 4h |
-| `SAVED_SEARCH_ALERTS_BEAT_ENABLED` | Saved-search alert emails (daily/weekly per search) | `SAVED_SEARCH_ALERTS_HOUR_UTC` (12:30) |
+| `SAVED_SEARCH_ALERTS_BEAT_ENABLED` | Saved-search alert emails (daily/weekly per search) | `SAVED_SEARCH_ALERTS_HOUR` (7:30 AM) |
 
 Beat and the web app must share a cache (`CACHE_URL`, Redis); with the local
 in-memory fallback, warmed data is invisible to the web process.

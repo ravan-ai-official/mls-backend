@@ -35,7 +35,7 @@ RESIDENTIAL_CLAUSE = (
 
 
 def _dates(days_back: int) -> tuple[str, str]:
-    today = timezone.now().date()
+    today = timezone.localdate()
     # Upper bound too: some TRREB rows carry corrupt future CloseDates
     # (e.g. 2925-11-28) that would otherwise sort to the top.
     return (today - timedelta(days=days_back)).isoformat(), (today + timedelta(days=1)).isoformat()

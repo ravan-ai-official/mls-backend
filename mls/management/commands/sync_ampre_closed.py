@@ -193,7 +193,7 @@ class Command(BaseCommand):
             # AMPRE returns HTTP 400 on unbounded Closed/De-listed queries.
             # Use a long CloseDate / ModificationTimestamp lookback instead
             # of dropping the temporal filter entirely.
-            today = timezone.now().date()
+            today = timezone.localdate()
             start = (today - timedelta(days=3650)).isoformat()
             end = (today + timedelta(days=1)).isoformat()
             mode_label = f"full catalogue (~10y lookback {start} .. {end})"
@@ -235,7 +235,7 @@ class Command(BaseCommand):
             )
             closed_order = "ModificationTimestamp desc"
         else:
-            today = timezone.now().date()
+            today = timezone.localdate()
             start = (today - timedelta(days=days)).isoformat()
             end = (today + timedelta(days=1)).isoformat()
             mode_label = f"days={days} ({start} .. {end})"

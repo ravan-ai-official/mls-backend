@@ -1031,7 +1031,7 @@ def refresh_market_snapshot(scope: str = "gta"):
     for city in GTA_CITIES:
         rows.extend(ampre.fetch_closed_sales(city, days=62, max_rows=20000))
     active = Property.objects.filter(standard_status__iexact="active", list_price__gt=0).filter(_gta_q()).count()
-    payload = build_snapshot(rows, timezone.now().date(), active)
+    payload = build_snapshot(rows, timezone.localdate(), active)
     snapshot, _ = MarketSnapshot.objects.update_or_create(
         scope=scope, defaults={"payload": payload, "as_of": timezone.now()}
     )
@@ -1078,7 +1078,7 @@ def neighbour_activity(limit: int = 4, cities: list[str] | None = None) -> dict[
     scope_q = city_q if preferred else _gta_q()
     gta_q = _gta_q()
 
-    today = timezone.now().date()
+    today = timezone.localdate()
     active_status_q = Q()
     for status_value in STATUS_GROUPS["active"]:
         active_status_q |= Q(standard_status__iexact=status_value)

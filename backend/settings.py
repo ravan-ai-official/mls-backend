@@ -157,7 +157,9 @@ CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://redis:6
 
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
-CELERY_TIMEZONE = os.environ.get("CELERY_TIMEZONE", "UTC")
+# The business runs on Toronto time (EST/EDT, switching automatically).
+# Every job hour below is a Toronto hour. Data is still stored in UTC.
+CELERY_TIMEZONE = os.environ.get("CELERY_TIMEZONE", "America/Toronto")
 
 # Local dev: run tasks synchronously without a broker (set in .env.local).
 CELERY_TASK_ALWAYS_EAGER = os.environ.get("CELERY_TASK_ALWAYS_EAGER", "False") == "True"
@@ -168,26 +170,27 @@ if os.environ.get("DAILY_NEWSLETTER_BEAT_ENABLED", "0") == "1":
         "send-daily-listing-newsletters": {
             "task": "mls.tasks.run_daily_listing_newsletters",
             "schedule": crontab(
-                hour=int(os.environ.get("DAILY_NEWSLETTER_HOUR_UTC", "11")),
-                minute=int(os.environ.get("DAILY_NEWSLETTER_MINUTE_UTC", "0")),
+                hour=int(os.environ.get("DAILY_NEWSLETTER_HOUR", "7")),
+                minute=int(os.environ.get("DAILY_NEWSLETTER_MINUTE", "0")),
             ),
         },
     }
 
 
-# Homepage feeds (homepage/tasks.py). Off unless enabled, like the newsletter
+# Homepage feeds (homepage/tasks.py), Toronto time. Off unless enabled, like the newsletter
 # above; deployments without a worker run `manage.py refresh_homepage_feeds`
 # from cron instead.
 if os.environ.get("HOMEPAGE_BEAT_ENABLED", "0") == "1":
     CELERY_BEAT_SCHEDULE = {
         **globals().get("CELERY_BEAT_SCHEDULE", {}),
         "homepage-ingest-news": {"task": "homepage.tasks.ingest_news", "schedule": crontab(minute=15)},
-        "homepage-refresh-market": {"task": "homepage.tasks.refresh_market", "schedule": crontab(minute=30, hour="*/6")},
+        # 5 AM, after the AMPRE (12:30 AM) and DDF reconcile (4 AM) runs, then every 6 hours.
+        "homepage-refresh-market": {"task": "homepage.tasks.refresh_market", "schedule": crontab(minute=0, hour="5,11,17,23")},
         "homepage-sold-below-purchase": {
             "task": "homepage.tasks.refresh_sold_below_purchase",
-            "schedule": crontab(hour=7, minute=0),
+            "schedule": crontab(hour=5, minute=15),
         },
-        "homepage-nearby-alerts": {"task": "homepage.tasks.send_nearby_alerts", "schedule": crontab(hour=12, minute=0)},
+        "homepage-nearby-alerts": {"task": "homepage.tasks.send_nearby_alerts", "schedule": crontab(hour=7, minute=15)},
     }
 
 # Saved-search alerts (mls/services/saved_search_alerts.py). Runs daily; each
@@ -198,8 +201,8 @@ if os.environ.get("SAVED_SEARCH_ALERTS_BEAT_ENABLED", "0") == "1":
         "send-saved-search-alerts": {
             "task": "mls.tasks.run_saved_search_alerts",
             "schedule": crontab(
-                hour=int(os.environ.get("SAVED_SEARCH_ALERTS_HOUR_UTC", "12")),
-                minute=int(os.environ.get("SAVED_SEARCH_ALERTS_MINUTE_UTC", "30")),
+                hour=int(os.environ.get("SAVED_SEARCH_ALERTS_HOUR", "7")),
+                minute=int(os.environ.get("SAVED_SEARCH_ALERTS_MINUTE", "30")),
             ),
         },
     }
@@ -217,19 +220,22 @@ if os.environ.get("SOLD_TRENDS_WARM_BEAT_ENABLED", "0") == "1":
 # DDF rolling cache + AMPRE off-market sync. Required for HouseSigma-parity
 # status/price: without these, Active rows go stale and Terminated never lands.
 #
-# DDF runs hourly by default (incremental from its stored watermark, so a
-# missed run self-heals), with open houses refreshed hourly on their own and
-# a daily reconcile that retires listings DDF no longer carries. Override with
-# DDF_SYNC_CRON_HOUR / DDF_SYNC_CRON_MINUTE (crontab strings like "*/2").
-# AMPRE defaults to daily; *_HOUR_UTC / *_MINUTE_UTC or *_CRON_* change it.
+# All hours are Toronto time. CREA processes board updates into DDF from
+# 9 AM to 3 AM Eastern, so DDF syncs every 30 minutes in that window (the
+# 3:10 and 3:40 runs pick up the last batch). It is incremental from its
+# stored watermark, so a missed run self-heals. The daily reconcile retires
+# listings DDF no longer carries, at 4 AM once CREA has stopped for the night.
+# AMPRE (sold / terminated) runs at 12:30 AM and 12:30 PM.
+# Override with DDF_SYNC_CRON_HOUR / DDF_SYNC_CRON_MINUTE, DDF_RECONCILE_CRON_*,
+# AMPRE_CLOSED_CRON_HOUR / AMPRE_CLOSED_CRON_MINUTE (crontab strings like "0,12").
 if os.environ.get("DDF_SYNC_BEAT_ENABLED", "0") == "1":
     CELERY_BEAT_SCHEDULE = {
         **globals().get("CELERY_BEAT_SCHEDULE", {}),
         "sync-ddf-listing-cache": {
             "task": "mls.tasks.sync_ddf_listing_cache",
             "schedule": crontab(
-                hour=os.environ.get("DDF_SYNC_CRON_HOUR", "*"),
-                minute=os.environ.get("DDF_SYNC_CRON_MINUTE", "10"),
+                hour=os.environ.get("DDF_SYNC_CRON_HOUR", "0-3,9-23"),
+                minute=os.environ.get("DDF_SYNC_CRON_MINUTE", "10,40"),
             ),
         },
         "refresh-ddf-open-houses": {
@@ -239,8 +245,8 @@ if os.environ.get("DDF_SYNC_BEAT_ENABLED", "0") == "1":
         "reconcile-ddf-listings": {
             "task": "mls.tasks.reconcile_ddf_listings",
             "schedule": crontab(
-                hour=os.environ.get("DDF_RECONCILE_CRON_HOUR", "8"),
-                minute=os.environ.get("DDF_RECONCILE_CRON_MINUTE", "30"),
+                hour=os.environ.get("DDF_RECONCILE_CRON_HOUR", "4"),
+                minute=os.environ.get("DDF_RECONCILE_CRON_MINUTE", "0"),
             ),
         },
     }
@@ -251,8 +257,8 @@ if os.environ.get("AMPRE_CLOSED_BEAT_ENABLED", "0") == "1":
         "sync-ampre-inactive-listings": {
             "task": "mls.tasks.sync_ampre_inactive_listings",
             "schedule": crontab(
-                hour=os.environ.get("AMPRE_CLOSED_CRON_HOUR", os.environ.get("AMPRE_CLOSED_HOUR_UTC", "7")),
-                minute=os.environ.get("AMPRE_CLOSED_CRON_MINUTE", os.environ.get("AMPRE_CLOSED_MINUTE_UTC", "15")),
+                hour=os.environ.get("AMPRE_CLOSED_CRON_HOUR", "0,12"),
+                minute=os.environ.get("AMPRE_CLOSED_CRON_MINUTE", "30"),
             ),
         },
     }
@@ -281,7 +287,9 @@ else:
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+# "Today" (open houses, newsletters, sold windows) is a Toronto day. With
+# USE_TZ the database still stores UTC; this only changes local dates/times.
+TIME_ZONE = os.environ.get("DJANGO_TIME_ZONE", "America/Toronto")
 
 USE_I18N = True
 
