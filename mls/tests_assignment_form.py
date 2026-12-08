@@ -129,7 +129,7 @@ class AssignmentPublicPageTests(TestCase):
         super().tearDownClass()
         shutil.rmtree(_MEDIA, ignore_errors=True)
 
-    def test_public_detail_has_lists_documents_and_no_ownership(self):
+    def test_public_detail_has_lists_documents_and_ownership(self):
         sub = approved(ownership_title="Freehold")
         ListingSubmissionMedia.objects.create(
             submission=sub, media_type="site_plan", file=ContentFile(b"%PDF", name="site.pdf")
@@ -140,7 +140,7 @@ class AssignmentPublicPageTests(TestCase):
         body = self.client.get(f"/api/mls/listing-submissions/public/{sub.pk}/").json()
         self.assertEqual(body["incentives"], ["Free upgrades"])
         self.assertEqual(body["documents"], {"floor_plan": 0, "features_finishes": 0, "site_plan": 1})
-        self.assertNotIn("ownership_title", body)
+        self.assertEqual(body["ownership_title"], "Freehold")
 
     def test_documents_need_a_verified_phone(self):
         sub = approved()

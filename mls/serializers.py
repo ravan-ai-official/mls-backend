@@ -848,7 +848,7 @@ class PublicListingSubmissionSerializer(serializers.ModelSerializer):
         model = ListingSubmission
         fields = [
             "id", "source_label", "purpose", "address_line_1", "address_line_2", "city",
-            "province", "postal_code", "country", "property_type",
+            "province", "postal_code", "country", "property_type", "ownership_title",
             "bedrooms", "bathrooms", "storeys", "floors", "parking", "locker",
             "garage", "lot_size", "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
             "description",
