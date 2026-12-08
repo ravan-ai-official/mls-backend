@@ -244,6 +244,33 @@ class SubmissionEditTests(SimpleTestCase):
                 self.assertIn(name, fields)
         self.assertNotIn("original_purchase_price", PublicListingSubmissionSerializer.Meta.fields)
 
+    def test_condo_apartment_needs_floor_and_locker(self):
+        response, subject = self.patch({"property_type": "Condo Apartment"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("floors", response.data)
+        self.assertIn("locker", response.data)
+        subject.save.assert_not_called()
+
+    def test_switch_to_condo_clears_house_details(self):
+        house = submission(property_type="Detached", storeys=2, garage="2-car", lot_size="40 x 110", floors="", locker="")
+        response, subject = self.patch(
+            {"property_type": "Condo Apartment", "floors": "12", "locker": "1 owned"}, subject=house
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((subject.storeys, subject.garage, subject.lot_size), (None, "", ""))
+        self.assertEqual((subject.floors, subject.locker), ("12", "1 owned"))
+
+    def test_switch_to_house_clears_condo_details(self):
+        condo = submission(property_type="Condo Apartment", floors="12", locker="1 owned", storeys=None, garage="")
+        response, subject = self.patch({"property_type": "Townhouse", "storeys": 3}, subject=condo)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((subject.floors, subject.locker, subject.storeys), ("", "", 3))
+
+    def test_unrelated_edit_of_old_condo_is_not_blocked(self):
+        old = submission(property_type="Condo Apartment", floors="", locker="")
+        response, _ = self.patch({"city": "Toronto"}, subject=old)
+        self.assertEqual(response.status_code, 200)
+
     def test_empty_body_saves_nothing(self):
         response, subject = self.patch({})
         self.assertEqual(response.status_code, 200)

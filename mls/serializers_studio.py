@@ -5,7 +5,7 @@ from rest_framework import serializers
 
 from mls.models import Content, ListingSubmission, ListingSubmissionMedia, PreComProperty
 from mls.serializers_precon import _featured_image_url
-from mls.serializers import clean_text_list
+from mls.serializers import clean_text_list, is_condo_apartment
 from mls.services.precon_form import FormMetaError, clean_form_meta
 
 # Content statuses a Studio editor can choose. "active" is legacy-only.
@@ -256,9 +256,39 @@ class StudioSubmissionUpdateSerializer(serializers.ModelSerializer):
             value = attrs.get(field)
             if value is not None and (value < 0 or value > 50):
                 errors[field] = "Enter a number from 0 to 50."
+        errors.update(self._assignment_layout(attrs))
         if errors:
             raise serializers.ValidationError(errors)
         return attrs
+
+    def _assignment_layout(self, attrs) -> dict:
+        """Same rules as the public form (assignment_required_fields): a condo
+        apartment needs its floor and locker; any other home has storeys and a
+        garage. Changing the type between the two clears the details the new
+        type doesn't have, unless the edit sets them itself."""
+        instance = self.instance
+        if instance is None or getattr(instance, "purpose", None) != ListingSubmission.Purpose.ASSIGNMENT:
+            return {}
+
+        def merged(field):
+            return attrs[field] if field in attrs else getattr(instance, field, None)
+
+        condo = is_condo_apartment(merged("property_type"))
+        if "property_type" in attrs and condo != is_condo_apartment(getattr(instance, "property_type", None)):
+            stale = ("storeys", "garage", "lot_size") if condo else ("floors", "locker")
+            for field in stale:
+                if field not in attrs and getattr(instance, field, None) not in (None, ""):
+                    attrs[field] = None if field == "storeys" else ""
+
+        errors = {}
+        if condo and {"property_type", "floors", "locker"} & attrs.keys():
+            for field, message in (
+                ("floors", "Enter the floor the unit is on."),
+                ("locker", "Enter locker details (or None)."),
+            ):
+                if not str(merged(field) or "").strip():
+                    errors[field] = message
+        return errors
 
 
 class SubmissionDecisionSerializer(serializers.Serializer):
