@@ -19,7 +19,7 @@ from urllib.parse import urlencode, urlsplit
 from django.db.models import Q
 
 from mls.models import Content, ListingSubmission, PreComProperty, Property
-from mls.services.openai_client import OpenAIError, chat, is_configured, search_model
+from mls.services.openai_client import OpenAIError, chat_first, is_configured, search_models
 from mls.services.query_helpers import city_match_q
 
 logger = logging.getLogger(__name__)
@@ -518,7 +518,7 @@ def answer_question(question: str) -> AssistResult:
     context = site_context(question)
     started = time.monotonic()
     try:
-        result = chat(
+        result = chat_first(
             [
                 {"role": "system", "content": SYSTEM},
                 {
@@ -526,11 +526,11 @@ def answer_question(question: str) -> AssistResult:
                     "content": json.dumps({"question": question, "context": context}, default=str),
                 },
             ],
-            model=search_model(),
+            models=search_models(),
+            timeouts=(9, 12),
             json_schema=SCHEMA,
             schema_name="assist",
             max_tokens=500,
-            timeout=20,
         )
     except OpenAIError as exc:
         logger.warning("ai assist fallback: %s", exc)

@@ -5,7 +5,8 @@ three calls we make are plain JSON POSTs. Everything is configured from env:
 
 - ``GEMINI_API_KEY`` (or ``OPENAI_API_KEY``) is required to enable any AI feature
 - ``OPENAI_BASE_URL`` (default ``https://api.openai.com/v1``)
-- ``OPENAI_SEARCH_MODEL`` — model that turns a search sentence into filters
+- ``OPENAI_SEARCH_MODEL`` — comma-separated models that turn a search sentence
+  into filters, tried in order (default: Gemini 3.8 Flash, then 3.5 Flash)
 - ``OPENAI_SUMMARY_MODEL`` — comma-separated, tried in order for summaries
 - ``OPENAI_EMBEDDING_MODEL`` / ``OPENAI_EMBEDDING_DIMENSIONS`` — listing vectors
 
@@ -25,7 +26,10 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_CHAT_MODEL = "gpt-4.1-mini"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_CHAT_MODEL = "gemini-3.8-flash"
-_USABLE_GEMINI_MODELS = {GEMINI_CHAT_MODEL}
+# Tried when the main model is busy (503), slow or down: a search should not
+# wait on one overloaded model.
+GEMINI_BACKUP_MODEL = "gemini-3.5-flash"
+_USABLE_GEMINI_MODELS = {GEMINI_CHAT_MODEL, GEMINI_BACKUP_MODEL}
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 DEFAULT_EMBEDDING_DIMENSIONS = 512
 
@@ -64,20 +68,34 @@ def using_gemini() -> bool:
     return "generativelanguage.googleapis.com" in base_url()
 
 
-def search_model() -> str:
-    explicit = os.environ.get("OPENAI_SEARCH_MODEL", "").strip()
-    if using_gemini() and explicit in _USABLE_GEMINI_MODELS:
-        return explicit
+def _model_list(raw: str) -> list[str]:
+    seen: list[str] = []
+    for name in (m.strip() for m in raw.split(",")):
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def search_models() -> list[str]:
+    """Models for structured answers (search, assistant, valuation), in order."""
+    explicit = _model_list(os.environ.get("OPENAI_SEARCH_MODEL", ""))
     if using_gemini():
-        return GEMINI_CHAT_MODEL
-    return explicit or DEFAULT_CHAT_MODEL
+        chosen = [m for m in explicit if m in _USABLE_GEMINI_MODELS] or [GEMINI_CHAT_MODEL]
+        if GEMINI_BACKUP_MODEL not in chosen:
+            chosen.append(GEMINI_BACKUP_MODEL)
+        return chosen
+    return explicit or [DEFAULT_CHAT_MODEL]
+
+
+def search_model() -> str:
+    return search_models()[0]
 
 
 def summary_models() -> list[str]:
-    raw = os.environ.get("OPENAI_SUMMARY_MODEL", "").strip()
+    raw = _model_list(os.environ.get("OPENAI_SUMMARY_MODEL", ""))
     if raw:
-        return [m.strip() for m in raw.split(",") if m.strip()]
-    return [GEMINI_CHAT_MODEL if using_gemini() else DEFAULT_CHAT_MODEL]
+        return raw
+    return [GEMINI_CHAT_MODEL, GEMINI_BACKUP_MODEL] if using_gemini() else [DEFAULT_CHAT_MODEL]
 
 
 def embedding_model() -> str:
@@ -161,6 +179,32 @@ def chat(
         completion_tokens=int(usage.get("completion_tokens") or 0),
         raw=data,
     )
+
+
+def chat_first(
+    messages: list[dict[str, str]],
+    *,
+    models: list[str],
+    timeouts: tuple[float, ...],
+    **kwargs: Any,
+) -> ChatResult:
+    """``chat`` on each model in turn until one answers.
+
+    ``timeouts`` is per attempt; the last value repeats. A refusal is final:
+    another model would only be asked the same thing.
+    """
+    if not models:
+        raise OpenAIError("no model configured.")
+    last: OpenAIError | None = None
+    for index, model in enumerate(models):
+        timeout = timeouts[min(index, len(timeouts) - 1)]
+        try:
+            return chat(messages, model=model, timeout=timeout, **kwargs)
+        except OpenAIError as exc:
+            if str(exc).startswith("model refused"):
+                raise
+            last = OpenAIError(f"{model}: {exc}") if last is None else OpenAIError(f"{last} | {model}: {exc}")
+    raise last  # type: ignore[misc]
 
 
 def embed(texts: list[str], *, timeout: float = 30) -> list[list[float]]:

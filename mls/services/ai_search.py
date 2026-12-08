@@ -34,7 +34,8 @@ PROMPT_VERSION = "v1"
 MAX_QUERY_CHARS = 300
 PARSE_CACHE_TTL = 24 * 60 * 60
 CITY_CACHE_TTL = 60 * 60
-PARSE_TIMEOUT_SECONDS = 20
+# Per model: the main model gets 9s, the backup the rest of the request budget.
+PARSE_TIMEOUTS_SECONDS = (9, 12)
 
 PROPERTY_TYPES = ["Detached", "Semi-Detached", "Townhome", "Condo"]
 SORTS = ["newest", "price-asc", "price-desc", "beds-desc", "sqft-desc"]
@@ -304,6 +305,16 @@ _LOCAL_TRAITS = (
     ("big", "large"),
 )
 
+# Phrases that mean something without naming a filter: (pattern, beds floor,
+# what to search for semantically).
+_LOCAL_INTENTS = (
+    (r"\bfamil(?:y|ies)\b", 3, "family-friendly, near schools and parks"),
+    (r"\b(?:starter|first)[ -]?(?:home|house)\b|\bfirst[- ]time buyers?\b", None, "starter home"),
+    (r"\binvest(?:ment|or)?\b|\b(?:rental )?income\b", None, "income potential"),
+    (r"\bluxury\b", None, "luxury"),
+    (r"\bretire(?:ment|e|es)?\b|\bdownsiz", None, "low maintenance"),
+)
+
 
 def _local_money(chunk: str) -> int | None:
     match = re.search(r"(\d+(?:\.\d+)?)\s*(k|m|million)?", chunk.replace(",", ""), re.I)
@@ -362,6 +373,12 @@ def local_filters(text: str) -> dict[str, Any]:
     for needle, label in _LOCAL_TRAITS:
         if re.search(rf"\b{needle}\b", low) and label not in traits:
             traits.append(label)
+    for pattern, beds_floor, label in _LOCAL_INTENTS:
+        if re.search(pattern, low):
+            if beds_floor and filters["beds_min"] is None:
+                filters["beds_min"] = beds_floor
+            if label not in traits:
+                traits.append(label)
     if traits:
         filters["semantic_text"] = ", ".join(traits)
     return filters
@@ -405,16 +422,16 @@ def parse_search_query(text: str, current: Any = None) -> ParseResult:
 
     started = time.monotonic()
     try:
-        result = openai_client.chat(
+        result = openai_client.chat_first(
             [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_message},
             ],
-            model=openai_client.search_model(),
+            models=openai_client.search_models(),
+            timeouts=PARSE_TIMEOUTS_SECONDS,
             json_schema=FILTER_SCHEMA,
             schema_name="home_search_filters",
             max_tokens=600,
-            timeout=PARSE_TIMEOUT_SECONDS,
         )
         parsed = json.loads(result.content)
     except (openai_client.OpenAIError, ValueError) as exc:

@@ -246,3 +246,68 @@ class ListingSummaryOpenAITests(TestCase):
     def test_incomplete_summary_is_an_error(self, _chat):
         with self.assertRaises(ai_listing_summary.AISummaryGenerationError):
             ai_listing_summary.generate_listing_summary({})
+
+
+GEMINI_ENV = {"GEMINI_API_KEY": "test-key", "OPENAI_API_KEY": "", "OPENAI_BASE_URL": "", "OPENAI_SEARCH_MODEL": ""}
+
+
+class BackupModelTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    @mock.patch.dict(os.environ, GEMINI_ENV)
+    def test_gemini_search_models_have_a_backup(self):
+        self.assertEqual(
+            openai_client.search_models(),
+            [openai_client.GEMINI_CHAT_MODEL, openai_client.GEMINI_BACKUP_MODEL],
+        )
+        self.assertEqual(openai_client.search_model(), openai_client.GEMINI_CHAT_MODEL)
+
+    @mock.patch.dict(os.environ, {**GEMINI_ENV, "OPENAI_SEARCH_MODEL": "gemini-3.5-flash, made-up-model"})
+    def test_search_model_setting_keeps_only_known_gemini_models(self):
+        self.assertEqual(openai_client.search_models(), ["gemini-3.5-flash"])
+
+    @mock.patch.dict(os.environ, GEMINI_ENV)
+    @mock.patch.object(openai_client, "chat")
+    def test_busy_main_model_uses_the_backup(self, chat):
+        busy = OpenAIError("[HTTP 503] This model is currently experiencing high demand.")
+        chat.side_effect = [busy, _model_reply(property_type="Condo", city="Toronto")]
+
+        result = ai_search.parse_search_query("condo in toronto with a view")
+
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.filters["property_type"], "Condo")
+        self.assertEqual(
+            [c.kwargs["model"] for c in chat.call_args_list],
+            [openai_client.GEMINI_CHAT_MODEL, openai_client.GEMINI_BACKUP_MODEL],
+        )
+        self.assertEqual([c.kwargs["timeout"] for c in chat.call_args_list], [9, 12])
+
+    @mock.patch.dict(os.environ, GEMINI_ENV)
+    @mock.patch.object(openai_client, "chat", side_effect=OpenAIError("network error: Read timed out."))
+    def test_both_models_down_still_reads_the_sentence(self, chat):
+        result = ai_search.parse_search_query("i want a family home tell me")
+
+        self.assertEqual(chat.call_count, 2)
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.filters["beds_min"], 3)
+        self.assertIn("family-friendly", result.filters["semantic_text"])
+        self.assertIn(openai_client.GEMINI_BACKUP_MODEL, result.error)
+
+    @mock.patch.object(openai_client, "chat", side_effect=OpenAIError("model refused: no"))
+    def test_refusal_is_not_retried(self, chat):
+        with self.assertRaises(OpenAIError):
+            openai_client.chat_first([], models=["a", "b"], timeouts=(1,))
+        self.assertEqual(chat.call_count, 1)
+
+
+class LocalIntentTests(TestCase):
+    def test_family_sets_a_bedroom_floor_unless_given(self):
+        self.assertEqual(ai_search.local_filters("family home")["beds_min"], 3)
+        self.assertEqual(ai_search.local_filters("2 bed condo for a small family")["beds_min"], 2)
+
+    def test_everyday_phrases_become_semantic_text(self):
+        self.assertEqual(ai_search.local_filters("a starter home")["semantic_text"], "starter home")
+        self.assertEqual(ai_search.local_filters("investment property")["semantic_text"], "income potential")
+        self.assertEqual(ai_search.local_filters("somewhere to retire")["semantic_text"], "low maintenance")
+        self.assertIsNone(ai_search.local_filters("tell me something")["semantic_text"])
