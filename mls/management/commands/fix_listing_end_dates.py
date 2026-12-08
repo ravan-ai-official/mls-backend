@@ -10,6 +10,11 @@ Listings from other boards (Cornerstone, Hamilton, Ottawa, ...) are only on
 DDF, which has no expiry date, so their dates can't be recovered; the
 command reports how many there are.
 
+Sold TRREB homes get the same treatment: their sold date was AMPRE's
+CloseDate, the closing (often months after the sale, so a home sold in
+November showed "Sold: Jan 2027" and "Sold today"). It becomes
+PurchaseContractDate, the day the deal went firm.
+
     python manage.py fix_listing_end_dates            # dry run: what would change
     python manage.py fix_listing_end_dates --apply
 """
@@ -19,10 +24,11 @@ from datetime import timedelta
 
 from django.core.management.base import BaseCommand
 from django.db.models import Q
+from django.utils import timezone
 
 from mls.models import Property
 from mls.services.listing_merge import fetch_ampre_rows
-from mls.services.listing_refresh import _ampre_status_date
+from mls.services.listing_refresh import _ampre_sold_date, _ampre_status_date
 
 OFF_MARKET = ("Expired", "Cancelled", "Canceled", "Terminated", "Withdrawn", "Suspended", "Delete", "Deleted", "Hold")
 BATCH = 400
@@ -40,11 +46,15 @@ def is_trreb(mls: str) -> bool:
 
 
 class Command(BaseCommand):
-    help = "Copy real end dates from AMPRE onto off-market TRREB listings (dry run unless --apply)."
+    help = "Copy real end and sold dates from AMPRE onto TRREB listings (dry run unless --apply)."
 
     def add_arguments(self, parser):
         parser.add_argument("--apply", action="store_true", help="Write the corrected dates.")
         parser.add_argument("--limit", type=int, default=0, help="Check at most this many TRREB rows (0 = all).")
+        parser.add_argument(
+            "--sold-days", type=int, default=730,
+            help="Correct sold dates of homes sold (by our current date) within this many days, or closing later.",
+        )
 
     def handle(self, *args, **options):
         apply = options["apply"]
@@ -116,4 +126,48 @@ class Command(BaseCommand):
         self.stdout.write(
             f"{len(other):,} listings from other boards keep their dates: DDF, their only source, "
             "has no expiry date. New ones get the date they were last seen on DDF."
+        )
+        self.fix_sold_dates(apply, options["sold_days"], options["limit"])
+
+    def fix_sold_dates(self, apply, days, limit):
+        since = timezone.localdate() - timedelta(days=max(days, 1))
+        rows = [
+            p for p in Property.objects.filter(close_date__gte=since, is_manual=False)
+            .exclude(category_type__in=[Property.EXCLUSIVE, Property.PRE_CONN])
+            .only("id", "listing_key", "listing_id", "close_date")
+            if is_trreb(_mls(p))
+        ]
+        if limit:
+            rows = rows[:limit]
+        today = timezone.localdate()
+        future = sum(1 for p in rows if p.close_date > today)
+        self.stdout.write(
+            f"\nSold TRREB homes since {since}: {len(rows):,} ({future:,} with a sold date in the future)."
+        )
+        changed = 0
+        examples = []
+        for start in range(0, len(rows), BATCH):
+            batch = rows[start:start + BATCH]
+            by_mls = fetch_ampre_rows(sorted({_mls(p) for p in batch}))
+            to_save = []
+            for prop in batch:
+                row = by_mls.get(_mls(prop))
+                sold = _ampre_sold_date(row) if row else None
+                if not sold or sold == prop.close_date:
+                    continue
+                if len(examples) < 10:
+                    examples.append(f"  {_mls(prop)}: {prop.close_date} -> {sold}")
+                prop.close_date = sold
+                to_save.append(prop)
+            changed += len(to_save)
+            if apply and to_save:
+                Property.objects.bulk_update(to_save, ["close_date"], batch_size=500)
+            done = min(start + BATCH, len(rows))
+            if done % 4000 < BATCH or done == len(rows):
+                self.stdout.write(f"  checked {done:,}/{len(rows):,}; {changed:,} sold dates to correct")
+        for line in examples:
+            self.stdout.write(line)
+        self.stdout.write(
+            self.style.SUCCESS(f"Corrected {changed:,} sold dates.") if apply
+            else f"Sold dates to correct: {changed:,}. Dry run: nothing written."
         )

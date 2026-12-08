@@ -34,6 +34,7 @@ SELECT_FIELDS_CORE = [
     "OriginalListPrice",
     "ClosePrice",
     "CloseDate",
+    "PurchaseContractDate",
     "PreviousListPrice",
     "PriceChangeTimestamp",
     "UnparsedAddress",
@@ -235,6 +236,22 @@ def _ampre_status_date(row):
     return _dt(row.get("ModificationTimestamp"))
 
 
+def _ampre_sold_date(row):
+    """The day the home sold: PurchaseContractDate (the firm deal), the date
+    the board and HouseSigma show. TRREB's CloseDate is the closing, often
+    months later ("Sold: Jan 2027" for a home sold in Nov 2026), so it is used
+    only when it has already passed."""
+    if not (row.get("CloseDate") or row.get("PurchaseContractDate")):
+        return None
+    sold = _date(row.get("PurchaseContractDate"))
+    if sold:
+        return sold
+    closing = _date(row.get("CloseDate"))
+    if closing and closing <= timezone.localdate():
+        return closing
+    return _date(row.get("UnavailableDate")) or closing
+
+
 def last_confirmed_on_ddf(prop: Property):
     """Latest moment a listing is known to have still been on DDF: its last
     DDF change, or the last nightly check that found it. DDF gives no expiry
@@ -423,7 +440,7 @@ def map_ampre_row(row: dict) -> dict:
         "list_price": _dec(row.get("ListPrice")),
         "original_list_price": _dec(row.get("OriginalListPrice")),
         "close_price": _dec(row.get("ClosePrice")),
-        "close_date": _date(row.get("CloseDate")),
+        "close_date": _ampre_sold_date(row),
         "previous_list_price": _dec(row.get("PreviousListPrice")),
         "price_change_timestamp": _dt(row.get("PriceChangeTimestamp")),
         "unparsed_address": _str_or_join(row.get("UnparsedAddress")),

@@ -203,7 +203,10 @@ class Command(BaseCommand):
             )
             closed_extra = (
                 f"and {TYPE_CLAUSE} "
-                f"and CloseDate ge {start} and CloseDate le {end}"
+                f"and ((CloseDate ge {start} and CloseDate le {end}) "
+                # Sold homes whose closing is still ahead (PurchaseContractDate
+                # is the sale; CloseDate the closing, often months later).
+                f"or (PurchaseContractDate ge {start} and PurchaseContractDate le {end}))"
             )
             delisted_extra = (
                 f"and {TYPE_CLAUSE} "
@@ -245,7 +248,10 @@ class Command(BaseCommand):
             )
             closed_extra = (
                 f"and {TYPE_CLAUSE} "
-                f"and CloseDate ge {start} and CloseDate le {end}"
+                f"and ((CloseDate ge {start} and CloseDate le {end}) "
+                # Sold homes whose closing is still ahead (PurchaseContractDate
+                # is the sale; CloseDate the closing, often months later).
+                f"or (PurchaseContractDate ge {start} and PurchaseContractDate le {end}))"
             )
             delisted_extra = (
                 f"and {TYPE_CLAUSE} "

@@ -333,3 +333,80 @@ class ContractDateStartTests(TestCase):
         self.assertEqual(old["listing_id"], "W13775074")
         self.assertEqual(old["date_start"].astimezone(TORONTO).date(), date(2026, 9, 11))
         self.assertEqual(old["date_end"].astimezone(TORONTO).date(), date(2026, 12, 7))
+
+
+SOLD_W14084446 = {
+    "ListingKey": "W14084446", "StandardStatus": "Closed", "MlsStatus": "Sold",
+    "ClosePrice": 762500.0, "CloseDate": "2027-01-27", "PurchaseContractDate": "2026-11-23",
+    "UnavailableDate": "2026-11-24", "LivingAreaRange": "700-1100",
+}
+
+
+class SoldDateTests(SimpleTestCase):
+    """5537 Linwell Place (W14084446) sold 2026-11-23; CloseDate 2027-01-27 is
+    the closing. The card said "Sold today" and "Sold date: Jan 2027"."""
+
+    def test_sold_date_is_the_firm_deal_not_the_closing(self):
+        from mls.services.listing_refresh import _ampre_sold_date
+
+        self.assertEqual(_ampre_sold_date(SOLD_W14084446), date(2026, 11, 23))
+
+    def test_without_a_deal_date_a_past_closing_is_used(self):
+        from mls.services.listing_refresh import _ampre_sold_date
+
+        row = {"CloseDate": "2025-05-01", "UnavailableDate": "2025-03-01"}
+        self.assertEqual(_ampre_sold_date(row), date(2025, 5, 1))
+
+    def test_without_a_deal_date_a_future_closing_falls_back_to_unavailable(self):
+        from mls.services.listing_refresh import _ampre_sold_date
+
+        row = {"CloseDate": "2099-01-27", "UnavailableDate": "2026-11-24"}
+        self.assertEqual(_ampre_sold_date(row), date(2026, 11, 24))
+
+    def test_an_unsold_listing_has_no_sold_date(self):
+        from mls.services.listing_refresh import _ampre_sold_date
+
+        self.assertIsNone(_ampre_sold_date({"StandardStatus": "Active", "UnavailableDate": "2026-11-24"}))
+
+    def test_ampre_mapping_uses_it(self):
+        self.assertEqual(listing_refresh.map_ampre_row(SOLD_W14084446)["close_date"], date(2026, 11, 23))
+
+
+@patch("mls.management.commands.fix_listing_end_dates.fetch_ampre_rows")
+class FixSoldDatesTests(TestCase):
+    def test_closing_dates_become_sale_dates(self, fetch):
+        sold = _ddf_listing(listing_key="30408695", listing_id="W14084446", standard_status="Closed",
+                            close_date=date(2027, 1, 27))
+        other = _ddf_listing(listing_key="1", listing_id="40000001", standard_status="Closed",
+                             close_date=date(2026, 11, 2))
+        fetch.return_value = {"W14084446": SOLD_W14084446}
+        out = io.StringIO()
+        call_command("fix_listing_end_dates", stdout=out)
+        sold.refresh_from_db()
+        self.assertEqual(sold.close_date, date(2027, 1, 27))  # dry run
+        self.assertIn("1 with a sold date in the future", out.getvalue())
+        self.assertIn("Sold dates to correct: 1", out.getvalue())
+
+        call_command("fix_listing_end_dates", apply=True, stdout=io.StringIO())
+        sold.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual(sold.close_date, date(2026, 11, 23))
+        self.assertEqual(other.close_date, date(2026, 11, 2))
+
+
+class EnrichSoldSizeTests(TestCase):
+    def test_sold_homes_without_a_size_get_ampre_range(self):
+        prop = _ddf_listing(listing_key="30408695", listing_id="W14084446", standard_status="Closed",
+                            close_date=date(2026, 11, 23), kitchens=1, list_office_name="X",
+                            washrooms_json=[{"pieces": 2}])
+        active = _ddf_listing(listing_key="2", listing_id="W2000000", kitchens=1, list_office_name="X",
+                              washrooms_json=[{"pieces": 2}])
+        with patch("mls.services.listing_merge.fetch_ampre_rows",
+                   return_value={"W14084446": SOLD_W14084446, "W2000000": {**SOLD_W14084446, "ListingKey": "W2000000"}}) as fetch:
+            call_command("enrich_listings_from_ampre", sold=True, stdout=io.StringIO())
+        prop.refresh_from_db()
+        active.refresh_from_db()
+        self.assertEqual((prop.living_area_minimum, prop.living_area_maximum), (700, 1100))
+        self.assertEqual(prop.close_date, date(2026, 11, 23))  # enrichment never moves dates
+        self.assertIsNone(active.living_area_minimum)  # --sold leaves active rows alone
+        fetch.assert_called_once_with(["W14084446"])
