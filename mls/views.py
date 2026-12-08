@@ -682,6 +682,8 @@ class PropertyInquiryAPIView(APIView):
     """
 
     permission_classes = [AllowAny]
+    # Multipart only for the optional attachment; everything else is JSON.
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     @extend_schema(
         summary="Create a property inquiry",
@@ -756,6 +758,10 @@ class ListingSubmissionListCreateAPIView(APIView):
         serializer = ListingSubmissionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         submission = serializer.save(submitted_by=request.user)
+        if submission.purpose == ListingSubmission.Purpose.ASSIGNMENT:
+            from mls.services.assignment_geocode import ensure_assignment_coordinates
+
+            ensure_assignment_coordinates(submission)
         return Response(
             ListingSubmissionSerializer(submission, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
@@ -793,6 +799,9 @@ class ListingSubmissionDetailAPIView(APIView):
         serializer = ListingSubmissionSerializer(submission, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         submission = serializer.save()
+        from mls.services.assignment_geocode import refresh_assignment_coordinates
+
+        refresh_assignment_coordinates(submission, serializer.validated_data.keys())
         return Response(ListingSubmissionSerializer(submission, context={"request": request}).data)
 
 
@@ -1001,6 +1010,49 @@ class PublicListingSubmissionDetailAPIView(APIView):
         if not submission:
             return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response(PublicListingSubmissionSerializer(submission, context={"request": request}).data)
+
+
+class PublicListingSubmissionDocumentAPIView(APIView):
+    """Release an assignment's buyer documents behind the phone gate.
+
+    POST {"type": "floor_plan" | "features_finishes" | "site_plan"}. Requires
+    a signed-in user with a verified phone, like pre-con documents. Returns
+    every file of that type: ``{"files": [{"name", "url"}]}``.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(tags=["Listing submissions"], summary="Get an assignment's floor plans or documents")
+    def post(self, request, pk):
+        from mls.serializers import PUBLIC_ASSIGNMENT_DOCUMENT_TYPES
+
+        doc_type = str(request.data.get("type") or "").strip()
+        if doc_type not in PUBLIC_ASSIGNMENT_DOCUMENT_TYPES:
+            return Response(
+                {"detail": "type must be one of floor_plan, features_finishes, site_plan."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        submission = _public_submissions().filter(pk=pk).first()
+        if not submission:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        if not request.user.phone_verified:
+            return Response(
+                {"detail": "Verify your phone number to view this document."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        files = []
+        for item in submission.media.all():
+            if item.media_type != doc_type:
+                continue
+            try:
+                url = item.file.url
+            except (ValueError, AttributeError):
+                continue
+            if url:
+                files.append({"name": (item.file.name or "").rsplit("/", 1)[-1], "url": url})
+        if not files:
+            return Response({"detail": "This document is not available yet."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"files": files})
 
 
 def similar_public_submissions(submission, limit: int = 4) -> list:

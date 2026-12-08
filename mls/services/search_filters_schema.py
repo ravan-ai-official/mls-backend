@@ -362,7 +362,14 @@ _ASSIGNMENT_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
         "association_fee_min",
         "association_fee_max",
     ],
+    "condo_townhouse": [
+        "stories_min",
+        "stories_max",
+        "association_fee_min",
+        "association_fee_max",
+    ],
     "condo": ["association_fee_min", "association_fee_max"],
+    "multiplex": ["stories_min", "stories_max"],
 }
 
 # Mirrors the public assignment form (components/sell/form.ts).
@@ -378,6 +385,19 @@ ASSIGNMENT_PROPERTY_TYPES = [
     "Other",
 ]
 ASSIGNMENT_OWNERSHIP_TITLES = ["Freehold", "Condo / Strata", "Leasehold", "Other"]
+# Assignment home-type chips, one per form property type (vacant land and
+# "Other" aside), keyed like the shared home types.
+ASSIGNMENT_HOME_TYPE_OPTIONS = [
+    {"value": "detached", "label": "Detached", "realtor_group": "residential"},
+    {"value": "semi", "label": "Semi-Detached", "realtor_group": "residential"},
+    {"value": "townhouse", "label": "Townhouse", "realtor_group": "residential"},
+    {"value": "condo_townhouse", "label": "Condo Townhouse", "realtor_group": "residential"},
+    {"value": "condo", "label": "Condo Apartment", "realtor_group": "condo"},
+    {"value": "multiplex", "label": "Multiplex", "realtor_group": "residential"},
+    {"value": "land", "label": "Vacant Land", "realtor_group": "land"},
+    {"value": "commercial", "label": "Commercial", "realtor_group": "commercial"},
+]
+ASSIGNMENT_HOME_TYPE_VALUES = [opt["value"] for opt in ASSIGNMENT_HOME_TYPE_OPTIONS]
 
 _PRECON_OWNERSHIP_TITLES = ["Freehold", "Condominium", "Leasehold", "POTL"]
 
@@ -815,7 +835,6 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "building_area_max",
                     "stories_min",
                     "stories_max",
-                    "common_interest",
                     "association_fee_min",
                     "association_fee_max",
                     "occupancy_year_min",
@@ -834,7 +853,6 @@ def get_search_filters_schema() -> dict[str, Any]:
                         not in {
                             "stories_min",
                             "stories_max",
-                            "common_interest",
                             "association_fee_min",
                             "association_fee_max",
                         }
@@ -844,9 +862,12 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "neighbourhood",
                     "garages",
                     "basement",
+                    # The assignment form no longer asks for ownership.
+                    "common_interest",
                 ],
                 "property_type_applicable": True,
-                "supported_property_types": list(SUPPORTED_HOME_TYPE_VALUES),
+                "supported_property_types": list(ASSIGNMENT_HOME_TYPE_VALUES),
+                "property_type_options": ASSIGNMENT_HOME_TYPE_OPTIONS,
                 "common_filters": [
                     "city",
                     "postal_code",
@@ -855,7 +876,6 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "occupancy_year_min",
                     "occupancy_year_max",
                     "builder_name",
-                    "common_interest",
                     "precon_property",
                     "has_parking",
                     "has_locker",

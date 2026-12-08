@@ -63,6 +63,10 @@ class SearchFiltersSchemaPreconTests(SimpleTestCase):
             if txn == "precon":
                 expected = ["detached", "semi", "townhouse", "freehold_townhouse",
                             "condo_townhouse", "stacked_townhouse", "condo"]
+            if txn == "assignment":
+                # The assignment form's own property types.
+                expected = ["detached", "semi", "townhouse", "condo_townhouse", "condo",
+                            "multiplex", "land", "commercial"]
             self.assertEqual(entry["supported_property_types"], expected)
         precon = schema["sheet_visibility_by_transaction"]["precon"]
         self.assertEqual(precon["inventory_kind"], "precon")

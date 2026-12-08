@@ -368,11 +368,13 @@ class AssignmentFilterAndFacetTests(TestCase):
         self.assertEqual(self.ids({"common_interest": "Condo / Strata"}), {self.condo.pk})
         self.assertEqual(self.ids({"common_interest": "Freehold,Leasehold"}), {self.house.pk})
 
-    def test_condo_townhouse_matches_both_types(self):
+    def test_condo_townhouse_is_a_townhouse_not_a_condo_apartment(self):
+        # Same as pre-con: "Condo" means a condo apartment.
         self.condo.property_type = "Condo townhouse"
         self.condo.save(update_fields=["property_type"])
         self.assertIn(self.condo.pk, self.ids({"home_type": "townhouse"}))
-        self.assertIn(self.condo.pk, self.ids({"home_type": "condo"}))
+        self.assertIn(self.condo.pk, self.ids({"home_type": "condo_townhouse"}))
+        self.assertNotIn(self.condo.pk, self.ids({"home_type": "condo"}))
 
     def test_facets_assignment_no_private_fields(self):
         body = APIClient().get(FACETS_URL, {"transaction_type": "assignment"}).json()

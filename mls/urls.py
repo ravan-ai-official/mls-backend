@@ -95,6 +95,7 @@ urlpatterns = [
     path('listing-submissions/public/', PublicListingSubmissionListAPIView.as_view(), name='listing-submission-public'),
     path('listing-submissions/public/<int:pk>/', PublicListingSubmissionDetailAPIView.as_view(), name='listing-submission-public-detail'),
     path('listing-submissions/public/<int:pk>/similar/', PublicListingSubmissionSimilarAPIView.as_view(), name='listing-submission-public-similar'),
+    path('listing-submissions/public/<int:pk>/document/', PublicListingSubmissionDocumentAPIView.as_view(), name='listing-submission-public-document'),
     path('listing-submissions/<int:pk>/', ListingSubmissionDetailAPIView.as_view(), name='listing-submission-detail'),
     path('listing-submissions/<int:pk>/media/', ListingSubmissionMediaUploadAPIView.as_view(), name='listing-submission-media'),
     path('listing-submissions/<int:pk>/submit/', ListingSubmissionSubmitAPIView.as_view(), name='listing-submission-submit'),

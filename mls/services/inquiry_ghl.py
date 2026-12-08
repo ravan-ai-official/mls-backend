@@ -96,6 +96,11 @@ def inquiry_detail_lines(inquiry: PropertyInquiry) -> list[str]:
         add(f"Min baths: {baths}")
 
     add(_detail_line("Timeline", inquiry.timeline))
+    if inquiry.attachment:
+        try:
+            add(f"Attached file: {inquiry.attachment.url}")
+        except Exception:  # storage misconfigured; the admin still has the file
+            add(f"Attached file: {inquiry.attachment.name}")
     add(_detail_line("Page URL", inquiry.page_url))
     if inquiry.pk:
         add(f"Inquiry ID (DB): {inquiry.pk}")

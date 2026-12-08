@@ -36,6 +36,7 @@ from mls.serializers_studio import (
     StudioSubmissionUpdateSerializer,
     SubmissionDecisionSerializer,
 )
+from mls.services.assignment_geocode import ensure_assignment_coordinates, refresh_assignment_coordinates
 from mls.services.precon_geocode import ensure_precon_coordinates
 from mls.services.precon_search_index import sync_precon_search_fields
 from mls.services.submission_notifications import send_submission_decision_email
@@ -381,6 +382,7 @@ class StudioSubmissionDetailAPIView(APIView):
             for field, value in serializer.validated_data.items():
                 setattr(submission, field, value)
             submission.save(update_fields=[*changed, "updated_at"])
+            refresh_assignment_coordinates(submission, changed)
         submission = _submission_queryset().get(pk=pk)
         data = StudioSubmissionDetailSerializer(submission).data
         data["allowed_decisions"] = sorted(ALLOWED_DECISIONS.get(submission.status, ()))
@@ -421,6 +423,9 @@ class StudioSubmissionDecisionAPIView(APIView):
             submission.precon_property = data["precon_property"]
             fields.append("precon_property")
         submission.save(update_fields=fields)
+        if decision == Status.APPROVED and submission.purpose == ListingSubmission.Purpose.ASSIGNMENT:
+            # Live now: it needs a pin for map search and "View on map".
+            ensure_assignment_coordinates(submission)
 
         emailed = send_submission_decision_email(submission) if data.get("notify", True) else False
         submission = _submission_queryset().get(pk=pk)

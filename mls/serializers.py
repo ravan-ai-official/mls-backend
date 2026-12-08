@@ -550,6 +550,33 @@ class UserFeedbackSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "status", "created_at"]
 
 
+INQUIRY_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
+_INQUIRY_ATTACHMENT_SIGNATURES = {
+    ".pdf": (b"%PDF-",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".webp": (b"RIFF",),
+}
+
+
+def validate_inquiry_attachment(upload):
+    """A PDF, JPEG, PNG or WebP of at most 10 MB whose bytes match its extension."""
+    import os
+
+    ext = os.path.splitext(upload.name or "")[1].lower()
+    signatures = _INQUIRY_ATTACHMENT_SIGNATURES.get(ext)
+    if not signatures:
+        raise serializers.ValidationError("Upload a PDF, JPEG, PNG or WebP file.")
+    if upload.size > INQUIRY_ATTACHMENT_MAX_BYTES:
+        raise serializers.ValidationError("Files must be 10 MB or smaller.")
+    head = upload.read(12)
+    upload.seek(0)
+    if not any(head.startswith(sig) for sig in signatures) or (ext == ".webp" and head[8:12] != b"WEBP"):
+        raise serializers.ValidationError("That file doesn't look like a PDF or image.")
+    return upload
+
+
 class PropertyInquirySerializer(serializers.ModelSerializer):
     # GAP-14: a VIP / newsletter registration legitimately has nothing to say,
     # and the rule that allows that lives in validate() below. The model field
@@ -560,6 +587,8 @@ class PropertyInquirySerializer(serializers.ModelSerializer):
     # validate() apply the real rule: >=10 chars for an ordinary inquiry,
     # a substituted sentence for a registration.
     message = serializers.CharField(allow_blank=True, required=False, default="")
+    # Write-only: the file's URL is for staff, never echoed to the visitor.
+    attachment = serializers.FileField(write_only=True, required=False, allow_null=True)
 
     class Meta:
         model = PropertyInquiry
@@ -580,6 +609,7 @@ class PropertyInquirySerializer(serializers.ModelSerializer):
             "bathrooms_min",
             "timeline",
             "metadata_json",
+            "attachment",
             "page_url",
             "listing_key",
             "project",
@@ -605,7 +635,14 @@ class PropertyInquirySerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate_attachment(self, value):
+        if not value:
+            return None
+        return validate_inquiry_attachment(value)
+
     def validate(self, attrs):
+        if attrs.get("attachment") and attrs.get("intent") != "sell_assignment":
+            raise serializers.ValidationError({"attachment": "Files can only be sent with an assignment enquiry."})
         # VIP / newsletter-only signups do not need a 10-char message.
         is_registration = bool(
             attrs.get("project") or attrs.get("is_vip_list") or attrs.get("newsletter_opt_in")
@@ -660,6 +697,76 @@ class ListingSubmissionMediaSerializer(serializers.ModelSerializer):
         return value
 
 
+ASSIGNMENT_LIST_MAX_ITEMS = 30
+ASSIGNMENT_LIST_ITEM_MAX = 200
+
+
+def clean_text_list(value, label: str) -> list[str]:
+    """A list of short lines (incentives, amenities, key features): trimmed,
+    blanks and repeats dropped, bounded. Raises ValidationError on bad shape."""
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise serializers.ValidationError(f"Send {label} as a list.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise serializers.ValidationError(f"Each item in {label} must be text.")
+        text = " ".join(item.split())
+        if not text or text.lower() in seen:
+            continue
+        if len(text) > ASSIGNMENT_LIST_ITEM_MAX:
+            raise serializers.ValidationError(f"Keep each item in {label} under {ASSIGNMENT_LIST_ITEM_MAX} characters.")
+        seen.add(text.lower())
+        cleaned.append(text)
+    if len(cleaned) > ASSIGNMENT_LIST_MAX_ITEMS:
+        raise serializers.ValidationError(f"Add at most {ASSIGNMENT_LIST_MAX_ITEMS} {label}.")
+    return cleaned
+
+
+def is_condo_apartment(property_type: str | None) -> bool:
+    """Condo apartments have a floor (and a unit); other homes have storeys and a lot."""
+    text = (property_type or "").lower()
+    return ("condo" in text and "town" not in text) or "apartment" in text
+
+
+def assignment_required_fields(property_type: str | None) -> dict[str, str]:
+    """Every field an assignment must have before it can be saved, with the
+    message shown when it is missing. Mirrors components/sell/form.ts."""
+    required = {
+        "property_type": "Choose a property type.",
+        "address_line_1": "Enter the street address.",
+        "city": "Enter the city.",
+        "postal_code": "Enter a postal code.",
+        "bedrooms": "Enter the number of bedrooms.",
+        "bathrooms": "Enter the number of bathrooms.",
+        "interior_area_sqft": "Enter the interior size.",
+        "parking": "Enter parking details (or None).",
+        "locker": "Enter locker details (or None).",
+        "garage": "Enter garage details (or None).",
+        "maintenance_fees": "Enter the maintenance fee (0 if none).",
+        "project_name": "Enter the pre-construction project name.",
+        "builder_name": "Enter the builder name.",
+        "agreement_date": "Enter the agreement date.",
+        "occupancy_date": "Enter the expected occupancy date.",
+        "original_purchase_price": "Enter the original purchase price.",
+        "deposit_paid": "Enter the deposit paid.",
+        "assignment_fee": "Enter the assignment fee.",
+        "signing_amount": "Enter the signing amount.",
+        "asking_price": "Enter an asking price.",
+        "available_from": "Enter the possession date.",
+        "description": "Enter a short description.",
+    }
+    if is_condo_apartment(property_type):
+        required["floors"] = "Enter the floor the unit is on."
+        required["address_line_2"] = "Enter the unit number."
+    else:
+        required["storeys"] = "Enter the number of storeys."
+        required["lot_size"] = "Enter the lot size."
+    return required
+
+
 class ListingSubmissionSerializer(serializers.ModelSerializer):
     media = ListingSubmissionMediaSerializer(many=True, read_only=True)
     submitter_type_label = serializers.CharField(source="get_submitter_type_display", read_only=True)
@@ -678,12 +785,22 @@ class ListingSubmissionSerializer(serializers.ModelSerializer):
             "agreement_date", "occupancy_date", "original_purchase_price", "deposit_paid",
             "assignment_fee", "signing_amount", "consent_to_advertise", "contact_name", "contact_email",
             "contact_phone", "ownership_confirmed", "publication_consent", "review_note",
+            "incentives", "amenities", "key_features",
             "submitted_at", "reviewed_at", "created_at", "updated_at", "media",
         ]
         read_only_fields = [
             "id", "status", "review_note", "submitted_at", "reviewed_at", "created_at",
             "updated_at", "media",
         ]
+
+    def validate_incentives(self, value):
+        return clean_text_list(value, "incentives")
+
+    def validate_amenities(self, value):
+        return clean_text_list(value, "amenities")
+
+    def validate_key_features(self, value):
+        return clean_text_list(value, "key features")
 
     def validate(self, attrs):
         instance = getattr(self, "instance", None)
@@ -703,12 +820,7 @@ class ListingSubmissionSerializer(serializers.ModelSerializer):
             return getattr(instance, field, None) if instance else None
 
         if merged("purpose") == ListingSubmission.Purpose.ASSIGNMENT:
-            required = {
-                "project_name": "Enter the pre-construction project name.",
-                "builder_name": "Enter the builder name.",
-                "occupancy_date": "Enter the expected occupancy date.",
-                "original_purchase_price": "Enter the original purchase price.",
-            }
+            required = assignment_required_fields(merged("property_type"))
             errors = {}
             for field, message in required.items():
                 value = merged(field)
@@ -719,17 +831,27 @@ class ListingSubmissionSerializer(serializers.ModelSerializer):
         return attrs
 
 
+# Buyer documents an assignment page offers (behind the phone gate). Supporting
+# documents stay private to the review team.
+PUBLIC_ASSIGNMENT_DOCUMENT_TYPES = (
+    ListingSubmissionMedia.MediaType.FLOOR_PLAN,
+    ListingSubmissionMedia.MediaType.FEATURES_FINISHES,
+    ListingSubmissionMedia.MediaType.SITE_PLAN,
+)
+
+
 class PublicListingSubmissionSerializer(serializers.ModelSerializer):
     """Safe public representation: no owner contact or private documents."""
 
     media = serializers.SerializerMethodField()
+    documents = serializers.SerializerMethodField()
     source_label = serializers.CharField(source="get_submitter_type_display", read_only=True)
 
     class Meta:
         model = ListingSubmission
         fields = [
             "id", "source_label", "purpose", "address_line_1", "address_line_2", "city",
-            "province", "postal_code", "country", "property_type", "ownership_title",
+            "province", "postal_code", "country", "property_type",
             "bedrooms", "bathrooms", "storeys", "floors", "parking", "locker",
             "garage", "lot_size", "maintenance_fees", "interior_area_sqft", "asking_price", "available_from",
             "description",
@@ -738,6 +860,7 @@ class PublicListingSubmissionSerializer(serializers.ModelSerializer):
             # original purchase price stays private to the reviewer.
             "project_name", "builder_name", "agreement_date", "occupancy_date", "media",
             "deposit_paid", "assignment_fee", "signing_amount",
+            "incentives", "amenities", "key_features", "latitude", "longitude", "documents",
             "precon_property", "published_at", "is_featured",
         ]
 
@@ -755,6 +878,15 @@ class PublicListingSubmissionSerializer(serializers.ModelSerializer):
             if (payload.get("file_url") or "").strip():
                 rows.append(payload)
         return rows
+
+    def get_documents(self, obj):
+        """How many of each buyer document there are. The files themselves are
+        released behind the phone gate (PublicListingSubmissionDocumentAPIView)."""
+        counts = {kind: 0 for kind in PUBLIC_ASSIGNMENT_DOCUMENT_TYPES}
+        for item in obj.media.all():
+            if item.media_type in counts:
+                counts[item.media_type] += 1
+        return counts
 
 
 class WatchedMutationSerializer(serializers.Serializer):

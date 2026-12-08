@@ -691,6 +691,22 @@ class UserFeedback(models.Model):
         return f"{self.feedback_type} feedback ({self.created_at:%Y-%m-%d})"
 
 
+def inquiry_attachment_upload_path(instance, filename):
+    """
+    Media is served from a public bucket, so the folder is a random token:
+    only staff, who get the link in the admin, the CRM note and the realtor
+    email, can find the file.
+    """
+    import os
+    import uuid
+
+    from django.utils.text import get_valid_filename
+
+    base, ext = os.path.splitext(os.path.basename(filename or ""))
+    safe = get_valid_filename(base)[:80] or "attachment"
+    return f"mls/inquiry-attachments/{uuid.uuid4().hex}/{safe}{ext.lower()[:8]}"
+
+
 class PropertyInquiry(models.Model):
     INTENT_CHOICES = [
         ("buy", "Buy"),
@@ -752,6 +768,8 @@ class PropertyInquiry(models.Model):
     bathrooms_min = models.PositiveSmallIntegerField(null=True, blank=True)
     timeline = models.CharField(max_length=80, blank=True)
     metadata_json = models.JSONField(default=dict, blank=True)
+    # One optional file, e.g. the floor plan on a "sell your assignment" enquiry.
+    attachment = models.FileField(upload_to=inquiry_attachment_upload_path, blank=True, max_length=255)
 
     page_url = models.URLField(max_length=2000, blank=True)
     # Lead context (scope #18): the visitor's address and browser, forwarded
@@ -1617,6 +1635,13 @@ class ListingSubmission(models.Model):
     # Paid by the assignee when the assignment agreement is signed.
     signing_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     consent_to_advertise = models.BooleanField(default=False)
+    # Assignment page lists, one short line per item (form: one per line).
+    incentives = models.JSONField(default=list, blank=True)
+    amenities = models.JSONField(default=list, blank=True)
+    key_features = models.JSONField(default=list, blank=True)
+    # Map pin, geocoded from the address (mls/services/assignment_geocode.py).
+    latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
 
     contact_name = models.CharField(max_length=255)
     contact_email = models.EmailField()
@@ -1667,6 +1692,9 @@ class ListingSubmissionMedia(models.Model):
     class MediaType(models.TextChoices):
         PHOTO = "photo", "Photo"
         FLOOR_PLAN = "floor_plan", "Floor plan"
+        # Buyer documents for an assignment page, released behind the phone gate.
+        FEATURES_FINISHES = "features_finishes", "Features & finishes"
+        SITE_PLAN = "site_plan", "Site plan"
         SUPPORTING_DOCUMENT = "supporting_document", "Supporting document"
 
     submission = models.ForeignKey(

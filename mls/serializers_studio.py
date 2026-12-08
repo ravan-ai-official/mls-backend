@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from mls.models import Content, ListingSubmission, ListingSubmissionMedia, PreComProperty
 from mls.serializers_precon import _featured_image_url
+from mls.serializers import clean_text_list
 from mls.services.precon_form import FormMetaError, clean_form_meta
 
 # Content statuses a Studio editor can choose. "active" is legacy-only.
@@ -190,6 +191,7 @@ class StudioSubmissionDetailSerializer(StudioSubmissionListSerializer):
             "ownership_confirmed", "publication_consent", "review_note", "submitted_ip",
             "submitted_user_agent", "created_at", "updated_at", "media",
             "submitted_by_email", "reviewed_by_email",
+            "incentives", "amenities", "key_features", "latitude", "longitude",
         ]
 
     def get_media(self, obj):
@@ -217,6 +219,7 @@ STUDIO_SUBMISSION_EDITABLE_FIELDS = [
     "asking_price", "available_from", "description", "project_name", "builder_name",
     "agreement_date", "occupancy_date", "original_purchase_price", "deposit_paid",
     "assignment_fee", "signing_amount", "contact_name", "contact_email", "contact_phone",
+    "incentives", "amenities", "key_features",
 ]
 MONEY_FIELDS = (
     "asking_price", "maintenance_fees", "original_purchase_price", "deposit_paid", "assignment_fee",
@@ -230,6 +233,15 @@ class StudioSubmissionUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = ListingSubmission
         fields = STUDIO_SUBMISSION_EDITABLE_FIELDS
+
+    def validate_incentives(self, value):
+        return clean_text_list(value, "incentives")
+
+    def validate_amenities(self, value):
+        return clean_text_list(value, "amenities")
+
+    def validate_key_features(self, value):
+        return clean_text_list(value, "key features")
 
     def validate(self, attrs):
         errors = {}

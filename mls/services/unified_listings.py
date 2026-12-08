@@ -24,6 +24,8 @@ NON_MLS_TRANSACTION_TYPES = frozenset({"precon", "assignment"})
 SUPPORTED_HOME_TYPES = frozenset({"detached", "semi", "townhouse", "condo"})
 # Precon adds the client's townhouse refinements (see precon_search_index).
 PRECON_HOME_TYPES = SUPPORTED_HOME_TYPES | {"freehold_townhouse", "condo_townhouse", "stacked_townhouse"}
+# The assignment form's property types (ASSIGNMENT_PROPERTY_TYPES), as keys.
+ASSIGNMENT_HOME_TYPES = SUPPORTED_HOME_TYPES | {"condo_townhouse", "multiplex", "land", "commercial"}
 PRECON_OWNERSHIP_VALUES = ("Freehold", "Condominium", "Leasehold", "POTL")
 
 
@@ -123,9 +125,21 @@ def _assignment_home_type_q(home_types: list[str]) -> Q | None:
         elif ht == "semi":
             q = Q(property_type__icontains="semi")
         elif ht == "townhouse":
+            # Any townhouse, freehold or condo (as on pre-con).
             q = Q(property_type__icontains="town") | Q(property_type__icontains="row")
+        elif ht == "condo_townhouse":
+            q = Q(property_type__icontains="condo") & Q(property_type__icontains="town")
         elif ht == "condo":
-            q = Q(property_type__icontains="condo") | Q(property_type__icontains="apartment")
+            # Condo apartment: a condo townhouse is listed under townhouses.
+            q = (Q(property_type__icontains="condo") & ~Q(property_type__icontains="town")) | Q(
+                property_type__icontains="apartment"
+            )
+        elif ht == "multiplex":
+            q = Q(property_type__icontains="multiplex") | Q(property_type__icontains="plex")
+        elif ht == "land":
+            q = Q(property_type__icontains="land")
+        elif ht == "commercial":
+            q = Q(property_type__icontains="commercial")
         else:
             continue
         combined = q if combined is None else (combined | q)
@@ -254,8 +268,8 @@ def normalize_assignment(obj: ListingSubmission, *, request=None) -> dict[str, A
         "precon_property": obj.precon_property_id,
         "featured_image_url": _assignment_photo_url(obj, request=request),
         "detail_path": f"/property/assignment-{obj.id}",
-        "latitude": None,
-        "longitude": None,
+        "latitude": _to_float(obj.latitude),
+        "longitude": _to_float(obj.longitude),
         "standard_status": "Active",
         "purpose": obj.purpose,
     }
@@ -466,7 +480,7 @@ def filter_assignment_queryset(params: Mapping[str, Any]):
     if baths_min is not None:
         qs = qs.filter(bathrooms__gte=baths_min)
 
-    home_types = _parse_home_types(params)
+    home_types = _parse_home_types(params, ASSIGNMENT_HOME_TYPES)
     if home_types:
         ht_q = _assignment_home_type_q(home_types)
         if ht_q is not None:
@@ -535,6 +549,20 @@ def filter_assignment_queryset(params: Mapping[str, Any]):
     project = _to_int(params.get("precon_property"))
     if project is not None:
         qs = qs.filter(precon_property_id=project)
+
+    # Optional map bounds — only assignments with a pin.
+    if all(params.get(k) not in (None, "") for k in ("lat_min", "lat_max", "lng_min", "lng_max")):
+        try:
+            qs = qs.filter(
+                latitude__isnull=False,
+                longitude__isnull=False,
+                latitude__gte=float(params.get("lat_min")),
+                latitude__lte=float(params.get("lat_max")),
+                longitude__gte=float(params.get("lng_min")),
+                longitude__lte=float(params.get("lng_max")),
+            )
+        except (TypeError, ValueError):
+            pass
 
     orderby = (params.get("orderby") or "").strip().lower()
     if orderby in {"price_asc", "list_price"}:
@@ -711,7 +739,7 @@ def _precon_facets(qs) -> dict:
 def _assignment_facets(qs) -> dict:
     types = {
         ht: qs.order_by().filter(_assignment_home_type_q([ht])).count()
-        for ht in sorted(SUPPORTED_HOME_TYPES)
+        for ht in sorted(ASSIGNMENT_HOME_TYPES)
     }
     ranges = {
         "price": _range(qs, "asking_price"),

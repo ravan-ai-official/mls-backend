@@ -600,6 +600,7 @@ class PropertyInquiryAdmin(SectionedAdminMixin, admin.ModelAdmin):
                     "bedrooms_min",
                     "bathrooms_min",
                     "timeline",
+                    "attachment",
                     "page_url",
                 )
             },
