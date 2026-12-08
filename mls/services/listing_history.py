@@ -6,8 +6,11 @@ Date Start / Date End / Price / Event / Listing ID.
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
+
+from django.utils.dateparse import parse_datetime
 
 
 _STATUS_EVENT = {
@@ -218,6 +221,47 @@ def address_history(prop_row: dict[str, Any]) -> list[dict[str, Any]]:
     return events[:ADDRESS_HISTORY_LIMIT]
 
 
+def _as_dt(value: Any):
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value:
+        return parse_datetime(value.replace("Z", "+00:00"))
+    return None
+
+
+def _from_ddf_only_board(row: dict[str, Any]) -> bool:
+    """TRREB MLS numbers start with a letter and get real statuses from AMPRE.
+    Numeric ones come from boards only on DDF, where "Expired" is our inference."""
+    mls = (row.get("listing_id") or row.get("listing_key") or "").strip()
+    return bool(mls) and not mls[0].isalpha()
+
+
+def end_at_relist(rows: list[dict[str, Any]]) -> None:
+    """A home relisted under a new MLS number: the earlier listing ended when
+    the new one started (it was terminated and relisted), not when we noticed
+    it was gone. Only for DDF-only boards, whose end dates are our estimate."""
+    starts = sorted(
+        (start, row.get("listing_id"))
+        for row in rows
+        if (start := _as_dt(row.get("date_start")))
+    )
+    for row in rows:
+        if row.get("source") != "address" or not _from_ddf_only_board(row):
+            continue
+        if (row.get("standard_status") or "").strip().lower() != "expired":
+            continue
+        start, end = _as_dt(row.get("date_start")), _as_dt(row.get("date_end"))
+        if not start:
+            continue
+        relisted = next(
+            (s for s, mls in starts if s > start and mls != row.get("listing_id")),
+            None,
+        )
+        if relisted and (end is None or relisted < end):
+            row["date_end"] = relisted
+            row["event"] = "Terminated"
+
+
 def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, Any]:
     from mls.models import Property, PropertySnapshot
 
@@ -238,6 +282,12 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         listing_id=mls_id,
         listing_key=key or None,
     )
+    # The first period starts when the listing went on the market, not when
+    # our first snapshot of it was taken.
+    entered = _as_dt((prop_row or {}).get("original_entry_timestamp"))
+    first = _as_dt(history[-1]["date_start"]) if history else None
+    if entered and first and entered < first:
+        history[-1]["date_start"] = entered
     # Sold rows loaded from AMPRE (and other rows the sync never changed)
     # have no snapshots. Use the listing itself, so a sold home still shows
     # its sale, and add the sale when the snapshots stop before it.
@@ -263,6 +313,7 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         row["source"] = "address"
 
     combined = history + past
+    end_at_relist(combined)
     combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return {
         "listing_key": key,

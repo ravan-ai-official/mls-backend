@@ -1,0 +1,199 @@
+"""When a listing left the market: real end dates, never "the day we noticed".
+
+Case behind this: MLS 40860552 (a Cornerstone listing, not on AMPRE) expired
+on its board 2026-11-27, but showed Dec 7 because a page view marked it Expired
+with the time of the view.
+"""
+import io
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from django.core.management import call_command
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
+
+from mls.models import ListingSyncStatus, Property
+from mls.services import listing_refresh
+from mls.services.listing_refresh import _ampre_status_date, last_confirmed_on_ddf
+
+TORONTO = ZoneInfo("America/Toronto")
+
+
+class AmpreEndDateTests(SimpleTestCase):
+    def test_expired_uses_the_board_expiration_date(self):
+        row = {
+            "StandardStatus": "Expired",
+            "ExpirationDate": "2026-11-27",
+            "ModificationTimestamp": "2026-12-07T10:55:00Z",
+        }
+        when = _ampre_status_date(row)
+        self.assertEqual(when.astimezone(TORONTO).date(), date(2026, 11, 27))
+
+    def test_terminated_uses_terminated_date_then_unavailable_date(self):
+        self.assertEqual(
+            _ampre_status_date({"StandardStatus": "Terminated", "TerminatedDate": "2026-10-02"}).date(),
+            date(2026, 10, 2),
+        )
+        self.assertEqual(
+            _ampre_status_date({"StandardStatus": "Withdrawn", "UnavailableDate": "2026-10-05"}).date(),
+            date(2026, 10, 5),
+        )
+
+    def test_active_or_no_end_date_falls_back_to_modification(self):
+        for row in (
+            {"StandardStatus": "Active", "ExpirationDate": "2027-03-01", "ModificationTimestamp": "2026-12-01T12:00:00Z"},
+            {"StandardStatus": "Expired", "ModificationTimestamp": "2026-12-01T12:00:00Z"},
+        ):
+            self.assertEqual(_ampre_status_date(row), datetime(2026, 12, 1, 12, tzinfo=ZoneInfo("UTC")))
+
+
+def _ddf_listing(**fields):
+    values = dict(
+        listing_key="30244931",
+        listing_id="40860552",
+        category_type=Property.DDF,
+        standard_status="Active",
+        list_price=Decimal("329900"),
+        modification_timestamp=timezone.now() - timedelta(days=19),
+    )
+    values.update(fields)
+    return Property.objects.create(**values)
+
+
+class PageViewNeverExpiresTests(TestCase):
+    def test_ampre_miss_leaves_a_non_trreb_listing_active(self):
+        prop = _ddf_listing()
+        with patch.object(listing_refresh, "fetch_property_page", return_value=[]):
+            self.assertIsNone(listing_refresh.refresh_listing_from_ampre(prop))
+        prop.refresh_from_db()
+        self.assertEqual(prop.standard_status, "Active")
+        self.assertIsNone(prop.status_change_timestamp)
+
+
+class LastConfirmedOnDdfTests(TestCase):
+    def test_latest_of_last_change_and_last_nightly_check(self):
+        prop = _ddf_listing()
+        self.assertEqual(last_confirmed_on_ddf(prop), prop.modification_timestamp)
+        checked = timezone.now() - timedelta(days=1)
+        ListingSyncStatus.objects.create(key="ddf_reconcile", last_successful_at=checked)
+        self.assertEqual(last_confirmed_on_ddf(prop), checked)
+
+
+@patch("mls.management.commands.reconcile_ddf_listings.get_access_token", return_value="token")
+@patch("mls.services.listing_merge.fetch_ampre_rows", return_value={})
+class ReconcileEndDateTests(TestCase):
+    def _run(self, ddf_keys, ddf_mls):
+        from mls.management.commands.reconcile_ddf_listings import Command
+
+        with patch.object(Command, "_scan_ids", return_value=(set(ddf_keys), set(ddf_mls), len(ddf_keys))), \
+                patch.object(Command, "_verify_live", return_value=set()):
+            call_command("reconcile_ddf_listings", apply=True, max_share=1.0, stdout=io.StringIO())
+
+    def test_gone_listing_ends_when_last_seen_not_when_noticed(self, *_mocks):
+        last_check = timezone.now() - timedelta(days=1)
+        ListingSyncStatus.objects.create(key="ddf_reconcile", last_successful_at=last_check)
+        gone = _ddf_listing()
+        _ddf_listing(listing_key="30551924", listing_id="40880818")
+        self._run({"30551924"}, {"40880818"})
+        gone.refresh_from_db()
+        self.assertEqual(gone.standard_status, "Expired")
+        self.assertEqual(gone.status_change_timestamp, last_check)
+
+    def test_expired_listing_still_on_ddf_is_restored(self, *_mocks):
+        wrongly = _ddf_listing(standard_status="Expired", status_change_timestamp=timezone.now())
+        self._run({"30244931"}, {"40860552"})
+        wrongly.refresh_from_db()
+        self.assertEqual(wrongly.standard_status, "Active")
+        self.assertIsNone(wrongly.status_change_timestamp)
+
+
+@patch("mls.management.commands.fix_listing_end_dates.fetch_ampre_rows")
+class FixListingEndDatesTests(TestCase):
+    def test_trreb_rows_get_ampre_end_dates_and_other_boards_are_left(self, fetch):
+        late = timezone.now()
+        trreb = _ddf_listing(listing_key="W1234567", listing_id="W1234567", standard_status="Expired",
+                             status_change_timestamp=late)
+        other = _ddf_listing(standard_status="Expired", status_change_timestamp=late)
+        fetch.return_value = {"W1234567": {"ListingKey": "W1234567", "StandardStatus": "Expired",
+                                           "ExpirationDate": "2026-11-27"}}
+        out = io.StringIO()
+        call_command("fix_listing_end_dates", stdout=out)
+        trreb.refresh_from_db()
+        self.assertEqual(trreb.status_change_timestamp, late)  # dry run writes nothing
+        self.assertIn("Wrong end dates: 1", out.getvalue())
+
+        call_command("fix_listing_end_dates", apply=True, stdout=io.StringIO())
+        trreb.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual(trreb.status_change_timestamp.astimezone(TORONTO).date(), date(2026, 11, 27))
+        self.assertEqual(other.status_change_timestamp, late)
+        fetch.assert_called_with(["W1234567"])
+
+    def test_listing_back_on_the_market_is_not_touched(self, fetch):
+        late = timezone.now()
+        prop = _ddf_listing(listing_key="W7654321", listing_id="W7654321", standard_status="Expired",
+                            status_change_timestamp=late)
+        fetch.return_value = {"W7654321": {"ListingKey": "W7654321", "StandardStatus": "Active",
+                                           "ExpirationDate": "2027-02-01"}}
+        call_command("fix_listing_end_dates", apply=True, stdout=io.StringIO())
+        prop.refresh_from_db()
+        self.assertEqual(prop.status_change_timestamp, late)
+
+
+class RelistHistoryTests(TestCase):
+    """Unit 406 - 510 Queenston Road, Hamilton, as HouseSigma shows it:
+    40860552 Terminated 2026-11-27, relisted the same day as 40880818."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        from mls.models import PropertySnapshot
+
+        cache.clear()
+        home = dict(
+            unparsed_address="510 Queenston Road Unit 406, Hamilton, Ontario L8K1H7",
+            street_number="510", street_name="Queenston", unit_number="406", postal_code="L8K 1H7",
+        )
+        _ddf_listing(
+            standard_status="Expired",
+            original_entry_timestamp=datetime(2026, 9, 8, 16, 29, tzinfo=ZoneInfo("UTC")),
+            modification_timestamp=datetime(2026, 11, 19, 18, 10, tzinfo=ZoneInfo("UTC")),
+            status_change_timestamp=datetime(2026, 12, 7, 10, 55, tzinfo=ZoneInfo("UTC")),
+            **home,
+        )
+        _ddf_listing(
+            listing_key="30551924", listing_id="40880818", list_price=Decimal("299900"),
+            original_entry_timestamp=datetime(2026, 11, 27, 16, 8, tzinfo=ZoneInfo("UTC")),
+            **home,
+        )
+        PropertySnapshot.objects.create(
+            listing_key="30551924", list_price=Decimal("299900"), standard_status="Active",
+            source_modification_timestamp=datetime(2026, 12, 5, 15, 25, tzinfo=ZoneInfo("UTC")),
+        )
+
+    def test_matches_the_board_dates(self):
+        from mls.services.listing_history import build_listing_history
+
+        rows = build_listing_history("30551924")["history"]
+        new, old = rows
+        self.assertEqual(new["listing_id"], "40880818")
+        self.assertEqual(new["date_start"].astimezone(TORONTO).date(), date(2026, 11, 27))
+        self.assertIsNone(new["date_end"])
+        self.assertEqual(old["listing_id"], "40860552")
+        self.assertEqual(old["event"], "Terminated")
+        self.assertEqual(old["date_end"].astimezone(TORONTO).date(), date(2026, 11, 27))
+
+    def test_trreb_listing_keeps_its_ampre_status_and_date(self):
+        from mls.services.listing_history import end_at_relist
+
+        ended = datetime(2026, 12, 1, tzinfo=ZoneInfo("UTC"))
+        rows = [
+            {"source": "this_listing", "listing_id": "W2", "date_start": datetime(2026, 11, 27, tzinfo=ZoneInfo("UTC"))},
+            {"source": "address", "listing_id": "W1", "standard_status": "Expired", "event": "Expired",
+             "date_start": datetime(2026, 9, 1, tzinfo=ZoneInfo("UTC")), "date_end": ended},
+        ]
+        end_at_relist(rows)
+        self.assertEqual(rows[1]["event"], "Expired")
+        self.assertEqual(rows[1]["date_end"], ended)

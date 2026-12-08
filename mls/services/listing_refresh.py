@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, time as dt_time, timedelta, timezone as dt_timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 
 from django.utils import timezone
@@ -79,6 +80,11 @@ SELECT_FIELDS_CORE = [
     "PublicRemarks",
     "OriginalEntryTimestamp",
     "ModificationTimestamp",
+    # When the listing actually ended (see _ampre_status_date).
+    "ExpirationDate",
+    "TerminatedDate",
+    "SuspendedDate",
+    "UnavailableDate",
     "TransactionType",
     "Cooling",
     "Basement",
@@ -201,6 +207,47 @@ def _date(value):
     if isinstance(value, str):
         return parse_date(value[:10])
     return value
+
+
+# The date field that says when a listing left the market, by status.
+_AMPRE_END_DATE_FIELDS = {
+    "expired": ("ExpirationDate", "UnavailableDate"),
+    "terminated": ("TerminatedDate", "UnavailableDate"),
+    "canceled": ("TerminatedDate", "UnavailableDate"),
+    "cancelled": ("TerminatedDate", "UnavailableDate"),
+    "withdrawn": ("UnavailableDate", "TerminatedDate"),
+    "suspended": ("SuspendedDate", "UnavailableDate"),
+    "hold": ("SuspendedDate", "UnavailableDate"),
+    "delete": ("UnavailableDate",),
+}
+_TORONTO = ZoneInfo("America/Toronto")
+
+
+def _ampre_status_date(row):
+    """When the current status began: the board's own end date for an
+    off-market listing (e.g. ExpirationDate for Expired), else the record's
+    last modification. A date is pinned to noon Toronto so it shows as that day."""
+    status = str(row.get("StandardStatus") or "").strip().lower()
+    for field in _AMPRE_END_DATE_FIELDS.get(status, ()):
+        day = _date(row.get(field))
+        if day:
+            return datetime.combine(day, dt_time(12), tzinfo=_TORONTO)
+    return _dt(row.get("ModificationTimestamp"))
+
+
+def last_confirmed_on_ddf(prop: Property):
+    """Latest moment a listing is known to have still been on DDF: its last
+    DDF change, or the last nightly check that found it. DDF gives no expiry
+    date, so this is the end date for a listing that has left the feed."""
+    from mls.models import ListingSyncStatus
+
+    now = timezone.now()
+    seen = [prop.modification_timestamp]
+    status = ListingSyncStatus.objects.filter(key="ddf_reconcile").only("last_successful_at").first()
+    if status:
+        seen.append(status.last_successful_at)
+    seen = [value for value in seen if value]
+    return min(max(seen), now) if seen else now
 
 
 def _str_or_join(value, limit=2000):
@@ -483,7 +530,7 @@ def map_ampre_row(row: dict) -> dict:
         ),
         "original_entry_timestamp": _dt(row.get("OriginalEntryTimestamp")),
         "modification_timestamp": _dt(row.get("ModificationTimestamp")),
-        "status_change_timestamp": _dt(row.get("ModificationTimestamp")),
+        "status_change_timestamp": _ampre_status_date(row),
     }
     from mls.services.listing_classify import transaction_from_ampre
 
@@ -526,8 +573,9 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
     Re-fetch one listing from AMPRE by ListingId / ListingKey and apply updates.
 
     Returns the saved property, or None when AMPRE has no row / is unavailable.
-    When AMPRE has no match for a stale Active row, mark it Expired so the
-    site stops advertising it as For Sale.
+    AMPRE only carries TRREB/PropTx boards, so a miss says nothing about a
+    listing from another board: it is left alone, and the nightly
+    reconcile_ddf_listings (which checks DDF) retires listings that are gone.
     """
     keys = []
     for raw in (prop.listing_id, prop.listing_key):
@@ -573,14 +621,6 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
         return None
 
     if not rows:
-        # Gone from AMPRE too — treat as off-market rather than forever-Active.
-        if listing_is_stale_active(prop):
-            prop.standard_status = "Expired"
-            prop.status_change_timestamp = timezone.now()
-            prop.save(
-                update_fields=["standard_status", "status_change_timestamp"]
-            )
-            return prop
         return None
 
     row = rows[0]

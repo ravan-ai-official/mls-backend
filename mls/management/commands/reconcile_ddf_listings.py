@@ -86,6 +86,27 @@ class Command(BaseCommand):
         ).only("id", "listing_key", "listing_id")
         active_count = active.count()
 
+        # Listings marked off-market here that DDF still carries (DDF only
+        # carries live listings), e.g. a page view used to expire non-TRREB
+        # listings AMPRE doesn't have. Put them back on the market.
+        wrongly_off = [
+            prop
+            for prop in Property.objects.filter(
+                category_type=Property.DDF,
+                is_manual=False,
+                standard_status__iexact="Expired",
+            ).only("id", "listing_key", "listing_id").iterator(chunk_size=5000)
+            if prop.listing_key in ddf_keys
+            or (prop.listing_id or "") in ddf_mls
+            or prop.listing_key in ddf_mls
+        ]
+        self.stdout.write(f"Expired rows still on DDF: {len(wrongly_off):,}.")
+        if apply and wrongly_off:
+            restored = Property.objects.filter(id__in=[p.id for p in wrongly_off]).update(
+                standard_status="Active", status_change_timestamp=None
+            )
+            self.stdout.write(f"  restored {restored:,} to Active.")
+
         candidates = [
             prop
             for prop in active.iterator(chunk_size=5000)
@@ -270,7 +291,8 @@ class Command(BaseCommand):
         if not apply:
             return outcome
 
-        now = timezone.now()
+        from mls.services.listing_refresh import last_confirmed_on_ddf
+
         for prop, values in plan:
             if values is not None:
                 values.pop("category_type", None)
@@ -278,7 +300,8 @@ class Command(BaseCommand):
                 if changed:
                     prop.save(update_fields=changed)
             else:
+                # DDF gives no expiry date: end it when it was last seen on DDF.
                 prop.standard_status = "Expired"
-                prop.status_change_timestamp = now
+                prop.status_change_timestamp = last_confirmed_on_ddf(prop)
                 prop.save(update_fields=["standard_status", "status_change_timestamp"])
         return outcome
