@@ -513,7 +513,10 @@ def _obj(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-CITY_ORDER_MAX = 8
+# Chosen cities lead the rail (at least 8 tiles, more when more are chosen).
+# The bound only keeps the saved document small; the city list itself comes
+# from the catalogue.
+CITY_ORDER_MAX = 100
 
 
 def _city_order(value, path: str, errors: dict) -> list[str]:
@@ -525,7 +528,7 @@ def _city_order(value, path: str, errors: dict) -> list[str]:
         _err(errors, path, "Choose the communities as a list.")
         return []
     if len(value) > CITY_ORDER_MAX:
-        _err(errors, path, f"Order at most {CITY_ORDER_MAX} communities; the homepage shows {CITY_ORDER_MAX}.")
+        _err(errors, path, f"Choose at most {CITY_ORDER_MAX} communities.")
     cleaned: list[str] = []
     seen: set[str] = set()
     for index, city in enumerate(value[:CITY_ORDER_MAX]):

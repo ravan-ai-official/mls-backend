@@ -384,6 +384,67 @@ def _market_cities_from_db(limit: int = 24) -> list[dict[str, Any]]:
     return usable[: max(1, min(limit, 40))]
 
 
+ALL_CITIES_CACHE_KEY = "catalog-stats-bulk:v6:all"
+ALL_CITIES_MAX = 500
+
+
+def _active_stats_all_cities() -> list[dict[str, Any]]:
+    """Active-catalog figures for every Ontario city with priced active listings.
+
+    One pass over the active catalogue, grouped by base city name
+    ('Toronto (Annex)' and 'Toronto C01' count as Toronto), busiest first.
+    Same figures as the per-city rows; sold data is left out because one
+    AMPRE query per few hundred cities is too slow for a list page.
+    """
+    preferred = {name.lower(): name for name in GTA_CITIES}
+    prices: dict[str, list[float]] = defaultdict(list)
+    ppsf: dict[str, list[float]] = defaultdict(list)
+    names: dict[str, str] = {}
+    rows = (
+        Property.objects.filter(standard_status__iexact="Active", list_price__gt=0)
+        # Same Ontario scope as the Market Insights city list.
+        .filter(Q(state_or_province__iexact="ON") | Q(state_or_province__istartswith="Ontario"))
+        .exclude(city__isnull=True)
+        .exclude(city__exact="")
+        .values_list("city", "list_price", "living_area")
+    )
+    for raw_city, lp, la in rows.iterator(chunk_size=5000):
+        base = _city_base_name(str(raw_city or ""))
+        if len(base) < 2:
+            continue
+        key = base.lower()
+        try:
+            price = float(lp)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        names.setdefault(key, preferred.get(key, base))
+        prices[key].append(price)
+        try:
+            area = float(la) if la else 0.0
+        except (TypeError, ValueError):
+            area = 0.0
+        if area > 0:
+            ppsf[key].append(price / area)
+
+    results = [
+        {
+            "city": names[key],
+            "active_count": len(values),
+            "median_list_price": _median(values),
+            "mean_list_price": round(sum(values) / len(values), 2),
+            "median_price_per_sqft": _median(ppsf.get(key, [])),
+            "sold_count_90d": None,
+            "median_sold_price_90d": None,
+            "avg_sold_price_90d": None,
+        }
+        for key, values in prices.items()
+    ]
+    results.sort(key=lambda row: (-row["active_count"], row["city"].lower()))
+    return results[:ALL_CITIES_MAX]
+
+
 class MarketCitiesAPIView(APIView):
     """GET /api/market/cities/ — cities for the Market Insights dropdown."""
 
@@ -1037,8 +1098,9 @@ class MarketListingActivityAPIView(APIView):
 class CatalogStatsBulkAPIView(APIView):
     """GET /api/catalog-stats/bulk/ - per-city active-catalog aggregates.
 
-    Accepts a comma-separated ``cities`` list or ``scope=gta`` for the
-    Greater Toronto Area headline figure. Active-catalog aggregates come
+    Accepts a comma-separated ``cities`` list, ``scope=gta`` for the
+    Greater Toronto Area headline figure, or ``scope=all`` for every city
+    with active listings (active figures only, no sold data). Active-catalog aggregates come
     from the local ``Property`` table; the ``sold_count_90d`` /
     ``median_sold_price_90d`` columns (GAP-06) come from AMPRE in a single
     bulk query and are attached per-city. ``include=sold`` (default true)
@@ -1054,7 +1116,8 @@ class CatalogStatsBulkAPIView(APIView):
         description=(
             "Returns active_count, median_list_price, mean_list_price, median_price_per_sqft (GAP-27), "
             "sold_count_90d, median_sold_price_90d and avg_sold_price_90d (GAP-06) per city. "
-            "Use ?cities=Toronto,Vaughan,... or ?scope=gta for the GTA headline. "
+            "Use ?cities=Toronto,Vaughan,... or ?scope=gta for the GTA headline, "
+            "or ?scope=all for every city with active listings (no sold data). "
             "Sold data is optional (?include_sold=false skips the AMPRE call)."
         ),
         parameters=[
@@ -1084,6 +1147,13 @@ class CatalogStatsBulkAPIView(APIView):
         can_view_sold = viewer_can_view_sold(request.user)
         if not can_view_sold:
             include_sold = False
+
+        if scope == "all":
+            payload = cache.get(ALL_CITIES_CACHE_KEY)
+            if payload is None:
+                payload = {"scope": "all", "results": _active_stats_all_cities()}
+                cache.set(ALL_CITIES_CACHE_KEY, payload, 60 * 15)
+            return Response(payload)
 
         cities: list[str]
         if scope == "gta":

@@ -339,6 +339,28 @@ class MapAggregationAndFilterTests(TestCase):
         self.assertEqual(row["active_count"], 2)
         self.assertEqual(row["mean_list_price"], 1000000.0)
 
+    def test_bulk_stats_all_lists_every_city_with_active_listings(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        Property.objects.create(listing_key="all-1", state_or_province="ON", city="Toronto C01", standard_status="Active", list_price=900000)
+        Property.objects.create(listing_key="all-2", state_or_province="ON", city="Barrie", standard_status="Active", list_price=600000)
+        Property.objects.create(listing_key="all-3", state_or_province="ON", city="Barrie (Ardagh)", standard_status="Active", list_price=700000)
+        Property.objects.create(listing_key="all-4", state_or_province="ON", city="Sudbury", standard_status="Sold", list_price=400000)
+        Property.objects.create(listing_key="all-5", city="Calgary", state_or_province="AB", standard_status="Active", list_price=500000)
+        response = self.client.get("/api/mls/catalog-stats/bulk/", {"scope": "all"})
+        self.assertEqual(response.status_code, 200)
+        rows = {row["city"]: row for row in response.json()["results"]}
+        # Cities outside the fixed GTA list are included, qualified names fold in.
+        self.assertEqual(rows["Barrie"]["active_count"], 2)
+        self.assertEqual(rows["Barrie"]["median_list_price"], 650000.0)
+        self.assertGreaterEqual(rows["Toronto"]["active_count"], 1)
+        # Ontario only, like the Market Insights city list.
+        self.assertNotIn("Calgary", rows)
+        # Only active listings count.
+        self.assertNotIn("Sudbury", rows)
+        self.assertIsNone(rows["Barrie"]["sold_count_90d"])
+
     def test_facets_group_statuses_and_skip_ungrouped(self):
         Property.objects.create(listing_key="junk-1", standard_status="high")
         response = self.client.get("/api/mls/properties/facets/")
