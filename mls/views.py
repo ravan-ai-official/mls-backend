@@ -1449,6 +1449,17 @@ class PropertyRecommendationsAPIView(APIView):
             return [{**row, "property": PropertySerializer(row["property"]).data} for row in rows]
 
         sections = rec_payload.get("sections", {})
+        # One batched photo / open-house load for every card in every section;
+        # serializing row by row cost 3-4 queries per card (~100 per call).
+        from mls.serializers import prefetch_property_summaries
+
+        cards: dict[int, Property] = {}
+        for rows in [*sections.values(), rec_payload.get("fallback", {}).get("rows", [])]:
+            for row in rows or []:
+                obj = row.get("property") if isinstance(row, dict) else None
+                if isinstance(obj, Property):
+                    cards.setdefault(id(obj), obj)
+        prefetch_property_summaries(list(cards.values()))
         response_payload = {
             "for_this_home": _serialize_rows(sections.get("for_this_home", [])),
             "based_on_your_history": _serialize_rows(sections.get("based_on_your_history", [])),

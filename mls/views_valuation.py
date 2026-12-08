@@ -487,24 +487,36 @@ class ValuationEstimateAPIView(APIView):
 
         user = request.user if getattr(request, "user", None) and request.user.is_authenticated else None
         if user and getattr(user, "email", None):
+            import hashlib
+
+            from django.core.cache import cache
+
+            from mls.services.background import run_in_background
             from mls.services.lead_ghl import push_lead_to_ghl
 
             address = (prop.unparsed_address if prop else None) or body.get("address") or postal or city
-            push_lead_to_ghl(
-                email=user.email,
-                first_name=getattr(user, "first_name", ""),
-                last_name=getattr(user, "last_name", ""),
-                phone=getattr(user, "phone", None),
-                source="home-valuation",
-                tags=["home-valuation"],
-                note=(
-                    "Home valuation requested\n"
-                    f"Address: {address or '—'}\n"
-                    f"City: {city or '—'}\n"
-                    f"Estimate: {round(point, 2)}"
-                ),
-                user=user,
-            )
+            # The property page asks for an estimate on every view, so record
+            # the lead once per user and home per day, and never make the
+            # visitor wait on the CRM (several GoHighLevel calls in a row).
+            home_id = str((prop.listing_key if prop else address) or "")
+            lead_key = f"valuation-lead:{user.pk}:{hashlib.md5(home_id.encode()).hexdigest()}"
+            if cache.add(lead_key, 1, timeout=60 * 60 * 24):
+                run_in_background(
+                    push_lead_to_ghl,
+                    email=user.email,
+                    first_name=getattr(user, "first_name", ""),
+                    last_name=getattr(user, "last_name", ""),
+                    phone=getattr(user, "phone", None),
+                    source="home-valuation",
+                    tags=["home-valuation"],
+                    note=(
+                        "Home valuation requested\n"
+                        f"Address: {address or '—'}\n"
+                        f"City: {city or '—'}\n"
+                        f"Estimate: {round(point, 2)}"
+                    ),
+                    user=user,
+                )
 
         return Response(
             {

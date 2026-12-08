@@ -629,10 +629,26 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
     return prop
 
 
+#: How long one listing waits before the detail page asks AMPRE again.
+OVERLAY_RETRY_SECONDS = 6 * 60 * 60
+
+
 def maybe_refresh_stale_listing(prop: Property, *, force: bool = False) -> Property:
-    """Overlay AMPRE when forced, stale Active, or thin DDF gaps remain."""
+    """Overlay AMPRE when forced, stale Active, or thin DDF gaps remain.
+
+    Runs inside the property detail request, so an unforced overlay is tried
+    at most once per listing every OVERLAY_RETRY_SECONDS. Many listings never
+    get the "gap" fields from any source; without this every single view of
+    them waited on a live AMPRE call (30s timeout) that changed nothing.
+    """
     if not force and not listing_is_stale_active(prop) and not listing_needs_ampre_overlay(prop):
         return prop
+    if not force:
+        from django.core.cache import cache
+
+        attempt_key = f"ampre-overlay-tried:{prop.pk}:{prop.listing_key or prop.listing_id or ''}"
+        if not cache.add(attempt_key, 1, timeout=OVERLAY_RETRY_SECONDS):
+            return prop
     return refresh_listing_from_ampre(prop) or prop
 
 
