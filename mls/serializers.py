@@ -735,9 +735,9 @@ def assignment_required_fields(property_type: str | None) -> dict[str, str]:
     """Every field an assignment must have before it can be saved, with the
     message shown when it is missing. Mirrors components/sell/form.ts.
 
-    Optional for every home: unit number, parking, assignment fee and
-    maintenance fee. A condo apartment also needs its floor and locker; any
-    other home its storeys (its garage is optional).
+    A condo apartment also needs its floor and locker. Optional for every
+    home: unit number, storeys, garage, parking, assignment fee and
+    maintenance fee.
     """
     required = {
         "property_type": "Choose a property type.",
@@ -761,8 +761,6 @@ def assignment_required_fields(property_type: str | None) -> dict[str, str]:
     if is_condo_apartment(property_type):
         required["floors"] = "Enter the floor the unit is on."
         required["locker"] = "Enter locker details (or None)."
-    else:
-        required["storeys"] = "Enter the number of storeys."
     return required
 
 

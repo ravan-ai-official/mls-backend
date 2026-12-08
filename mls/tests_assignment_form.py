@@ -63,10 +63,9 @@ class AssignmentFormRulesTests(TestCase):
         self.assertEqual(serializer.validated_data["incentives"], ["Free upgrades", "Capped levies"])
 
     def test_core_fields_are_required(self):
-        serializer = ListingSubmissionSerializer(data=full_payload(signing_amount=None, storeys=None))
+        serializer = ListingSubmissionSerializer(data=full_payload(signing_amount=None))
         self.assertFalse(serializer.is_valid())
-        for field in ("signing_amount", "storeys"):
-            self.assertIn(field, serializer.errors)
+        self.assertIn("signing_amount", serializer.errors)
 
     def test_optional_fields_can_be_left_out(self):
         # Unit, parking, garage, assignment fee and maintenance fee are optional;
@@ -74,7 +73,7 @@ class AssignmentFormRulesTests(TestCase):
         serializer = ListingSubmissionSerializer(
             data=full_payload(
                 address_line_2="", parking="", garage="", assignment_fee=None,
-                maintenance_fees=None, lot_size="", locker="",
+                maintenance_fees=None, lot_size="", locker="", floors="", storeys=None,
             )
         )
         self.assertTrue(serializer.is_valid(), serializer.errors)
