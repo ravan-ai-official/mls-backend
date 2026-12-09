@@ -367,16 +367,21 @@ class SponsoredListingsConfig(models.Model):
     """Which MLS listings count as "Sponsored" (one row, edited in the Studio).
 
     A listing is sponsored when it matches ANY of the brokerages, agents or
-    MLS numbers below; the result is then narrowed by transaction and city,
-    and the excluded MLS numbers are removed. Pinned listings
-    (HomepageRailPin, rail "sponsored") always lead. With no brokerages,
-    agents or MLS numbers, only pins are shown.
+    MLS numbers below; the result is then narrowed by transaction, property
+    class (residential / commercial) and city, and the excluded MLS numbers
+    are removed. Pinned listings (HomepageRailPin, rail "sponsored") always
+    lead. With no brokerages, agents or MLS numbers, only pins are shown.
     """
 
     class Transaction(models.TextChoices):
         SALE = "sale", "For sale"
         RENT = "rent", "For rent"
         ANY = "any", "Sale and rent"
+
+    class PropertyClass(models.TextChoices):
+        ANY = "any", "Any type"
+        RESIDENTIAL = "residential", "Residential"
+        COMMERCIAL = "commercial", "Commercial"
 
     class Sort(models.TextChoices):
         NEWEST = "newest", "Newest first"
@@ -389,6 +394,12 @@ class SponsoredListingsConfig(models.Model):
     excluded_mls_numbers = models.JSONField(default=list, blank=True)
     cities = models.JSONField(default=list, blank=True, help_text="Optional: only these cities.")
     transaction = models.CharField(max_length=8, choices=Transaction.choices, default=Transaction.SALE)
+    property_class = models.CharField(
+        max_length=12,
+        choices=PropertyClass.choices,
+        default=PropertyClass.ANY,
+        help_text="Optional: residential homes only, commercial only, or both.",
+    )
     sort = models.CharField(max_length=12, choices=Sort.choices, default=Sort.NEWEST)
     updated_at = models.DateTimeField(auto_now=True)
 

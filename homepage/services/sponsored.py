@@ -1,9 +1,10 @@
 """Sponsored listings: which MLS listings the Studio rules select.
 
 A listing is sponsored when it is active and matches ANY of the configured
-brokerages, agents or MLS numbers; then the transaction and city narrow it
-and excluded MLS numbers drop out. Staff pins (HomepageRailPin, rail
-"sponsored") always lead, in position order.
+brokerages, agents or MLS numbers; then the transaction, property class
+(residential / commercial) and city narrow it and excluded MLS numbers drop
+out. Staff pins (HomepageRailPin, rail "sponsored") always lead, in position
+order.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from django.db.models import Count, F, Q
 
 from homepage.models import HomepageRailPin, SponsoredListingsConfig
 from mls.models import DdfMember, Property
+from mls.services.listing_classify import NON_HOME_TYPES
 from mls.services.listing_search import transaction_q
 from mls.services.query_helpers import _build_status_group_q, cities_match_q
 
@@ -119,6 +121,12 @@ def matching_queryset(config: SponsoredListingsConfig):
     qs = active_listings().filter(rules)
     if config.transaction in ("sale", "rent"):
         qs = qs.filter(transaction_q(config.transaction))
+    property_class = getattr(config, "property_class", None) or SponsoredListingsConfig.PropertyClass.ANY
+    if property_class == SponsoredListingsConfig.PropertyClass.RESIDENTIAL:
+        # Same rule as MLS search "all homes": hide commercial unless picked.
+        qs = qs.exclude(home_type__in=NON_HOME_TYPES)
+    elif property_class == SponsoredListingsConfig.PropertyClass.COMMERCIAL:
+        qs = qs.filter(home_type="commercial")
     if config.cities:
         qs = qs.filter(cities_match_q(config.cities))
     if config.excluded_mls_numbers:

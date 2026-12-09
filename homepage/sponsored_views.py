@@ -39,6 +39,7 @@ def config_payload(config: SponsoredListingsConfig) -> dict:
         "excluded_mls_numbers": config.excluded_mls_numbers or [],
         "cities": config.cities or [],
         "transaction": config.transaction,
+        "property_class": config.property_class,
         "sort": config.sort,
         "updated_at": config.updated_at.isoformat() if config.updated_at else None,
     }
@@ -117,6 +118,13 @@ class StudioSponsoredSettingsView(APIView):
             if data["transaction"] not in SponsoredListingsConfig.Transaction.values:
                 return Response({"detail": "Choose sale, rent or both."}, status=status.HTTP_400_BAD_REQUEST)
             config.transaction = data["transaction"]
+        if "property_class" in data:
+            if data["property_class"] not in SponsoredListingsConfig.PropertyClass.values:
+                return Response(
+                    {"detail": "Choose any type, residential or commercial."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            config.property_class = data["property_class"]
         if "sort" in data:
             if data["sort"] not in SponsoredListingsConfig.Sort.values:
                 return Response({"detail": "Choose a sort order."}, status=status.HTTP_400_BAD_REQUEST)

@@ -16,7 +16,19 @@ from mls.services.ddf import client as ddf_client
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "sponsored-tests"}}
 
 
-def listing(key, *, office="Other Realty", agent="", mls="", status="Active", city="Toronto", price=900000, day=1, txn="sale"):
+def listing(
+    key,
+    *,
+    office="Other Realty",
+    agent="",
+    mls="",
+    status="Active",
+    city="Toronto",
+    price=900000,
+    day=1,
+    txn="sale",
+    home_type="detached",
+):
     return Property.objects.create(
         listing_key=key,
         listing_id=mls or None,
@@ -26,6 +38,7 @@ def listing(key, *, office="Other Realty", agent="", mls="", status="Active", ci
         city=city,
         list_price=price,
         txn_type=txn,
+        home_type=home_type,
         unparsed_address=f"{key} Main St",
         original_entry_timestamp=datetime(2026, 11, day, tzinfo=dt_tz.utc),
     )
@@ -68,6 +81,22 @@ class SponsoredRulesTests(TestCase):
         self.assertEqual(set(self.page(brokerages=["HomeAtlas Realty"], transaction="any")[0]), {"A1", "A2", "E1"})
         self.assertEqual(self.page(brokerages=["HomeAtlas Realty"], transaction="sale", cities=["Oakville"])[0], ["A2"])
         self.assertEqual(self.page(cities=[], brokerages=["HomeAtlas Realty"], excluded_mls_numbers=["A2"])[0], ["A1"])
+
+    def test_property_class_filters_residential_and_commercial(self):
+        listing("G1", office="HomeAtlas Realty", day=7, home_type="commercial")
+        listing("G2", office="HomeAtlas Realty", day=8, home_type="condo")
+        self.assertEqual(
+            set(self.page(brokerages=["HomeAtlas Realty"], transaction="any", property_class="any")[0]),
+            {"A1", "A2", "E1", "G1", "G2"},
+        )
+        self.assertEqual(
+            set(self.page(brokerages=["HomeAtlas Realty"], transaction="any", property_class="residential")[0]),
+            {"A1", "A2", "E1", "G2"},
+        )
+        self.assertEqual(
+            self.page(brokerages=["HomeAtlas Realty"], transaction="any", property_class="commercial")[0],
+            ["G1"],
+        )
 
     def test_pins_lead_and_inactive_pins_are_skipped(self):
         HomepageRailPin.objects.create(rail="sponsored", listing_key="F1", order=1)
@@ -122,6 +151,7 @@ class SponsoredStudioTests(TestCase):
                 "brokerages": [" HomeAtlas  Realty ", "homeatlas realty"],
                 "mls_numbers": "w1234567, W7654321\nw1234567",
                 "transaction": "any",
+                "property_class": "residential",
                 "sort": "price_desc",
             },
             format="json",
@@ -130,11 +160,13 @@ class SponsoredStudioTests(TestCase):
         body = response.json()
         self.assertEqual(body["settings"]["brokerages"], ["HomeAtlas Realty"])
         self.assertEqual(body["settings"]["mls_numbers"], ["W1234567", "W7654321"])
+        self.assertEqual(body["settings"]["property_class"], "residential")
         self.assertEqual(body["preview"]["count"], 2)
 
     def test_put_rejects_bad_values(self):
         for payload in (
             {"transaction": "lease"},
+            {"property_class": "industrial"},
             {"mls_numbers": ["<script>"]},
             {"agents": [{"name": "no key"}]},
             {"brokerages": "not a list"},
