@@ -5,14 +5,14 @@ from django.db.models import OuterRef, Subquery
 from django.utils import timezone
 
 from mls.models import Media, OpenHouse, Property
-from mls.services.ddf.client import (
-    fetch_all_open_houses,
-    fetch_properties_by_listing_keys,
-)
-from mls.services.ddf.mapper import map_property_defaults
+from mls.services.ddf.client import fetch_all_open_houses
+from mls.services.ddf.listing_repair import incomplete_listings, refetch_ddf_listings
 from mls.services.ddf.open_house_mapper import map_open_house_defaults
-from mls.services.listing_merge import apply_primary
 from mls.services.redis_cache import set_cached_open_houses
+
+# Upper bound on listings re-downloaded in one refresh (10 per request), so a
+# large backlog spreads over a few hourly runs instead of one long one.
+MAX_PARENT_REFETCH = 400
 
 
 def _parents_by_ddf_key(open_houses):
@@ -132,58 +132,6 @@ def persist_open_houses(open_houses, properties_by_key):
     }
 
 
-def _upsert_open_house_properties(raw_properties):
-    """Insert or update Property rows for open-house listing keys."""
-    if not raw_properties:
-        return 0
-
-    keys = [
-        str(row.get("ListingKey")).strip()
-        for row in raw_properties
-        if row.get("ListingKey")
-    ]
-    existing = {
-        prop.listing_key: prop
-        for prop in Property.objects.filter(listing_key__in=keys)
-    }
-
-    to_create = []
-    to_update = []
-    update_fields = None
-
-    for data in raw_properties:
-        key = str(data.get("ListingKey") or "").strip()
-        if not key:
-            continue
-        defaults = map_property_defaults(data)
-        # Open-house parents must stay Active so they appear under the
-        # open-house tab's has_open_house filter (scoped to live listings).
-        if not defaults.get("standard_status"):
-            defaults["standard_status"] = "Active"
-
-        if key in existing:
-            prop = existing[key]
-            apply_primary(prop, defaults)
-            to_update.append(prop)
-            if update_fields is None:
-                update_fields = [
-                    field.name
-                    for field in Property._meta.fields
-                    if field.name not in ("id", "listing_key")
-                ]
-        else:
-            to_create.append(Property(listing_key=key, **defaults))
-
-    created = 0
-    if to_create:
-        Property.objects.bulk_create(to_create, ignore_conflicts=True)
-        created = len(to_create)
-    if to_update and update_fields:
-        Property.objects.bulk_update(to_update, update_fields, batch_size=500)
-
-    return created + len(to_update)
-
-
 def refresh_open_house_cache(
     headers,
     max_pages=0,
@@ -251,22 +199,41 @@ def refresh_open_house_cache(
             "cached": cached,
         }
 
-    existing_keys = set(_parents_by_ddf_key(open_houses))
-    missing_keys = [key for key in open_house_listing_keys if key not in existing_keys]
+    # Parents we lack, and parents stored without their full record (no
+    # photos), are downloaded whole and written by the regular sync's writer.
+    # A compact record used to be saved here, which left those listings with
+    # no photos for good when the regular sync had missed them.
+    existing = _parents_by_ddf_key(open_houses)
+    missing_keys = [key for key in open_house_listing_keys if key not in existing]
+    incomplete_ids = set(
+        incomplete_listings(
+            Property.objects.filter(id__in=[prop.id for prop in existing.values()])
+        ).values_list("id", flat=True)
+    )
+    incomplete_keys = sorted(
+        key for key, prop in existing.items() if prop.id in incomplete_ids
+    )
+    mls_by_key = {}
+    for row in open_houses:
+        key = str(row.get("ListingKey") or "").strip()
+        if key:
+            mls_by_key.setdefault(key, str(row.get("ListingId") or "").strip())
+    refetch_keys = (missing_keys + incomplete_keys)[:MAX_PARENT_REFETCH]
 
     properties_upserted = 0
-    if missing_keys:
+    if refetch_keys:
         if progress_callback:
             progress_callback(
-                f"Fetching {len(missing_keys):,} missing parent listings "
-                "for Open House events..."
+                f"Downloading {len(missing_keys):,} missing and "
+                f"{len(incomplete_keys):,} incomplete parent listings "
+                f"for Open House events (up to {MAX_PARENT_REFETCH:,} this run)..."
             )
-        raw_properties = fetch_properties_by_listing_keys(
-            headers=headers,
-            listing_keys=missing_keys,
+        refetched = refetch_ddf_listings(
+            headers,
+            [(key, mls_by_key.get(key, "")) for key in refetch_keys],
             progress_callback=progress_callback,
         )
-        properties_upserted = _upsert_open_house_properties(raw_properties)
+        properties_upserted = refetched["written"]
 
     image_url_subquery = (
         Media.objects.filter(property_id=OuterRef("pk"))

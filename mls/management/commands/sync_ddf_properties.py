@@ -831,8 +831,14 @@ class Command(BaseCommand):
         batch,
         insert_new_only=False,
         repair_media=False,
+        force=False,
     ):
-        """Upsert one batch. NEVER deletes Property rows."""
+        """Upsert one batch. NEVER deletes Property rows.
+
+        ``force`` rewrites rows even when DDF's ModificationTimestamp, status
+        and price match what is stored: used to repair rows saved without
+        their full record (no photos), which the fast path would skip.
+        """
         # Dedupe ListingKey within the batch — DDF pages can repeat a
         # key, and parallel AMPRE sync may also insert the same key.
         seen_keys: set[str] = set()
@@ -978,7 +984,8 @@ class Command(BaseCommand):
 
                 # Fast path: upstream has not moved — leave the row alone.
                 if (
-                    old_modification_timestamp is not None
+                    not force
+                    and old_modification_timestamp is not None
                     and new_modification_timestamp is not None
                     and old_modification_timestamp
                     == new_modification_timestamp
