@@ -32,6 +32,7 @@ WATERMARK_KEY = "ddf_watermark"
 from mls.services.map_aggregates import rebuild_h3_aggregates
 from mls.services.sync_filters import (
     EXCLUDE_AG_INDUSTRY_CLAUSE,
+    EXCLUDED_PROPERTY_SUBTYPES,
     and_filters,
 )
 from mls.snapshot_utils import (
@@ -918,11 +919,7 @@ class Command(BaseCommand):
             subtype = (
                 defaults.get("property_sub_type") or ""
             ).strip().lower()
-            if subtype in {
-                "agriculture",
-                "farm",
-                "industrial",
-            }:
+            if subtype in EXCLUDED_PROPERTY_SUBTYPES:
                 continue
 
             # History and first-seen rows are keyed by the row's own

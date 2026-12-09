@@ -10,6 +10,11 @@ the stub, so the site showed it with no photos, remarks or details.
 ``refetch_ddf_listings`` downloads the complete records and writes them with
 the regular sync's writer, so photos, rooms and every field land the same
 way they do for any other listing.
+
+Agriculture / Industrial (and Farm) are excluded from the catalogue sync, so
+a returned row of those subtypes is never written. Photo-less local stubs of
+those types are deleted instead — otherwise Open House keeps an empty Active
+card on the site forever.
 """
 from __future__ import annotations
 
@@ -17,6 +22,7 @@ from django.db.models import Exists, OuterRef, Q
 
 from mls.models import Media, Property
 from mls.services.ddf.client import fetch_all_properties
+from mls.services.sync_filters import EXCLUDED_PROPERTY_SUBTYPES
 
 # Listings per DDF request: each adds one OData clause, and one page of 100
 # rows always covers the chunk.
@@ -61,12 +67,56 @@ def targets_for(props) -> list[tuple[str, str]]:
     return [(prop.listing_key or "", prop.listing_id or "") for prop in props]
 
 
+def _is_excluded_subtype(value: str | None) -> bool:
+    return (value or "").strip().lower() in EXCLUDED_PROPERTY_SUBTYPES
+
+
+def purge_excluded_incomplete(queryset=None) -> int:
+    """Delete photo-less Active-catalogue stubs of excluded subtypes.
+
+    These rows cannot be repaired by the regular writer (it refuses Ag /
+    Industrial), so leaving them only produces empty cards.
+    """
+    qs = incomplete_listings(queryset).filter(
+        property_sub_type__iregex=r"^(Agriculture|Farm|Industrial)$"
+    )
+    count = qs.count()
+    if count:
+        qs.delete()
+    return count
+
+
+def _purge_excluded_from_rows(rows) -> int:
+    """Delete local incomplete stubs for excluded subtypes in ``rows``."""
+    keys = []
+    mls_ids = []
+    for row in rows:
+        if not _is_excluded_subtype(row.get("PropertySubType")):
+            continue
+        key = str(row.get("ListingKey") or "").strip()
+        mls = str(row.get("ListingId") or "").strip()
+        if key:
+            keys.append(key)
+        if mls:
+            mls_ids.append(mls)
+    if not keys and not mls_ids:
+        return 0
+    match = Q()
+    if keys:
+        match |= Q(listing_key__in=keys)
+    if mls_ids:
+        match |= Q(listing_id__in=mls_ids)
+    return purge_excluded_incomplete(Property.objects.filter(match))
+
+
 def refetch_ddf_listings(headers, targets, progress_callback=None, enrich=True):
     """Download full DDF records for ``targets`` and write them.
 
     ``targets`` are ``(listing_key, listing_id)`` pairs. Returns
-    ``{"requested", "returned", "written"}``; a listing DDF no longer carries
-    is simply not returned.
+    ``{"requested", "returned", "written", "removed"}``; a listing DDF no
+    longer carries is simply not returned. Excluded subtypes (Agriculture /
+    Industrial / Farm) are never written; matching photo-less local stubs are
+    removed instead.
     """
     # Local import: the command module imports this package's client.
     from mls.management.commands.sync_ddf_properties import Command
@@ -81,6 +131,7 @@ def refetch_ddf_listings(headers, targets, progress_callback=None, enrich=True):
 
     writer = Command()
     returned = 0
+    removed = 0
     written: set[str] = set()
     for start in range(0, len(clauses), REFETCH_CHUNK):
         chunk = clauses[start:start + REFETCH_CHUNK]
@@ -91,7 +142,14 @@ def refetch_ddf_listings(headers, targets, progress_callback=None, enrich=True):
         )
         returned += len(rows)
         if rows:
-            written |= set(writer.process_batch(rows, force=True) or ())
+            removed += _purge_excluded_from_rows(rows)
+            keep = [
+                row
+                for row in rows
+                if not _is_excluded_subtype(row.get("PropertySubType"))
+            ]
+            if keep:
+                written |= set(writer.process_batch(keep, force=True) or ())
         if progress_callback:
             progress_callback(
                 f"Re-downloaded DDF listings {start + len(chunk):,}/{len(clauses):,} "
@@ -109,4 +167,9 @@ def refetch_ddf_listings(headers, targets, progress_callback=None, enrich=True):
             if progress_callback:
                 progress_callback(f"AMPRE enrichment skipped: {exc}")
 
-    return {"requested": len(clauses), "returned": returned, "written": len(written)}
+    return {
+        "requested": len(clauses),
+        "returned": returned,
+        "written": len(written),
+        "removed": removed,
+    }

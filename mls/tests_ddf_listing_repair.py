@@ -74,7 +74,10 @@ class RefetchTests(TestCase):
     def test_stub_gets_its_full_record_and_photos(self, fetch, _enrich):
         row = stub(modification_timestamp=parse_datetime("2026-12-08T10:00:00Z"))
         result = refetch_ddf_listings({}, [("30580405", "40882677")])
-        self.assertEqual(result, {"requested": 1, "returned": 1, "written": 1})
+        self.assertEqual(
+            result,
+            {"requested": 1, "returned": 1, "written": 1, "removed": 0},
+        )
         self.assertIn("ListingKey eq '30580405'", fetch.call_args.kwargs["filter_expression"])
         row.refresh_from_db()
         # Same timestamp/price/status: the fast path is skipped for repairs.
@@ -82,6 +85,27 @@ class RefetchTests(TestCase):
         self.assertEqual(row.photos_count, 2)
         self.assertEqual(row.media.count(), 2)
         self.assertEqual(Property.objects.filter(listing_id="40882677").count(), 1)
+
+    @patch(
+        FETCH,
+        return_value=(
+            [{
+                **FULL_ROW,
+                "PropertySubType": "Agriculture",
+                "Media": [
+                    {"MediaURL": "https://ddfcdn.realtor.ca/a.jpg", "Order": 1, "PreferredPhotoYN": True},
+                ],
+            }],
+            1,
+        ),
+    )
+    def test_agriculture_stub_is_removed_not_written(self, fetch, _enrich):
+        row = stub(property_sub_type="Agriculture")
+        result = refetch_ddf_listings({}, [("30580405", "40857490")])
+        self.assertEqual(result["written"], 0)
+        self.assertEqual(result["removed"], 1)
+        self.assertFalse(Property.objects.filter(id=row.id).exists())
+        fetch.assert_called_once()
 
     @patch(FETCH, return_value=([], 1))
     def test_mls_keyed_rows_are_looked_up_by_listing_id(self, fetch, _enrich):

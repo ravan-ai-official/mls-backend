@@ -69,10 +69,24 @@ class Command(BaseCommand):
             self.stderr.write(self.style.ERROR("Failed to get a DDF access token."))
             return
 
-        result = refetch_ddf_listings(
-            {"Authorization": f"Bearer {token}"},
-            targets_for(props),
-            progress_callback=self.stdout.write,
+        from mls.services.ddf.listing_repair import purge_excluded_incomplete
+
+        purged = purge_excluded_incomplete(
+            Property.objects.filter(id__in=[prop.id for prop in props])
+        )
+        remaining = [
+            prop
+            for prop in props
+            if Property.objects.filter(id=prop.id).exists()
+        ]
+        result = (
+            refetch_ddf_listings(
+                {"Authorization": f"Bearer {token}"},
+                targets_for(remaining),
+                progress_callback=self.stdout.write,
+            )
+            if remaining
+            else {"requested": 0, "returned": 0, "written": 0, "removed": 0}
         )
         still = incomplete_listings(
             Property.objects.filter(id__in=[prop.id for prop in props])
@@ -80,7 +94,8 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"Requested {result['requested']:,}, DDF returned {result['returned']:,}, "
-                f"wrote {result['written']:,}. Still without photos: {still:,} "
-                "(no longer in DDF, or DDF sent no photos)."
+                f"wrote {result['written']:,}, removed {purged + result.get('removed', 0):,} "
+                f"excluded stubs. Still without photos: {still:,} "
+                "(no longer in DDF, DDF sent no photos, or Agriculture/Industrial)."
             )
         )

@@ -16,7 +16,7 @@ class OpenHouseSyncTests(TestCase):
 
     @patch(
         "mls.services.ddf.open_house_cache.refetch_ddf_listings",
-        return_value={"requested": 1, "returned": 0, "written": 0},
+        return_value={"requested": 1, "returned": 0, "written": 0, "removed": 0},
     )
     @patch("mls.services.ddf.open_house_cache.fetch_all_open_houses")
     def test_sync_open_houses_stores_matching_listings(
