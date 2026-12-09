@@ -106,7 +106,9 @@ def _basement_q(raw: str) -> Q:
         if item in {"yes", "any", "true", "1"}:
             combined |= _has_value_q("basement") & ~Q(basement__icontains="no basement")
         elif item == "finished":
-            combined |= Q(basement__icontains="finished") & ~Q(basement__icontains="unfinished")
+            # A project lists one answer per home type ("Unfinished, Finished"):
+            # match any "finished" that is not part of "unfinished".
+            combined |= Q(basement__iregex=r"(^|[^n])finished")
         elif item == "unfinished":
             combined |= Q(basement__icontains="unfinished")
         elif item in {"none", "no"}:
@@ -359,23 +361,35 @@ def filter_precon_queryset(params: Mapping[str, Any]):
     if area_max is not None:
         qs = qs.filter(Q(area__lte=area_max) | Q(area__isnull=True, area_max__lte=area_max))
 
+    # Garage, storeys, fee and lot are ranges across a project's home types:
+    # a project matches when any of its home types could.
     garages_min = _to_int(params.get("garages_min"))
     if garages_min is not None:
-        qs = qs.filter(garages__gte=garages_min)
+        qs = qs.filter(
+            Q(garages_max__gte=garages_min) | Q(garages_max__isnull=True, garages__gte=garages_min)
+        )
 
+    # Precon lots are stated as frontage in feet ("36'", "38 Ft.").
     lot_min = _to_decimal(params.get("lot_size_min"))
     if lot_min is not None:
-        qs = qs.filter(lot_size__gte=lot_min)
+        qs = qs.filter(lot_frontage_max__gte=lot_min)
     lot_max = _to_decimal(params.get("lot_size_max"))
     if lot_max is not None:
-        qs = qs.filter(lot_size__lte=lot_max)
+        qs = qs.filter(lot_frontage_min__lte=lot_max)
 
     stories_min = _to_int(params.get("stories_min"))
     if stories_min is not None:
-        qs = qs.filter(stories__gte=stories_min)
+        qs = qs.filter(
+            Q(stories_max__gte=stories_min) | Q(stories_max__isnull=True, stories__gte=stories_min)
+        )
     stories_max = _to_int(params.get("stories_max"))
     if stories_max is not None:
         qs = qs.filter(stories__lte=stories_max)
+
+    if str(params.get("has_parking") or "").strip().lower() in {"1", "true", "yes"}:
+        qs = qs.filter(has_parking=True)
+    if str(params.get("has_locker") or "").strip().lower() in {"1", "true", "yes"}:
+        qs = qs.filter(has_locker=True)
 
     basement_raw = (params.get("basement") or "").strip()
     if basement_raw:
@@ -385,7 +399,10 @@ def filter_precon_queryset(params: Mapping[str, Any]):
 
     fee_min = _to_decimal(params.get("association_fee_min") or params.get("maintenance_fee_min"))
     if fee_min is not None:
-        qs = qs.filter(maintenance_fee__gte=fee_min)
+        qs = qs.filter(
+            Q(maintenance_fee_max__gte=fee_min)
+            | Q(maintenance_fee_max__isnull=True, maintenance_fee__gte=fee_min)
+        )
     fee_max = _to_decimal(params.get("association_fee_max") or params.get("maintenance_fee_max"))
     if fee_max is not None:
         qs = qs.filter(maintenance_fee__lte=fee_max)
@@ -681,9 +698,9 @@ def _precon_facets(qs) -> dict:
         "bedrooms": _merge_range(_range(qs, "bedrooms"), _range(qs, "bedrooms_max")),
         "bathrooms": _merge_range(_range(qs, "bathrooms"), _range(qs, "bathrooms_max")),
         "area": _merge_range(_range(qs, "area"), _range(qs, "area_max")),
-        "lot_size": _range(qs, "lot_size"),
-        "stories": _range(qs, "stories"),
-        "maintenance_fee": _range(qs, "maintenance_fee"),
+        "lot_size": _merge_range(_range(qs, "lot_frontage_min"), _range(qs, "lot_frontage_max")),
+        "stories": _merge_range(_range(qs, "stories"), _range(qs, "stories_max")),
+        "maintenance_fee": _merge_range(_range(qs, "maintenance_fee"), _range(qs, "maintenance_fee_max")),
     }
     occupancy = [
         {"value": row["occupancy_year"], "count": row["count"]}
@@ -718,7 +735,7 @@ def _precon_facets(qs) -> dict:
         available.update({"building_area_min", "building_area_max"})
     if ranges["lot_size"]:
         available.update({"lot_size_min", "lot_size_max"})
-    if qs.filter(garages__isnull=False).exists():
+    if qs.filter(Q(garages__isnull=False) | Q(garages_max__isnull=False)).exists():
         available.add("garages")
     if ranges["stories"]:
         available.update({"stories_min", "stories_max"})
@@ -726,6 +743,10 @@ def _precon_facets(qs) -> dict:
         available.add("basement")
     if ranges["maintenance_fee"]:
         available.update({"association_fee_min", "association_fee_max"})
+    if qs.filter(has_parking=True).exists():
+        available.add("has_parking")
+    if qs.filter(has_locker=True).exists():
+        available.add("has_locker")
     return {
         "property_types": types,
         "sales_stages": stages,

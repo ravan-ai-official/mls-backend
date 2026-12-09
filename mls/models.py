@@ -1541,6 +1541,16 @@ class PreComProperty(models.Model):
     bedrooms_max = models.PositiveIntegerField(null=True, blank=True)
     bathrooms_max = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True)
     area_max = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # Ranges across the project's home types (overview + each home type card):
+    # `garages`, `stories` and `maintenance_fee` hold the low end.
+    garages_max = models.PositiveSmallIntegerField(null=True, blank=True)
+    stories_max = models.PositiveSmallIntegerField(null=True, blank=True)
+    maintenance_fee_max = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # Lot frontage in feet ("36'", "38 Ft."), the way projects state lot size.
+    lot_frontage_min = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True)
+    lot_frontage_max = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True)
+    has_parking = models.BooleanField(default=False)
+    has_locker = models.BooleanField(default=False)
     search_text = models.TextField(blank=True)
 
     updated_at = models.DateTimeField(auto_now=True)

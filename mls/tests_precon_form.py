@@ -202,7 +202,12 @@ class DeriveFromHomeTypesTests(SimpleTestCase):
         self.assertEqual(out["ownership"], "Freehold, POTL")
 
     def test_no_values_returns_only_labels(self):
-        self.assertEqual(derive_from_home_types([{"name": "Coming soon"}]), {"labels": [("Coming soon", "")]})
+        derived = derive_from_home_types([{"name": "Coming soon"}])
+        self.assertEqual(derived["labels"], [("Coming soon", "")])
+        self.assertEqual(
+            set(derived), {"labels", "basements", "texts", "has_parking", "has_locker"}
+        )
+        self.assertFalse(derived["has_parking"] or derived["has_locker"])
 
 
 def _project(wp_id, title, meta, **fields):

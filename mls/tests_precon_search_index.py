@@ -276,7 +276,9 @@ class PreconFilterTests(TestCase):
         available = set(body["available_fields"])
         for field in ("city", "neighbourhood", "occupancy_year_min", "stories_min", "basement"):
             self.assertIn(field, available)
-        self.assertNotIn("has_parking", available)
+        # The condo project has a garage, so "Parking included" is offered.
+        self.assertIn("has_parking", available)
+        self.assertNotIn("has_locker", available)
         # Legacy keys stay for older clients.
         self.assertEqual(body["open_house"], 0)
         self.assertIn("status_group", body)

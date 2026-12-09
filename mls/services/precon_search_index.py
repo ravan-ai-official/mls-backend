@@ -48,6 +48,9 @@ _META_ALIASES: dict[str, tuple[str, ...]] = {
     "stories": ("stories", "storeys"),
     "basement": ("basement", "fave_basement"),
     "maintenance_fees": ("maintenance_fees",),
+    "garages_max": ("garages_max",),
+    "parking": ("parking", "parking_spots"),
+    "locker": ("locker",),
     "bedrooms_min": ("bedrooms_min",),
     "bedrooms_max": ("bedrooms_max", "fave_max-bedroom"),
     "bathrooms_min": ("bathrooms_min",),
@@ -157,6 +160,77 @@ def home_collections(meta: Mapping[str, str]) -> list[dict]:
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
+# Placeholder answers the client's site uses instead of a value.
+_NO_VALUE = {"contact us", "tbd", "tba", "n/a", "na", "not applicable", "none", "no", "-", "—", "0"}
+_NEGATIVE_RE = re.compile(r"\b(no|not|none|without)\b")
+_COUNT_WORDS = {"single": 1, "double": 2, "triple": 3}
+# Words that may sit beside a lot frontage ("36 Ft.", "40' lots", "approx. 38 ft wide").
+_FRONTAGE_WORDS_RE = re.compile(r"\b(ft|feet|foot|x|to|and|approx|lots?|frontage|wide|from|up)\b\.?")
+
+
+def has_value(text: str | None) -> bool:
+    value = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".")
+    return bool(value) and value not in _NO_VALUE
+
+
+def counts(text: str | None, limit: int = 100) -> list[Decimal]:
+    """Numbers in a count like "1-2 Car", "Double Car", "2 (18'2\" x 20')", "3-storey"."""
+    if not has_value(text):
+        return []
+    head = (text or "").split("(")[0]
+    numbers = []
+    for raw in _NUM_RE.findall(head):
+        try:
+            number = Decimal(raw.replace(",", ""))
+        except InvalidOperation:
+            continue
+        if 0 <= number < limit:
+            numbers.append(number)
+    if not numbers:
+        lowered = head.lower()
+        numbers = [Decimal(n) for word, n in _COUNT_WORDS.items() if word in lowered]
+    return numbers
+
+
+def frontages(text: str | None) -> list[Decimal]:
+    """Lot frontage in feet: "36'", "38 Ft.", "36' - 45'", "36 x 109" (width only).
+
+    Text that is not a measurement ("2-Storey Townhomes") gives nothing.
+    """
+    if not has_value(text):
+        return []
+    value = (text or "").lower().split("(")[0]
+    if re.search(r"\d\s*x\s*\d", value):
+        value = re.split(r"\s*x\s*", value, maxsplit=1)[0]
+    leftover = _FRONTAGE_WORDS_RE.sub(" ", value)
+    if re.search(r"[a-z]", leftover):
+        return []
+    numbers = []
+    for raw in _NUM_RE.findall(value):
+        try:
+            number = Decimal(raw.replace(",", ""))
+        except InvalidOperation:
+            continue
+        if 5 <= number < 1000:
+            numbers.append(number)
+    return numbers
+
+
+def monthly_fee(text: str | None) -> Decimal | None:
+    """A monthly fee amount; a per-square-foot rate ("$0.65/sq ft") is not one."""
+    if not has_value(text) or re.search(r"sq\.?\s*f|/\s*ft|psf", (text or "").lower()):
+        return None
+    fee = parse_decimal(text)
+    return fee if fee is not None and fee < Decimal("100000000") else None
+
+
+def offers(text: str | None) -> bool:
+    """Parking / locker answers: "2", "Included", "Available" yes; "Not included", "No" no."""
+    if not has_value(text):
+        return False
+    return not _NEGATIVE_RE.search((text or "").lower())
+
+
 def _first(row: dict, *keys: str) -> str:
     for key in keys:
         value = row.get(key)
@@ -172,9 +246,31 @@ def derive_from_home_types(rows: list[dict]) -> dict:
     per-type data keeps whatever the flat fields say.
     """
     prices, beds, baths, areas, years = [], [], [], [], []
+    garages, stories, fees, lots = [], [], [], []
+    basements: list[str] = []
+    texts: list[str] = []
+    parking = locker = False
     labels: list[tuple[str, str]] = []
     ownerships: list[str] = []
     for row in rows:
+        garage_counts = counts(_first(row, "garage"))
+        garages.extend(garage_counts)
+        stories.extend(counts(_first(row, "stories"), limit=60))
+        fee = monthly_fee(_first(row, "maintenance_fee"))
+        if fee is not None:
+            fees.append(fee)
+        lots.extend(frontages(_first(row, "lot_size")))
+        basement = _first(row, "basement")
+        if has_value(basement):
+            basements.append(basement)
+        parking = parking or offers(_first(row, "parking")) or any(n > 0 for n in garage_counts)
+        locker = locker or offers(_first(row, "locker"))
+        for key in ("price_notes", "notes"):
+            texts.append(_first(row, key))
+        for key in ("incentives", "key_features"):
+            items = row.get(key)
+            if isinstance(items, list):
+                texts.extend(str(item) for item in items if item)
         price = parse_decimal(_first(row, "starting_price"))
         if price is not None and price > 0:
             prices.append(price)
@@ -195,7 +291,21 @@ def derive_from_home_types(rows: list[dict]) -> dict:
             ownerships.append(owned)
         labels.append((" ".join(filter(None, [_first(row, "home_type"), _first(row, "name")])), owned))
 
-    out: dict = {"labels": labels}
+    out: dict = {
+        "labels": labels,
+        "basements": basements,
+        "texts": [text for text in texts if text],
+        "has_parking": parking,
+        "has_locker": locker,
+    }
+    if garages:
+        out["garages"], out["garages_max"] = int(min(garages)), int(max(garages))
+    if stories:
+        out["stories"], out["stories_max"] = int(min(stories)), int(max(stories))
+    if fees:
+        out["maintenance_fee"], out["maintenance_fee_max"] = min(fees), max(fees)
+    if lots:
+        out["lot_frontage_min"], out["lot_frontage_max"] = min(lots), max(lots)
     if prices:
         out["price"] = min(prices)
     if beds:
@@ -272,17 +382,39 @@ def build_search_fields(
     if area_max is None:
         area_max = parse_decimal(_meta_value(meta, "area_min"))
 
+    # Project-wide answers and every home type's answers form one range.
+    project_basement = _meta_value(meta, "basement")
+    basements = list(dict.fromkeys(
+        value for value in [project_basement if has_value(project_basement) else "", *derived["basements"]] if value
+    ))
     search_parts = [
         *type_labels,
         neighbourhood,
         ownership,
         _meta_value(meta, "incentives").replace("|", " "),
         _meta_value(meta, "amenities").replace("|", " "),
+        *basements,
+        *derived["texts"],
     ]
     search_text = " ".join(part for part in search_parts if part).lower()[:6000]
 
-    fee = parse_decimal(_meta_value(meta, "maintenance_fees"))
-    stories = parse_int(_meta_value(meta, "stories"))
+    fee_values = [v for v in (monthly_fee(_meta_value(meta, "maintenance_fees")),) if v is not None]
+    if "maintenance_fee" in derived:
+        fee_values += [derived["maintenance_fee"], derived["maintenance_fee_max"]]
+    story_values = [int(n) for n in counts(_meta_value(meta, "stories"), limit=60)]
+    if "stories" in derived:
+        story_values += [derived["stories"], derived["stories_max"]]
+    garage_values = [n for n in (precon.garages, parse_int(_meta_value(meta, "garages_max"))) if n is not None]
+    if "garages" in derived:
+        garage_values += [derived["garages"], derived["garages_max"]]
+    lot_values = []
+    if "lot_frontage_min" in derived:
+        lot_values += [derived["lot_frontage_min"], derived["lot_frontage_max"]]
+    # Older projects keep one project-wide lot size, given in feet of frontage.
+    if precon.lot_size is not None and 5 <= precon.lot_size < 1000:
+        lot_values.append(Decimal(precon.lot_size))
+    fee = min(fee_values) if fee_values else None
+    stories = min(story_values) if story_values else None
     occupancy = derived.get("occupancy_year") or parse_year(_meta_value(meta, "occupancy"))
     occupancy_max = (
         derived.get("occupancy_year_max")
@@ -306,9 +438,18 @@ def build_search_fields(
         "occupancy_year": occupancy,
         "occupancy_year_max": occupancy_max,
         "ownership_type": ownership[:80],
-        "stories": stories if stories is not None and stories <= 32767 else None,
-        "basement": _meta_value(meta, "basement")[:80],
-        "maintenance_fee": fee if fee is not None and fee < Decimal("100000000") else None,
+        "stories": stories,
+        "stories_max": max(story_values) if story_values else None,
+        "basement": ", ".join(basements)[:80],
+        "maintenance_fee": fee,
+        "maintenance_fee_max": max(fee_values) if fee_values else None,
+        "garages_max": min(max(garage_values), 32767) if garage_values else None,
+        "lot_frontage_min": min(lot_values) if lot_values else None,
+        "lot_frontage_max": max(lot_values) if lot_values else None,
+        "has_parking": derived["has_parking"]
+        or offers(_meta_value(meta, "parking"))
+        or any(n > 0 for n in garage_values),
+        "has_locker": derived["has_locker"] or offers(_meta_value(meta, "locker")),
         "bedrooms_max": bedrooms_max,
         "bathrooms_max": bathrooms_max,
         "area_max": area_max,

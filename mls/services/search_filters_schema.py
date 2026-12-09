@@ -346,12 +346,18 @@ _PRECON_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
         "association_fee_min",
         "association_fee_max",
     ],
-    "condo": ["garages", "association_fee_min", "association_fee_max"],
+    "condo": ["garages", "association_fee_min", "association_fee_max", "has_parking", "has_locker"],
 }
 
 # Townhome refinements share the townhome filters.
 for _key in ("freehold_townhouse", "condo_townhouse", "stacked_townhouse"):
     _PRECON_PROPERTY_TYPE_FILTERS[_key] = list(_PRECON_PROPERTY_TYPE_FILTERS["townhouse"])
+# The form asks every home type about parking; lockers come with condo ownership.
+for _key, _fields in _PRECON_PROPERTY_TYPE_FILTERS.items():
+    if "has_parking" not in _fields:
+        _fields.append("has_parking")
+for _key in ("condo_townhouse", "stacked_townhouse"):
+    _PRECON_PROPERTY_TYPE_FILTERS[_key].append("has_locker")
 
 _ASSIGNMENT_PROPERTY_TYPE_FILTERS: dict[str, list[str]] = {
     "detached": ["stories_min", "stories_max"],
@@ -787,6 +793,8 @@ def get_search_filters_schema() -> dict[str, Any]:
                     "occupancy_year_max",
                     "common_interest",
                     "keywords",
+                    "has_parking",
+                    "has_locker",
                 ],
                 "hide": [
                     *[
@@ -805,8 +813,6 @@ def get_search_filters_schema() -> dict[str, Any]:
                     ],
                     "precon_property",
                     "builder_name",
-                    "has_parking",
-                    "has_locker",
                 ],
                 "property_type_applicable": True,
                 "supported_property_types": list(PRECON_HOME_TYPE_VALUES),
@@ -1183,7 +1189,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                             "param": "has_parking",
                             "label": "Parking included",
                             "true_value": "1",
-                            "visible_when": {"transaction_type": "assignment"},
+                            "visible_when": {"transaction_type": ["precon", "assignment"]},
                         },
                         {
                             "id": "has_locker",
@@ -1191,7 +1197,7 @@ def get_search_filters_schema() -> dict[str, Any]:
                             "param": "has_locker",
                             "label": "Locker included",
                             "true_value": "1",
-                            "visible_when": {"transaction_type": "assignment"},
+                            "visible_when": {"transaction_type": ["precon", "assignment"]},
                         },
                         {
                             "id": "basement",
