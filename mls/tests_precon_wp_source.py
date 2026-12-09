@@ -146,11 +146,17 @@ class SourceApiTests(TestCase):
         payload = response.json()["payload"]
         self.assertEqual(payload["status"], "draft")
         self.assertEqual(payload["meta"]["source_wp_id"], "3193")
-        plans = [a for a in payload["attachments"] if "Floor Plans" in a["title"]]
-        self.assertTrue(plans)
+        # Floor plans arrive as labelled documents tied to their home type.
+        self.assertFalse([a for a in payload["attachments"] if "Floor Plans" in a["title"]])
+        documents = json.loads(payload["meta"]["documents_json"])
+        self.assertTrue(documents)
         types = json.loads(payload["meta"]["home_collections_json"])
-        self.assertTrue(any(t.get("floor_plan") == plans[0]["title"] for t in types))
+        names = {t["name"] for t in types}
+        self.assertTrue(all(d["group"] == "plans" and d["home_type"] in names for d in documents))
         self.assertNotIn("http", payload["meta"]["home_collections_json"])
+        self.assertEqual(payload["meta"]["province"], "Ontario")
+        self.assertEqual(payload["meta"]["last_updated"], "2026-11-24")
+        self.assertTrue(payload["meta"]["closing_min"])
 
         serializer = StudioPreconWriteSerializer(data=payload)
         self.assertTrue(serializer.is_valid(), serializer.errors)
@@ -176,6 +182,11 @@ class SourceApiTests(TestCase):
         titles = [a["title"] for a in body.get("attachments") or []]
         self.assertFalse(any("Floor Plans" in t for t in titles))
         self.assertTrue(body["has_floor_plan"])
+        # Listed without their links; the links never reach the public API.
+        self.assertNotIn("documents_json", body["meta"])
+        self.assertTrue(body["documents"])
+        self.assertTrue(all(set(d) == {"index", "group", "label", "home_type", "kind"} for d in body["documents"]))
+        self.assertNotIn("wp-content", json.dumps(body["documents"]))
 
     def test_every_sample_project_validates(self, _get):
         for wp_id in (3193, 2387, 85539):
@@ -323,3 +334,70 @@ class PerTypeFloorPlanTests(TestCase):
         body = APIClient().get(f"/api/mls/precon-properties/{self.project.pk}/").json()
         self.assertEqual([a["title"] for a in body["attachments"]], ["Cover"])
         self.assertTrue(body["has_floor_plan"])
+
+
+class LabelledDocumentTests(TestCase):
+    """Section 09 of the client's form: labelled files, each released on its own."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.project = save_precon(
+            None,
+            {
+                "title": "Labelled Docs",
+                "status": "publish",
+                "meta": {
+                    "documents_json": json.dumps([
+                        {"group": "plans", "label": "Townhome price list", "home_type": "Townhomes",
+                         "url": "https://storage.googleapis.com/b/price.pdf", "mime_type": "application/pdf"},
+                        {"group": "finishes", "label": "Site plan", "url": "https://storage.googleapis.com/b/site.png",
+                         "mime_type": "image/png"},
+                    ]),
+                },
+            },
+        )
+        cls.user = get_user_model().objects.create_user(
+            email="buyer-docs@example.com", password="safe-password-123", is_active=True
+        )
+        cls.user.phone_verified = True
+        cls.user.save(update_fields=["phone_verified"])
+
+    def test_listed_without_links(self):
+        body = APIClient().get(f"/api/mls/precon-properties/{self.project.pk}/").json()
+        self.assertEqual(
+            body["documents"],
+            [
+                {"index": 0, "group": "plans", "label": "Townhome price list", "home_type": "Townhomes", "kind": "pdf"},
+                {"index": 1, "group": "finishes", "label": "Site plan", "home_type": "", "kind": "image"},
+            ],
+        )
+        self.assertNotIn("documents_json", body["meta"])
+        self.assertNotIn("storage.googleapis.com", json.dumps(body["meta"]))
+        # The sidebar's "Price list" button finds it by its label.
+        self.assertTrue(body["has_price_list"])
+
+    @override_settings(ESTATE_DOCUMENT_ALLOWED_HOSTS=["storage.googleapis.com"])
+    def test_each_document_is_released_on_its_own(self):
+        client = APIClient()
+        client.force_authenticate(self.user)
+        url = f"/api/mls/precon-properties/{self.project.pk}/document-intent/"
+        response = client.post(url, {"type": "document", "index": 1}, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        token = response.json()["access_url"].split("token=", 1)[1]
+        upstream = mock.MagicMock(status_code=200, headers={"Content-Type": "image/png"})
+        upstream.iter_content.return_value = [b"png"]
+        with mock.patch("mls.views_precon.requests.get", return_value=upstream) as get:
+            APIClient().get("/api/mls/precon-properties/document-proxy/", {"token": token})
+        self.assertEqual(get.call_args.args[0], "https://storage.googleapis.com/b/site.png")
+
+        self.assertEqual(client.post(url, {"type": "document", "index": 5}, format="json").status_code, 404)
+        self.assertEqual(client.post(url, {"type": "document", "index": "x"}, format="json").status_code, 400)
+
+    def test_needs_a_verified_phone(self):
+        client = APIClient()
+        other = get_user_model().objects.create_user(email="nophone@example.com", password="safe-password-123", is_active=True)
+        client.force_authenticate(other)
+        response = client.post(
+            f"/api/mls/precon-properties/{self.project.pk}/document-intent/", {"type": "document", "index": 0}, format="json"
+        )
+        self.assertEqual(response.status_code, 403)

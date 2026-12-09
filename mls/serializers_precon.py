@@ -2,6 +2,7 @@ import json
 
 from rest_framework import serializers
 
+from mls.services.precon_form import DOCUMENTS_KEY, parse_documents
 from mls.models import (
     Attachment,
     Author,
@@ -21,7 +22,43 @@ PRECON_DOCUMENT_TYPES = {
     "price_list": ("price_list_url", "price"),
     "brochure": ("brochure_url", "brochure"),
 }
-PRECON_GATED_META_KEYS = frozenset(key for key, _ in PRECON_DOCUMENT_TYPES.values())
+# "document": one entry of `documents_json` (the client form's labelled
+# files), picked by its position in that list.
+PRECON_DOCUMENT_ENTRY = "document"
+PRECON_GATED_META_KEYS = frozenset(
+    [*(key for key, _ in PRECON_DOCUMENT_TYPES.values()), DOCUMENTS_KEY]
+)
+
+
+def _documents_of(content):
+    raw = next((m.value for m in content.meta.all() if m.key == DOCUMENTS_KEY), "")
+    return parse_documents(raw)
+
+
+def _file_kind(row):
+    mime = str(row.get("mime_type") or "").lower()
+    path = str(row.get("url") or "").split("?")[0].lower()
+    if "pdf" in mime or path.endswith(".pdf"):
+        return "pdf"
+    if mime.startswith("image/") or path.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return "image"
+    return "file"
+
+
+def public_documents(content):
+    """The labelled documents without their (gated) URLs."""
+    if content is None:
+        return []
+    return [
+        {
+            "index": index,
+            "group": row.get("group") or "plans",
+            "label": row.get("label") or f"Document {index + 1}",
+            "home_type": row.get("home_type") or "",
+            "kind": _file_kind(row),
+        }
+        for index, row in enumerate(_documents_of(content))
+    ]
 
 
 def _public_home_collections(raw):
@@ -53,13 +90,21 @@ def precon_floor_plan_title(home_type: str) -> str:
     return f"{(home_type or '').strip() or 'Home type'} Floor Plans"[:255]
 
 
-def resolve_precon_document_url(content, doc_type, home_type=""):
+def resolve_precon_document_url(content, doc_type, home_type="", index=None):
     """Source URL for a gated document, or "" when the project has none.
 
     ``home_type`` (a home type's name) picks that type's own floor plan; the
-    project's general floor plan is the fallback.
+    project's general floor plan is the fallback. ``doc_type`` "document"
+    with ``index`` releases one entry of ``documents_json``.
     """
-    if content is None or doc_type not in PRECON_DOCUMENT_TYPES:
+    if content is None:
+        return ""
+    if doc_type == PRECON_DOCUMENT_ENTRY:
+        documents = _documents_of(content)
+        if isinstance(index, int) and 0 <= index < len(documents):
+            return str(documents[index].get("url") or "").strip()
+        return ""
+    if doc_type not in PRECON_DOCUMENT_TYPES:
         return ""
     if doc_type == "floor_plan" and (home_type or "").strip():
         # A home type's name, or its plan's stored title (kept when the type is
@@ -92,7 +137,17 @@ def resolve_precon_document_url(content, doc_type, home_type=""):
         ),
         None,
     )
-    return attachment.url if attachment else ""
+    if attachment:
+        return attachment.url
+    # The client form's labelled documents: a type's own floor plan first,
+    # then any document whose label names the kind.
+    documents = _documents_of(content)
+    wanted_type = (home_type or "").strip().lower()
+    for row in documents:
+        label = str(row.get("label") or "").lower()
+        if keyword in label and (not wanted_type or str(row.get("home_type") or "").strip().lower() == wanted_type):
+            return str(row["url"]).strip()
+    return ""
 
 
 def _featured_image_url(obj):
@@ -166,6 +221,7 @@ class PreComPropertyDetailSerializer(serializers.ModelSerializer):
     has_floor_plan = serializers.SerializerMethodField()
     has_price_list = serializers.SerializerMethodField()
     has_brochure = serializers.SerializerMethodField()
+    documents = serializers.SerializerMethodField()
 
     class Meta:
         model = PreComProperty
@@ -199,7 +255,11 @@ class PreComPropertyDetailSerializer(serializers.ModelSerializer):
             "has_floor_plan",
             "has_price_list",
             "has_brochure",
+            "documents",
         ]
+
+    def get_documents(self, obj):
+        return public_documents(obj.content) if obj.content_id else []
 
     def get_author(self, obj):
         author = getattr(obj.content, "author", None) if obj.content_id else None

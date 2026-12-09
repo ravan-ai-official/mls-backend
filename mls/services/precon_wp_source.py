@@ -397,12 +397,19 @@ def editor_payload(project: dict, media: dict[int, dict]) -> dict:
         if item and item["mime_type"].startswith("image/"):
             title = project["title"] if index == 0 else item["slug"].replace("-", " ")
             attachments.append({"url": item["url"], "title": _cap(title, 255), "mime_type": item["mime_type"]})
+    # Floor plans go to Documents & files (section 09 of the client's form),
+    # labelled and tied to their home type; the URLs stay gated.
+    documents = []
     for item in types:
         plan = media.get(item["floorplan"]) if item["floorplan"] else None
         if plan:
-            title = _plan_title(item["record"]["name"])
-            attachments.append({"url": plan["url"], "title": title, "mime_type": plan["mime_type"]})
-            item["record"]["floor_plan"] = title
+            documents.append({
+                "group": "plans",
+                "label": _plan_title(item["record"]["name"]),
+                "home_type": item["record"]["name"],
+                "url": plan["url"],
+                "mime_type": plan["mime_type"],
+            })
 
     plans = [
         {"title": item["record"]["name"], "installments": item["deposits"]} for item in types if item["deposits"]
@@ -423,10 +430,6 @@ def editor_payload(project: dict, media: dict[int, dict]) -> dict:
         f"<p>{html.escape(part.strip())}</p>" for part in overview.split("\n\n") if part.strip()
     )
 
-    def low(text: str):
-        number = _first_number(text)
-        return number or None
-
     meta = {
         SOURCE_ID_META_KEY: str(project["wp_id"]),
         SOURCE_LINK_META_KEY: project["link"],
@@ -440,11 +443,22 @@ def editor_payload(project: dict, media: dict[int, dict]) -> dict:
         "amenities": "|".join(project["amenities"]),
         "home_collections_json": json.dumps(records, ensure_ascii=False) if records else "",
         "deposit_plans_json": json.dumps(plans, ensure_ascii=False) if plans else "",
+        "documents_json": json.dumps(documents, ensure_ascii=False) if documents else "",
+        "closing_min": str(first or ""),
+        "closing_max": str(last or ""),
+        "province": "Ontario",
+        "last_updated": project["last_updated"],
     }
     beds_low, beds_high = _span(project["bedrooms"])
     baths_low, baths_high = _span(project["bathrooms"])
     area_low, area_high = _span(project["area"])
-    meta.update({"bedrooms_max": beds_high, "bathrooms_max": baths_high, "area_max": area_high})
+    garage_low, garage_high = _span(project["garage"])
+    meta.update({
+        "bedrooms_max": beds_high,
+        "bathrooms_max": baths_high,
+        "area_max": area_high,
+        "garages_max": garage_high,
+    })
 
     payload = {
         "title": project["title"],
@@ -457,7 +471,7 @@ def editor_payload(project: dict, media: dict[int, dict]) -> dict:
         "price": str(price) if price is not None else None,
         "bedrooms": int(Decimal(beds_low)) if beds_low else None,
         "bathrooms": str(Decimal(baths_low).quantize(Decimal("0.1"))) if baths_low else None,
-        "garages": int(Decimal(low(project["garage"]))) if low(project["garage"]) else None,
+        "garages": int(Decimal(garage_low)) if garage_low else None,
         "area": str(Decimal(area_low)) if area_low else None,
         "latitude": project["latitude"] or None,
         "longitude": project["longitude"] or None,

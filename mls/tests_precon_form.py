@@ -15,6 +15,7 @@ from mls.services.precon_form import (
     MAX_HOME_TYPES,
     FormMetaError,
     clean_deposit_plans,
+    clean_documents,
     clean_form_meta,
     clean_home_collections,
 )
@@ -120,6 +121,27 @@ class DepositPlansValidationTests(SimpleTestCase):
         with self.assertRaises(FormMetaError) as caught:
             clean_deposit_plans(json.dumps([{"title": "A", "installments": [{"amount": "lots"}]}]))
         self.assertEqual(caught.exception.key, DEPOSIT_PLANS_KEY)
+
+
+class DocumentsValidationTests(SimpleTestCase):
+    """Section 09: labelled files, a URL or an upload, optionally per home type."""
+
+    def test_cleans_documents(self):
+        raw = json.dumps([
+            {"group": "finishes", "label": "  Site plan ", "url": "https://x.test/site.pdf", "home_type": ""},
+            {"label": "No file yet", "url": ""},
+            {"url": "https://x.test/files/Brochure.pdf?v=2"},
+        ])
+        self.assertEqual(json.loads(clean_documents(raw)), [
+            {"group": "finishes", "label": "Site plan", "url": "https://x.test/site.pdf"},
+            {"group": "plans", "label": "Brochure.pdf", "url": "https://x.test/files/Brochure.pdf?v=2"},
+        ])
+
+    def test_rejections(self):
+        for bad in ([{"url": "javascript:alert(1)"}], [{"url": "https://x.test/a.pdf", "group": "other"}], {"a": 1}):
+            with self.subTest(bad=bad), self.assertRaises(FormMetaError):
+                clean_documents(json.dumps(bad))
+        self.assertEqual(clean_documents("[]"), "")
 
 
 class FormMetaTests(SimpleTestCase):
@@ -229,6 +251,12 @@ class IndexFromHomeTypesTests(TestCase):
         self.assertIn(",detached,", self.mixed.home_types)
         self.assertIn(",freehold_townhouse,", self.mixed.home_types)
         self.assertIn("POTL", self.mixed.ownership_type)
+
+    def test_closing_range_from_the_form_fields(self):
+        ranged = _project(920003, "Closing Range", {"closing_min": "2027", "closing_max": "2029"})
+        self.assertEqual((ranged.occupancy_year, ranged.occupancy_year_max), (2027, 2029))
+        one_field = _project(920004, "One Field", {"occupancy_year": "2027–2028"})
+        self.assertEqual((one_field.occupancy_year, one_field.occupancy_year_max), (2027, 2028))
 
     def test_closing_year_matches_by_overlap(self):
         # Closings 2027–2028 overlap a 2028+ search and a ≤2027 search.

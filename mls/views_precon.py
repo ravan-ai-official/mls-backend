@@ -23,6 +23,7 @@ from rest_framework.views import APIView
 
 from mls.models import Content, PreComFloorPlanIntent, PreComProperty
 from mls.serializers_precon import (
+    PRECON_DOCUMENT_ENTRY,
     PRECON_DOCUMENT_TYPES,
     PreComBulkUploadResponseSerializer,
     PreComBulkUploadSerializer,
@@ -240,6 +241,7 @@ PRECON_DOCUMENT_UNAVAILABLE = {
     "floor_plan": "Floor plans are not available for this project yet.",
     "price_list": "Pricing is not available for this project yet.",
     "brochure": "A brochure is not available for this project yet.",
+    "document": "That document is not available for this project.",
 }
 # Upstream types safe to render inline from the API origin. Anything else
 # (notably text/html or SVG, which can carry script) is forced to download.
@@ -275,9 +277,17 @@ class PreComDocumentIntentAPIView(APIView):
 
     def post(self, request, pk):
         doc_type = str(request.data.get("type") or "").strip()
-        if doc_type not in PRECON_DOCUMENT_TYPES:
+        index = None
+        if doc_type == PRECON_DOCUMENT_ENTRY:
+            try:
+                index = int(request.data.get("index"))
+            except (TypeError, ValueError):
+                index = -1
+            if index < 0:
+                return Response({"detail": "index must be a document's position."}, status=status.HTTP_400_BAD_REQUEST)
+        elif doc_type not in PRECON_DOCUMENT_TYPES:
             return Response(
-                {"detail": "type must be one of floor_plan, price_list, brochure."},
+                {"detail": "type must be one of floor_plan, price_list, brochure, document."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -296,7 +306,7 @@ class PreComDocumentIntentAPIView(APIView):
             )
 
         home_type = str(request.data.get("home_type") or "").strip()[:255] if doc_type == "floor_plan" else ""
-        source_url = resolve_precon_document_url(property.content, doc_type, home_type)
+        source_url = resolve_precon_document_url(property.content, doc_type, home_type, index)
         if not source_url:
             return Response(
                 {"detail": PRECON_DOCUMENT_UNAVAILABLE[doc_type]},
@@ -316,7 +326,8 @@ class PreComDocumentIntentAPIView(APIView):
             return Response({"access_url": source_url}, status=status.HTTP_201_CREATED)
 
         token = signing.dumps(
-            {"property_id": property.pk, "type": doc_type, "user_id": request.user.pk, "home_type": home_type},
+            {"property_id": property.pk, "type": doc_type, "user_id": request.user.pk, "home_type": home_type,
+             "index": index},
             salt=PRECON_DOCUMENT_TOKEN_SALT,
         )
         proxy_path = reverse("precon-document-proxy")
@@ -348,6 +359,8 @@ class PreComDocumentProxyAPIView(APIView):
             property_id = int(payload["property_id"])
             doc_type = str(payload["type"])
             home_type = str(payload.get("home_type") or "")[:255]
+            index = payload.get("index")
+            index = int(index) if index is not None else None
             int(payload["user_id"])
         except (signing.BadSignature, KeyError, TypeError, ValueError):
             return not_found
@@ -359,7 +372,7 @@ class PreComDocumentProxyAPIView(APIView):
 
         # Re-resolved rather than carried in the token: signed tokens are
         # readable, and the URL is exactly what is being kept private.
-        source_url = resolve_precon_document_url(property.content, doc_type, home_type)
+        source_url = resolve_precon_document_url(property.content, doc_type, home_type, index)
         if not source_url or not _is_allowed_source_url(source_url):
             return not_found
 

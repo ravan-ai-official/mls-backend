@@ -40,7 +40,9 @@ HOME_COLLECTIONS_KEY = "home_collections_json"
 _META_ALIASES: dict[str, tuple[str, ...]] = {
     "city": ("city",),
     "neighbourhood": ("neighbourhood", "neighborhood"),
-    "occupancy": ("occupancy_year", "estimated_completion", "fave_estimated-completion"),
+    # The client form's "Minimum closing" / "Maximum closing" come first.
+    "occupancy": ("closing_min", "occupancy_year", "estimated_completion", "fave_estimated-completion"),
+    "occupancy_max": ("closing_max",),
     "ownership_type": ("ownership_type",),
     "property_types": ("property_types", "property_style"),
     "stories": ("stories", "storeys"),
@@ -282,7 +284,15 @@ def build_search_fields(
     fee = parse_decimal(_meta_value(meta, "maintenance_fees"))
     stories = parse_int(_meta_value(meta, "stories"))
     occupancy = derived.get("occupancy_year") or parse_year(_meta_value(meta, "occupancy"))
-    occupancy_max = derived.get("occupancy_year_max") or occupancy
+    occupancy_max = (
+        derived.get("occupancy_year_max")
+        or parse_year(_meta_value(meta, "occupancy_max"))
+        # "2027–2028" in one field: its last year.
+        or max((int(y) for y in _YEAR_RE.findall(_meta_value(meta, "occupancy"))), default=None)
+        or occupancy
+    )
+    if occupancy and occupancy_max and occupancy_max < occupancy:
+        occupancy_max = occupancy
     if "bedrooms_max" in derived:
         bedrooms_max = derived["bedrooms_max"]
     if "bathrooms_max" in derived:

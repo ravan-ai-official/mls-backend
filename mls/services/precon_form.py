@@ -158,7 +158,64 @@ def clean_deposit_plans(raw: str) -> str:
     return json.dumps(cleaned, ensure_ascii=False) if cleaned else ""
 
 
-_CLEANERS = {HOME_COLLECTIONS_KEY: clean_home_collections, DEPOSIT_PLANS_KEY: clean_deposit_plans}
+DOCUMENTS_KEY = "documents_json"
+MAX_DOCUMENTS = 60
+# The client form's two document groups: "Price list & floor plans" and
+# "Features, finishes & site plan".
+DOCUMENT_GROUPS = ("plans", "finishes")
+_DOCUMENT_TEXT = {"label": 160, "home_type": 120, "mime_type": 100}
+
+
+def clean_documents(raw: str) -> str:
+    """``documents_json``: [{group, label, home_type, url, mime_type}].
+
+    The URLs are gated: the public serializer drops this key and lists the
+    documents without them; each file is released through `document-intent/`.
+    """
+    key = DOCUMENTS_KEY
+    rows = _load_list(raw, key, "Documents")
+    if len(rows) > MAX_DOCUMENTS:
+        raise FormMetaError(key, f"Use at most {MAX_DOCUMENTS} documents.")
+    cleaned = []
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise FormMetaError(key, f"Document {index} is not valid.")
+        where = f"Document {index}"
+        out = {field: _text(row.get(field), limit, where, key) for field, limit in _DOCUMENT_TEXT.items()}
+        url = _text(row.get("url"), 2000, where, key)
+        if not url:
+            continue
+        if not url.lower().startswith(("https://", "http://")):
+            raise FormMetaError(key, f"{where}: the file link must start with https://.")
+        group = str(row.get("group") or "plans")
+        if group not in DOCUMENT_GROUPS:
+            raise FormMetaError(key, f"{where}: unknown document group.")
+        cleaned.append({
+            "group": group,
+            "label": out["label"] or url.split("?")[0].rstrip("/").split("/")[-1][:160] or where,
+            **({"home_type": out["home_type"]} if out["home_type"] else {}),
+            "url": url,
+            **({"mime_type": out["mime_type"]} if out["mime_type"] else {}),
+        })
+    return json.dumps(cleaned, ensure_ascii=False) if cleaned else ""
+
+
+def parse_documents(raw) -> list[dict]:
+    """Stored ``documents_json`` → list (lenient; bad JSON gives [])."""
+    try:
+        rows = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and str(row.get("url") or "").strip()]
+
+
+_CLEANERS = {
+    HOME_COLLECTIONS_KEY: clean_home_collections,
+    DEPOSIT_PLANS_KEY: clean_deposit_plans,
+    DOCUMENTS_KEY: clean_documents,
+}
 
 
 def clean_form_meta(meta: dict) -> dict:
