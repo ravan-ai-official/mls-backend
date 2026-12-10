@@ -159,7 +159,9 @@ OVERLAY_GAP_FIELDS = (
     "original_list_price",
     "direction_faces",
     "cross_street",
-    "origin_system_name",
+    # origin_system_name is filled by AMPRE map/enrich + bulk overlay command.
+    # Do NOT treat it as a request-path gap — that made every thin detail view
+    # wait on a live AMPRE call just to populate Data source.
 )
 
 # Back-compat alias used by tests / callers.
