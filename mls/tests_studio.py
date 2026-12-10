@@ -173,6 +173,33 @@ class SavePreconCreateTests(SimpleTestCase):
         self.assertEqual(precon.developer_name, "Acme")
 
 
+class SubmissionDeleteTests(SimpleTestCase):
+    """DELETE /studio/submissions/<id>/: staff permanently removes a submission."""
+
+    def delete(self, user=None, subject=None):
+        request = APIRequestFactory().delete("/x/")
+        force_authenticate(request, user=user or staff())
+        subject = subject or submission()
+        subject.media = mock.Mock()
+        subject.media.all.return_value = []
+        subject.delete = mock.Mock()
+        with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
+            views_studio, "_submission_queryset"
+        ):
+            response = views_studio.StudioSubmissionDetailAPIView.as_view()(request, pk=7)
+        return response, subject
+
+    def test_non_staff_is_refused(self):
+        response, subject = self.delete(user=staff(is_staff=False))
+        self.assertEqual(response.status_code, 403)
+        subject.delete.assert_not_called()
+
+    def test_staff_deletes_the_submission(self):
+        response, subject = self.delete()
+        self.assertEqual(response.status_code, 204)
+        subject.delete.assert_called_once_with()
+
+
 class SubmissionEditTests(SimpleTestCase):
     """PATCH /studio/submissions/<id>/: staff corrections to submitted details."""
 

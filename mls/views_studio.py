@@ -388,6 +388,18 @@ class StudioSubmissionDetailAPIView(APIView):
         data["allowed_decisions"] = sorted(ALLOWED_DECISIONS.get(submission.status, ()))
         return Response(data)
 
+    def delete(self, request, pk):
+        """Permanently remove a submission (and its media) from the Studio."""
+        submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)
+        for media in submission.media.all():
+            if media.file:
+                try:
+                    media.file.delete(save=False)
+                except Exception:  # noqa: BLE001 — keep deleting the row even if storage fails
+                    logger.warning("Could not delete media file for submission %s", pk, exc_info=True)
+        submission.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 class StudioSubmissionDecisionAPIView(APIView):
     """POST {status, review_note, precon_property?, notify?}: record a review decision."""
