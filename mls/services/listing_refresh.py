@@ -693,11 +693,40 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
     changed += classify_property(prop)
     if changed:
         prop.save(update_fields=sorted(set(changed)))
+    # Room dimensions live on PropertyRooms — fill when DDF left rooms empty.
+    try:
+        from mls.services.ampre_rooms import refresh_property_rooms_from_ampre
+
+        refresh_property_rooms_from_ampre(prop, only_if_empty=True)
+    except Exception:
+        logger.exception("AMPRE rooms backfill failed for %s", prop.listing_key)
     return prop
 
 
 #: How long one listing waits before the detail page asks AMPRE again.
 OVERLAY_RETRY_SECONDS = 6 * 60 * 60
+
+
+def maybe_backfill_rooms_from_ampre(prop: Property) -> Property:
+    """Fill empty Rooms from AMPRE PropertyRooms (throttled on detail views)."""
+    if prop.rooms.exists():
+        return prop
+    from mls.services.ampre_media import is_trreb_property
+
+    if not is_trreb_property(prop):
+        return prop
+    from django.core.cache import cache
+
+    attempt_key = f"ampre-rooms-tried:{prop.pk}:{prop.listing_key or prop.listing_id or ''}"
+    if not cache.add(attempt_key, 1, timeout=OVERLAY_RETRY_SECONDS):
+        return prop
+    try:
+        from mls.services.ampre_rooms import refresh_property_rooms_from_ampre
+
+        refresh_property_rooms_from_ampre(prop, only_if_empty=True)
+    except Exception:
+        logger.exception("AMPRE rooms backfill failed for %s", prop.listing_key)
+    return prop
 
 
 def maybe_refresh_stale_listing(prop: Property, *, force: bool = False) -> Property:
@@ -708,16 +737,21 @@ def maybe_refresh_stale_listing(prop: Property, *, force: bool = False) -> Prope
     get the "gap" fields from any source; without this every single view of
     them waited on a live AMPRE call (30s timeout) that changed nothing.
     """
-    if not force and not listing_is_stale_active(prop) and not listing_needs_ampre_overlay(prop):
-        return prop
-    if not force:
-        from django.core.cache import cache
+    if force or listing_is_stale_active(prop) or listing_needs_ampre_overlay(prop):
+        if force:
+            refreshed = refresh_listing_from_ampre(prop) or prop
+        else:
+            from django.core.cache import cache
 
-        attempt_key = f"ampre-overlay-tried:{prop.pk}:{prop.listing_key or prop.listing_id or ''}"
-        if not cache.add(attempt_key, 1, timeout=OVERLAY_RETRY_SECONDS):
-            return prop
-    return refresh_listing_from_ampre(prop) or prop
-
+            attempt_key = (
+                f"ampre-overlay-tried:{prop.pk}:{prop.listing_key or prop.listing_id or ''}"
+            )
+            if cache.add(attempt_key, 1, timeout=OVERLAY_RETRY_SECONDS):
+                refreshed = refresh_listing_from_ampre(prop) or prop
+            else:
+                refreshed = prop
+        return maybe_backfill_rooms_from_ampre(refreshed)
+    return maybe_backfill_rooms_from_ampre(prop)
 
 # Explicit alias for callers / management commands.
 overlay_listing_from_ampre = refresh_listing_from_ampre
@@ -783,4 +817,10 @@ def import_listings_from_ampre(keys, *, with_media: bool = True) -> list[Propert
                 refresh_property_media_from_ampre(prop)
             except Exception:  # photos are optional; the row is what matters
                 logger.exception("AMPRE media import failed for %s", key)
+        try:
+            from mls.services.ampre_rooms import refresh_property_rooms_from_ampre
+
+            refresh_property_rooms_from_ampre(prop, only_if_empty=True)
+        except Exception:
+            logger.exception("AMPRE rooms import failed for %s", key)
     return created

@@ -211,3 +211,61 @@ def fetch_media_page(
             break
 
     return all_rows
+
+
+def fetch_rooms_page(
+    filter_expression: str | None = None,
+    select_fields: Iterable[str] | None = None,
+    orderby: str | None = None,
+    top: int = 100,
+    max_rows: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch AMPRE ``PropertyRooms`` rows for a listing.
+
+    Same pagination / encoding rules as :func:`fetch_media_page`. Used to
+    backfill the Rooms table when DDF omitted nested ``Rooms`` but TRREB
+    still has dimensions on PropertyRooms.
+    """
+    requested_top = min(int(top or 100), 1000)
+    row_budget = max(int(max_rows), 1) if max_rows else requested_top
+    params: dict[str, Any] = {"$top": requested_top}
+    if filter_expression:
+        params["$filter"] = filter_expression
+    if select_fields:
+        params["$select"] = ",".join(select_fields)
+    if orderby:
+        params["$orderby"] = orderby
+
+    query = "&".join(
+        quote(str(key), safe=_SAFE_KEY_CHARS)
+        + "="
+        + quote(str(value), safe=_SAFE_VALUE_CHARS)
+        for key, value in params.items()
+    )
+    # Amplify maps Property.Rooms → PropertyRooms entity set.
+    url = f"{_base_url()}/PropertyRooms?{query}"
+    all_rows: list[dict[str, Any]] = []
+    pages = 0
+
+    while url and pages < MAX_PAGES_SAFETY:
+        try:
+            response = requests.get(
+                url,
+                headers=_headers(),
+                timeout=DEFAULT_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("AMPRE PropertyRooms fetch failed: %s", exc)
+            raise AmpreClientError(str(exc)) from exc
+
+        all_rows.extend(data.get("value") or [])
+        url = data.get("@odata.nextLink")
+        pages += 1
+
+        if len(all_rows) >= row_budget:
+            del all_rows[row_budget:]
+            break
+
+    return all_rows
