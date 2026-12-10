@@ -146,6 +146,9 @@ SELECT_FIELDS_EXTENDED = [
     "WashroomsType5",
     "WashroomsType5Pcs",
     "WashroomsType5Level",
+    # Board attribution for the property-detail "Data source" row.
+    "OriginatingSystemName",
+    "ListAOR",
 ]
 
 # Local gaps that mean detail is still on a thin DDF snapshot.
@@ -156,6 +159,7 @@ OVERLAY_GAP_FIELDS = (
     "original_list_price",
     "direction_faces",
     "cross_street",
+    "origin_system_name",
 )
 
 # Back-compat alias used by tests / callers.
@@ -531,6 +535,10 @@ def map_ampre_row(row: dict) -> dict:
         "foundation_details": _str_or_join(row.get("FoundationDetails")),
         "list_office_name": _str_or_join(row.get("ListOfficeName"), 2000),
         "list_office_key": _str_or_join(row.get("ListOfficeKey")),
+        # AMPRE is TRREB/PropTx — always fill Data source when the feed omits it.
+        "origin_system_name": _str_or_join(row.get("OriginatingSystemName"), 2000)
+        or "Toronto Regional Real Estate Board",
+        "list_aor": _str_or_join(row.get("ListAOR"), 2000),
         "cooling": _str_or_join(row.get("Cooling")),
         "basement": _str_or_join(row.get("Basement")),
         "water_source": _str_or_join(row.get("WaterSource"))

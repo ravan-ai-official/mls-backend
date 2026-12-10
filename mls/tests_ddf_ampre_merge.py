@@ -47,6 +47,8 @@ AMPRE_ROW = {
     "PossessionDetails": "TBA",
     "Water": "Municipal",
     "ListOfficeName": "RE/MAX REALTY SPECIALISTS INC.",
+    "OriginatingSystemName": "Toronto Regional Real Estate Board",
+    "ListAOR": "Toronto",
     "TaxYear": 2025,
     "StreetNumber": "222",
     "StreetName": "Albright",
@@ -109,6 +111,8 @@ class AmpreMappingTests(SimpleTestCase):
         self.assertEqual(mapped["possession"], "Flexible · TBA")
         self.assertEqual(mapped["water_source"], "Municipal")
         self.assertEqual(mapped["tax_year"], 2025)
+        self.assertEqual(mapped["origin_system_name"], "Toronto Regional Real Estate Board")
+        self.assertEqual(mapped["list_aor"], "Toronto")
         self.assertEqual(
             mapped["washrooms_json"],
             [
@@ -118,6 +122,13 @@ class AmpreMappingTests(SimpleTestCase):
                 {"count": 1, "pieces": 3, "level": "Basement"},
             ],
         )
+
+    def test_ampre_defaults_data_source_when_board_fields_omitted(self):
+        mapped = map_ampre_row(
+            {k: v for k, v in AMPRE_ROW.items() if k not in ("OriginatingSystemName", "ListAOR")}
+        )
+        self.assertEqual(mapped["origin_system_name"], "Toronto Regional Real Estate Board")
+        self.assertIsNone(mapped["list_aor"])
 
     def test_living_area_range_variants(self):
         self.assertEqual(parse_living_area_range("700-1100"), (Decimal("700"), Decimal("1100")))
