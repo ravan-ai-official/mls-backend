@@ -90,10 +90,13 @@ class FilterQTests(SimpleTestCase):
 
 
 class SearchQuerysetTests(SimpleTestCase):
-    def test_all_transactions_has_no_sale_or_rent_filter(self):
-        """"All" (for sale and for rent) leaves the transaction unfiltered."""
+    def test_all_transactions_is_sale_or_rent(self):
+        """"All" is the For sale, For rent and Sold tabs together: sales and
+        rentals only, without closed rentals, so its count is their sum."""
         where = sql("transaction_type=all&status_group=active&search=123 Main")
-        self.assertNotIn("txn_type", where)
+        self.assertIn("txn_type\" = sale", where)
+        self.assertIn("txn_type\" = rent", where)
+        self.assertIn("UPPER(leased)", where)  # closed rentals are excluded
         self.assertIn("txn_type", sql("transaction_type=sale&status_group=active"))
 
     def test_rent_uses_classified_column(self):

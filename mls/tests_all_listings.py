@@ -17,7 +17,7 @@ from mls.services.all_listings import (
     non_mls_allowed,
     split_position,
 )
-from mls.services.listing_search import search_queryset
+from mls.services.listing_search import as_params, search_queryset, tab_params
 
 FILTER_URL = "/api/mls/properties/filter/"
 
@@ -70,9 +70,12 @@ class MixingTests(SimpleTestCase):
     def test_all_without_status_means_active_in_search_queryset(self):
         query = str(search_queryset(QueryDict("transaction_type=all"), allow_delisted=False)[0].query)
         where = query.split(" WHERE ", 1)[1]
+        # Live listings only; "closed" appears only in the closed-rental exclusion.
+        status_filter = where.rsplit(" AND (UPPER(", 1)[1]
         self.assertIn("UPPER(active)", where)
-        self.assertNotIn("UPPER(closed)", where)
-        self.assertNotIn("txn_type", where)
+        self.assertNotIn("closed", status_filter)
+        # Sales and rentals only, like the tabs.
+        self.assertIn("txn_type", where)
 
 
 class AllListingsEndpointTests(TestCase):
@@ -95,6 +98,16 @@ class AllListingsEndpointTests(TestCase):
         Property.objects.create(
             listing_key="X1", standard_status="Expired", txn_type="sale", list_price=Decimal("700000"),
             unparsed_address="4 King St", city="Toronto", modification_timestamp=now - timedelta(minutes=3),
+        )
+        # A closed rental: in none of the For sale, For rent or Sold tabs.
+        Property.objects.create(
+            listing_key="L1", standard_status="Leased", txn_type="rent", lease_amount=Decimal("2400"),
+            unparsed_address="7 King St", city="Toronto", modification_timestamp=now - timedelta(minutes=4),
+        )
+        # Neither a sale nor a rental (e.g. a bad feed row): in no tab either.
+        Property.objects.create(
+            listing_key="U1", standard_status="Active", txn_type="other", list_price=Decimal("1"),
+            unparsed_address="8 King St", city="Toronto", modification_timestamp=now - timedelta(minutes=5),
         )
         content = Content.objects.create(
             wp_id=990001, content_type=Content.PROPERTY, title="King Tower", slug="king-tower",
@@ -156,7 +169,21 @@ class AllListingsEndpointTests(TestCase):
         body, keys = self._keys(client)
         self.assertIn("C1", keys)
         self.assertNotIn("X1", keys)  # de-listed never joins "All"
+        self.assertNotIn("L1", keys)  # closed rentals aren't in the Sold tab
+        self.assertNotIn("U1", keys)
         self.assertEqual(body["inventory_counts"]["mls"], 3)
+
+    def test_all_count_is_the_tabs_added_up(self):
+        client = APIClient()
+        client.force_authenticate(self.viewer)
+        body, _ = self._keys(client)
+        p = as_params(QueryDict("transaction_type=all"))
+        tabs = sum(
+            search_queryset(tab_params(p, txn), allow_delisted=True)[0].count()
+            for txn in ("sale", "rent", "sold")
+        )
+        self.assertEqual(tabs, 3)
+        self.assertEqual(body["count"], tabs + 2)  # + one pre-con, one assignment
 
     def test_search_term_matches_across_inventories(self):
         _, keys = self._keys(query="transaction_type=all&search=King%20Tower&limit=20&offset=0")

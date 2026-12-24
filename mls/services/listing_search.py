@@ -42,6 +42,7 @@ from mls.services.query_helpers import (
     _split_csv,
     _wants_livestream_only,
     _wants_open_house_only,
+    STATUS_GROUPS,
     bbox_q,
     is_delisted_status,
     price_field_for,
@@ -235,6 +236,15 @@ def transaction_q(txn: str) -> Q | None:
     return None
 
 
+def closed_rental_q() -> Q:
+    """A rental that has been leased or rented: in none of the For sale, For
+    rent or Sold tabs (Sold is closed sales)."""
+    closed = Q()
+    for word in STATUS_GROUPS["sold"]:
+        closed |= Q(standard_status__iexact=word)
+    return transaction_q("rent") & closed
+
+
 def units_q(values) -> Q | None:
     """Multiplex unit counts ("2", "3", "4", "5+"), from the count or the building name."""
     q = Q()
@@ -412,6 +422,10 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
     txn_q = transaction_q(txn)
     if txn_q is not None:
         qs = qs.filter(txn_q)
+    elif txn == "all":
+        # "All" is the For sale, For rent and Sold tabs together, so its count
+        # is their sum: sales and rentals only, and no closed rentals.
+        qs = qs.filter(transaction_q("sale") | transaction_q("rent")).exclude(closed_rental_q())
     if p.get("has_lease") in ("true", "1", "True"):
         qs = qs.filter(transaction_q("rent"))
 
@@ -552,7 +566,9 @@ TAB_STATUS = {"sale": "active", "rent": "active", "sold": "sold"}
 def _cache_key(params: Params, allow_delisted: bool, can_view_sold: bool) -> str:
     items = [(k, sorted(str(v) for v in params.getlist(k))) for k in params.keys()]
     raw = json.dumps([items, allow_delisted, can_view_sold], sort_keys=True)
-    return "listing-facets:v3:" + hashlib.md5(raw.encode()).hexdigest()
+    # "All" totals changed meaning (now the tabs' sum); a new key skips the old ones.
+    version = "v4" if (params.get("transaction_type") or "").strip().lower() == "all" else "v3"
+    return f"listing-facets:{version}:" + hashlib.md5(raw.encode()).hexdigest()
 
 
 def tab_params(params: Params, txn: str) -> Params:
@@ -610,7 +626,9 @@ def _count_items(params) -> list:
 
 def count_cache_key(params, allow_delisted: bool) -> str:
     raw = json.dumps([_count_items(params), bool(allow_delisted)], sort_keys=True)
-    return "search-count:v1:" + hashlib.md5(raw.encode()).hexdigest()
+    # "All" counts changed meaning (now the tabs' sum); a new key skips the old ones.
+    version = "v2" if (as_params(params).get("transaction_type") or "").strip().lower() == "all" else "v1"
+    return f"search-count:{version}:" + hashlib.md5(raw.encode()).hexdigest()
 
 
 # Searches people actually run (keyword pages, popular cities, filters), so
