@@ -9,6 +9,7 @@ from django.db.models.functions import Trim
 from django.db.models.manager import BaseManager
 from django.utils import timezone
 from zoneinfo import ZoneInfo
+from accounts.phone import canada_us_phone_error
 from mls.models import (
     Property,
     CommunityListing,
@@ -662,10 +663,13 @@ class PropertyInquirySerializer(serializers.ModelSerializer):
         return attrs
 
     def validate_phone(self, value):
-        """Normalize phone input without rejecting legacy formats."""
+        """Canadian and US numbers only; normalize the formatting."""
         raw = (value or "").strip()
         if not raw:
             return ""
+        error = canada_us_phone_error(raw)
+        if error:
+            raise serializers.ValidationError(error)
         keep_plus = raw.startswith("+")
         digits = re.sub(r"\D", "", raw)
         if not digits:
@@ -794,6 +798,17 @@ class ListingSubmissionSerializer(serializers.ModelSerializer):
             "id", "status", "review_note", "submitted_at", "reviewed_at", "created_at",
             "updated_at", "media", "withdrawal_requested_at",
         ]
+
+    def validate_contact_phone(self, value):
+        # Canadian and US numbers only. A stored number left as it is still saves.
+        phone = (value or "").strip()
+        instance = getattr(self, "instance", None)
+        if instance is not None and phone == (instance.contact_phone or "").strip():
+            return value
+        error = canada_us_phone_error(phone)
+        if error:
+            raise serializers.ValidationError(error)
+        return value
 
     def validate_incentives(self, value):
         return clean_text_list(value, "incentives")

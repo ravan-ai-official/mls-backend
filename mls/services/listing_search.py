@@ -528,6 +528,10 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
     common = p.without(_OWN_PARAMS | {"transaction_type", "has_lease"})
     if txn == "sold" and not p.get("status_group"):
         common = common.with_values(status_group="sold")
+    elif txn == "all" and not any(p.get(k) for k in ("status", "standard_status", "status_group")):
+        # "All" with no status means live listings. Only the list view adds
+        # sold, and only for signed-in viewers (services/all_listings.py).
+        common = common.with_values(status_group="active")
     try:
         qs = _apply_common_filters(qs, common, allow_delisted=allow_delisted)
     except (TypeError, ValueError) as exc:

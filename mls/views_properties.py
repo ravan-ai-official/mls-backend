@@ -203,6 +203,31 @@ class PropertyFilterView(APIView):
             )
             return Response(payload)
 
+        # "All": for sale, for rent, sold (signed-in viewers), preconstruction
+        # and assignments in one list. A drawn map area, the relaxed fallback
+        # and relevance ranking stay on the MLS-only path below.
+        txn = str(request.GET.get("transaction_type") or "").strip().lower()
+        if (
+            txn == "all"
+            and not request.GET.get("polygon")
+            and not _is_truthy(request.GET.get("allow_fallback") or "")
+            and request.GET.get("orderby") != "relevance"
+        ):
+            from mls.services.all_listings import build_all_filter_payload
+
+            try:
+                payload = build_all_filter_payload(
+                    request=request,
+                    limit=limit,
+                    offset=offset,
+                    allow_delisted=allow_delisted,
+                    card_row=card_row,
+                )
+            except SearchParamError as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            self._record_search(request, payload["count"])
+            return Response(payload)
+
         filter_cache_key = _build_property_filter_cache_key(request)
         cached_payload = cache.get(filter_cache_key)
         if cached_payload is not None:
@@ -356,6 +381,11 @@ class PropertyFilterView(APIView):
             payload["sold_login_required"] = True
             payload["access"] = "login_required"
         cache.set(filter_cache_key, payload, MAP_VIEW_CACHE_TTL_SECONDS)
+        self._record_search(request, total)
+        return Response(payload)
+
+    @staticmethod
+    def _record_search(request, total):
         query = (request.GET.get("search") or "").strip()
         city = (request.GET.get("city") or "").strip()
         # Internal replays (saved-search alerts) are not user searches.
@@ -368,4 +398,3 @@ class PropertyFilterView(APIView):
                 filters_json={k: v for k, v in request.GET.items() if k != "session_key"},
                 result_count=total,
             )
-        return Response(payload)
