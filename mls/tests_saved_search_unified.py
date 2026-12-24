@@ -101,6 +101,20 @@ class SavedSearchUnifiedAPITests(TestCase):
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual(response.json()["inventory_kind"], "assignment")
 
+    def test_create_all_transactions_saved_search(self):
+        response = self.client.post(
+            SAVED_URL,
+            {
+                "name": "Everything in Toronto",
+                "filters_json": {"transaction_type": "all", "city": "Toronto"},
+                "alert_cadence": SavedSearch.ALERT_OFF,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["filters_json"]["transaction_type"], "all")
+        self.assertEqual(response.json()["inventory_kind"], "mls")
+
     def test_rejects_unknown_transaction_type(self):
         response = self.client.post(
             SAVED_URL,

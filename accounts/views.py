@@ -29,6 +29,7 @@ except ImportError:
     _twilio_available = False
 
 from .models import EmailChangeRequest, EmailVerificationToken, PasswordResetToken
+from .phone import normalize_phone, otp_phone_error
 from .serializers import (
     RegisterSerializer,
     LoginSerializer,
@@ -696,9 +697,13 @@ class SendOtpView(APIView):
     throttle_scope = 'otp_send'
 
     def post(self, request):
-        phone = (request.data.get('phone') or '').strip()
+        phone = normalize_phone(request.data.get('phone') or '')
         if not phone:
             return Response({'detail': 'Phone number is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        # Codes go to Canadian and US numbers only (accounts/phone.py).
+        phone_error = otp_phone_error(phone)
+        if phone_error:
+            return Response({'detail': phone_error}, status=status.HTTP_400_BAD_REQUEST)
 
         client, service_sid, config_error = _get_twilio_client()
         if not client:
@@ -721,10 +726,13 @@ class VerifyOtpView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        phone = (request.data.get('phone') or '').strip()
+        phone = normalize_phone(request.data.get('phone') or '')
         code = (request.data.get('code') or '').strip()
         if not phone or not code:
             return Response({'detail': 'Phone and code are required.'}, status=status.HTTP_400_BAD_REQUEST)
+        phone_error = otp_phone_error(phone)
+        if phone_error:
+            return Response({'detail': phone_error}, status=status.HTTP_400_BAD_REQUEST)
 
         client, service_sid, config_error = _get_twilio_client()
         if not client:

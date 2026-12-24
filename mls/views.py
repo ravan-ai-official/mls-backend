@@ -2913,7 +2913,10 @@ class UploadPreConnListingsAPIView(APIView):
     POST /api/upload-pre-conn/
     Upload CSV or Excel file with column: listing_id
     Then GET /api/upload-pre-conn/ with filters to see updated listings
+
+    Staff only: it rewrites listings' category in bulk.
     """
+    permission_classes = [IsAdminUser]
     parser_classes = (MultiPartParser, FormParser)
 
     def post(self, request):
