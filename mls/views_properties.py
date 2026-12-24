@@ -174,9 +174,9 @@ class PropertyFilterView(APIView):
     )
     def get(self, request):
         from mls.services.sold_access import (
-            locked_sold_query_payload,
             request_is_sold_query,
             viewer_can_view_sold,
+            without_sold_price_filters,
         )
         from mls.services.unified_listings import (
             build_non_mls_filter_payload,
@@ -185,9 +185,11 @@ class PropertyFilterView(APIView):
         )
 
         allow_delisted = viewer_can_see_delisted(request.user)
-        # Strict: anonymous sold / closed inventory returns an empty locked stub.
+        # Signed-out viewers still get sold listings, as locked cards: the rows
+        # are redacted below (no prices, dates or history). Their price filters
+        # are dropped so a price range can't reveal what a home sold for.
         if request_is_sold_query(request.GET) and not viewer_can_view_sold(request.user):
-            return Response(locked_sold_query_payload())
+            request._request.GET = without_sold_price_filters(request.GET)
 
         limit = min(int(request.GET.get("limit", 6)), 100)
         offset = int(request.GET.get("offset", 0))

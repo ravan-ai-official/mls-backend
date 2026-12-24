@@ -544,7 +544,7 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
         common = common.with_values(status_group="sold")
     elif txn == "all" and not any(p.get(k) for k in ("status", "standard_status", "status_group")):
         # "All" with no status means live listings. Only the list view adds
-        # sold, and only for signed-in viewers (services/all_listings.py).
+        # sold (services/all_listings.py; locked cards for signed-out viewers).
         common = common.with_values(status_group="active")
     try:
         qs = _apply_common_filters(qs, common, allow_delisted=allow_delisted)
@@ -784,13 +784,12 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     selected = selected_home_types(p)
     txn = (p.get("transaction_type") or "sale").strip().lower()
 
-    if txn == "sold" and not can_view_sold:
-        tabs = _run_jobs({
-            "sale": lambda: _count(tab_params(p, "sale"), allow_delisted),
-            "rent": lambda: _count(tab_params(p, "rent"), allow_delisted),
-        })
-        tabs["sold"] = None
-        return {"tabs": tabs, "total": 0, "home_type": [], "fields": {}, "visible_fields": [], "empty_hint": None}
+    # Signed-out viewers see sold listings as locked cards, so they get the
+    # counts too, but no sold price range and no price filtering (either would
+    # reveal sale prices); the filter view drops their price params the same way.
+    locked_sold = txn == "sold" and not can_view_sold
+    if locked_sold:
+        p = drop_groups(p, ["price"])
 
     total_qs, price_field = search_queryset(p, allow_delisted=allow_delisted)
     base_qs, _ = search_queryset(p, allow_delisted=allow_delisted, skip=["home_type"], ignore_scoped=True)
@@ -838,9 +837,8 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "beds_plus": lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra"),
         "baths": lambda: grouped(facet_qs("baths"), "bathrooms_total_integer"),
         "price": lambda: facet_qs("price").aggregate(min=Min(price_field), max=Max(price_field)),
+        "tab:sold": lambda: _count(tab_params(p, "sold"), allow_delisted),
     }
-    if can_view_sold:
-        jobs["tab:sold"] = lambda: _count(tab_params(p, "sold"), allow_delisted)
     for t in scoped_types:
         jobs[f"type:{t}"] = (lambda t=t: _count(p.with_values(home_type=t), allow_delisted))
     if "storeys" in visible:
@@ -849,7 +847,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         jobs[f"cond:{group}"] = (lambda group=group, options=options: _conditional_counts(facet_qs(group), options))
     done = _run_jobs(jobs)
 
-    tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done.get("tab:sold")}
+    tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done["tab:sold"]}
     total = done["total"]
     by_type = {row["home_type"]: row["n"] for row in done["by_type"]}
     home_types = [
@@ -864,8 +862,8 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     }
     price_range = done["price"]
     fields["price"] = {
-        "min": float(price_range["min"]) if price_range["min"] is not None else None,
-        "max": float(price_range["max"]) if price_range["max"] is not None else None,
+        "min": float(price_range["min"]) if price_range["min"] is not None and not locked_sold else None,
+        "max": float(price_range["max"]) if price_range["max"] is not None and not locked_sold else None,
     }
     if "storeys" in done:
         by_label = {row["storeys_label"]: row["n"] for row in done["storeys"]}

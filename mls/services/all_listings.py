@@ -27,6 +27,7 @@ from django.http import QueryDict
 
 from mls.services.listing_search import cached_count, search_queryset
 from mls.services.sold_access import (
+    has_sold_price_filter,
     is_vow_restricted_property,
     redact_sold_property_payload,
     viewer_can_view_sold,
@@ -107,10 +108,16 @@ def _inventory_applies(params, allowed_home_types) -> bool:
 
 
 def mls_params(params: QueryDict, user) -> QueryDict:
-    """The MLS side's params: active listings, plus sold for signed-in viewers."""
+    """The MLS side's params: active and sold listings.
+
+    Signed-out viewers get the sold ones as locked cards (redacted rows), but
+    not when they filter by price: a price range would reveal what a home
+    sold for, so then "All" is active listings only for them.
+    """
     out = params.copy()  # a mutable copy
     if not _explicit_status(params):
-        out["status_group"] = "active,sold" if viewer_can_view_sold(user) else "active"
+        locked_price_search = not viewer_can_view_sold(user) and has_sold_price_filter(params)
+        out["status_group"] = "active" if locked_price_search else "active,sold"
     return out
 
 

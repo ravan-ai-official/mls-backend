@@ -2330,14 +2330,17 @@ class RecentSalesAPIView(APIView):
     """GET /api/mls/market/recent-sales/?city=&days=30&page=1
     [&property_type=&beds_min=&baths_min=&garages_min=&garages_max=&lot_width_min=]
 
-    Signed-in users only. TRREB's VOW rules require a registered, signed-in
-    user before sold prices are shown (the same reason HouseSigma gates them),
-    so this is IsAuthenticated rather than AllowAny.
+    TRREB's VOW rules require a registered, signed-in user before sold prices
+    are shown. Signed-out viewers still get the list, as locked rows: address,
+    type, beds and baths, with prices, dates, days on market and the price
+    summary removed (services/sold_access.redact_recent_sales_payload).
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [AllowAny]
 
     def get(self, request):
+        from mls.services.sold_access import redact_recent_sales_payload, viewer_can_view_sold
+
         city = (request.query_params.get("city") or "").strip()[:60]
         if not city:
             return Response({"error": "Provide city."}, status=status.HTTP_400_BAD_REQUEST)
@@ -2379,22 +2382,23 @@ class RecentSalesAPIView(APIView):
             lot_width_min=lot_width_min,
         )
         start = (page - 1) * RECENT_SALES_PAGE_SIZE
-        return Response(
-            {
-                "city": city,
-                "days": days,
-                "count": len(rows),
-                "page": page,
-                "page_size": RECENT_SALES_PAGE_SIZE,
-                "truncated": len(rows) >= RECENT_SALES_MAX_ROWS,
-                "property_type": property_type or None,
-                "beds_min": beds_min,
-                "baths_min": baths_min,
-                "garages_min": garages_min,
-                "garages_max": garages_max,
-                "lot_width_min": lot_width_min,
-                "day_options": list(RECENT_SALES_DAY_OPTIONS),
-                "summary": recent_sales_summary(rows),
-                "results": rows[start:start + RECENT_SALES_PAGE_SIZE],
-            }
-        )
+        payload = {
+            "city": city,
+            "days": days,
+            "count": len(rows),
+            "page": page,
+            "page_size": RECENT_SALES_PAGE_SIZE,
+            "truncated": len(rows) >= RECENT_SALES_MAX_ROWS,
+            "property_type": property_type or None,
+            "beds_min": beds_min,
+            "baths_min": baths_min,
+            "garages_min": garages_min,
+            "garages_max": garages_max,
+            "lot_width_min": lot_width_min,
+            "day_options": list(RECENT_SALES_DAY_OPTIONS),
+            "summary": recent_sales_summary(rows),
+            "results": rows[start:start + RECENT_SALES_PAGE_SIZE],
+        }
+        if not viewer_can_view_sold(request.user):
+            payload = redact_recent_sales_payload(payload)
+        return Response(payload)

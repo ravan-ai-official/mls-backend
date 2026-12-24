@@ -145,12 +145,19 @@ class RecentSalesTests(SimpleTestCase):
     def test_rows_without_close_price_are_dropped(self):
         self.assertIsNone(views_market._recent_sale_row({**self.RAW, "ClosePrice": None}))
 
-    def test_anonymous_request_is_rejected(self):
+    def test_anonymous_request_gets_locked_rows(self):
         from rest_framework.test import APIRequestFactory
 
+        rows = [views_market._recent_sale_row({**self.RAW, "ListingKey": "W1"})]
         request = APIRequestFactory().get("/api/mls/market/recent-sales/", {"city": "Brampton"})
-        response = views_market.RecentSalesAPIView.as_view()(request)
-        self.assertIn(response.status_code, (401, 403))
+        with mock.patch.object(views_market, "get_recent_sales", return_value=rows):
+            response = views_market.RecentSalesAPIView.as_view()(request)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["sold_locked"])
+        self.assertIsNone(response.data["summary"])
+        [row] = response.data["results"]
+        self.assertIsNone(row["close_price"])
+        self.assertIsNone(row["close_date"])
 
     def test_paginates_cached_rows(self):
         from types import SimpleNamespace

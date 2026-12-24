@@ -142,6 +142,7 @@ class SoldAccessAPITests(TestCase):
         self.assertEqual(float(body["close_price"]), 975000.0)
 
     def test_anonymous_sold_filter_locks_results(self):
+        # Sold listings still come back, as locked cards with no prices.
         response = self.client.get(
             "/api/mls/properties/filter/",
             {"transaction_type": "sold", "limit": 10, "allow_fallback": "false"},
@@ -151,8 +152,11 @@ class SoldAccessAPITests(TestCase):
         self.assertTrue(body.get("sold_locked"))
         self.assertTrue(body.get("sold_login_required"))
         self.assertEqual(body.get("access"), "login_required")
-        self.assertEqual(body.get("count"), 0)
-        self.assertEqual(body.get("results"), [])
+        self.assertGreaterEqual(body.get("count"), 1)
+        for row in body.get("results"):
+            self.assertTrue(row.get("sold_locked"))
+            self.assertIsNone(row.get("close_price"))
+            self.assertIsNone(row.get("list_price"))
 
     def test_anonymous_snapshots_redact_prices(self):
         response = self.client.get("/api/mls/properties/sold-gate-1/snapshots/")
@@ -169,12 +173,21 @@ class SoldAccessAPITests(TestCase):
         self.assertTrue(body.get("sold_locked"))
         self.assertEqual(body.get("series"), [])
 
-    def test_anonymous_homepage_sold_below_locked(self):
+    @patch("homepage.views.feeds.sold_below_purchase")
+    def test_anonymous_homepage_sold_below_locked(self, mock_feed):
+        mock_feed.return_value = {"results": [{
+            "listing_key": "k", "address": "1 A St", "city": "Toronto", "close_price": 1.0,
+            "close_date": "2026-01-01", "previous_close_price": 2.0, "previous_close_date": "2024-01-01",
+            "loss_amount": 1.0, "image_url": "https://example.com/a.jpg",
+        }], "cities": []}
         response = self.client.get("/api/home/sold-below-purchase/")
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertTrue(body.get("sold_locked"))
-        self.assertEqual(body.get("results"), [])
+        [row] = body.get("results")
+        self.assertTrue(row["sold_locked"])
+        self.assertIsNone(row["close_price"])
+        self.assertIsNone(row["loss_amount"])
 
     @patch("homepage.views.feeds.sold_below_purchase")
     def test_authenticated_homepage_sold_below_view_all_limit(self, mock_feed):
@@ -189,12 +202,17 @@ class SoldAccessAPITests(TestCase):
         _, kwargs = mock_feed.call_args
         self.assertEqual(kwargs["limit"], 48)
 
-    def test_anonymous_recent_sales_requires_auth(self):
+    @patch("mls.views_market.get_recent_sales", return_value=[])
+    def test_anonymous_recent_sales_requires_auth(self, _recent):
+        # Signed-out viewers get the list as locked rows, never sale figures.
         response = self.client.get(
             "/api/mls/market/recent-sales/",
             {"city": "Toronto", "days": 30},
         )
-        self.assertIn(response.status_code, {401, 403})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body.get("sold_locked"))
+        self.assertIsNone(body.get("summary"))
 
     def test_anonymous_comparables_redact_sold_bucket(self):
         active = Property.objects.create(

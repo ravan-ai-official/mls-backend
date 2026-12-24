@@ -4,6 +4,10 @@ Anonymous users must not receive sold prices, historical sale data, delisted
 inventory, or personalization-adjacent sold feeds. List/detail endpoints may
 still return a locked stub (``sold_locked`` / ``access=login_required``) so the
 frontend can show a sign-in wall instead of a hard blank error.
+
+Sold listings themselves are never hidden: anonymous viewers get the same rows
+as locked cards (photo, address, beds and baths), with every price, date,
+history and description removed. The frontend draws a lock over them.
 """
 
 from __future__ import annotations
@@ -174,6 +178,94 @@ def redact_sold_history_payload(payload: dict) -> dict:
     out["snapshots"] = snapshots
     out["history"] = history
     out["sold_locked"] = True
+    out["access"] = "login_required"
+    return out
+
+
+# Price filters a signed-out viewer may not use on sold inventory: narrowing
+# the range would reveal what a home sold for.
+SOLD_PRICE_PARAMS = ("price_min", "price_max")
+
+
+def has_sold_price_filter(params: Mapping[str, Any] | None) -> bool:
+    return bool(params) and any(params.get(key) not in (None, "") for key in SOLD_PRICE_PARAMS)
+
+
+def without_sold_price_filters(params):
+    """A copy of a QueryDict without the price filters (the same one when it has none)."""
+    if not has_sold_price_filter(params):
+        return params
+    out = params.copy()
+    for key in SOLD_PRICE_PARAMS:
+        out.pop(key, None)
+    return out
+
+
+# Sold-below / profitable rail rows: every figure that comes from a sale.
+_REPEAT_SALE_REDACT_KEYS = (
+    "close_price",
+    "close_date",
+    "previous_close_price",
+    "previous_close_date",
+    "loss_amount",
+    "gain_amount",
+)
+
+
+def redact_repeat_sale_feed(payload: Mapping[str, Any] | None) -> dict:
+    """Sold-below / profitable rails for anonymous viewers: the same cards
+    (photo, address, beds, baths) with every price, date and gain or loss
+    removed. Copies rows, so a cached feed is never changed."""
+    out = dict(payload or {})
+    rows = []
+    for row in out.get("results") or []:
+        if not isinstance(row, Mapping):
+            continue
+        item = dict(row)
+        for key in _REPEAT_SALE_REDACT_KEYS:
+            if key in item:
+                item[key] = None
+        item["sold_locked"] = True
+        item["access"] = "login_required"
+        rows.append(item)
+    out["results"] = rows
+    out["sold_locked"] = True
+    out["sold_login_required"] = True
+    out["access"] = "login_required"
+    return out
+
+
+# Recently-sold rows: the sale figures, and the summary tiles built from them.
+_RECENT_SALE_REDACT_KEYS = (
+    "close_price",
+    "list_price",
+    "original_list_price",
+    "close_date",
+    "days_on_market",
+    "over_under_asking_pct",
+    "sold_over_asking",
+)
+
+
+def redact_recent_sales_payload(payload: Mapping[str, Any] | None) -> dict:
+    """Recently-sold page for anonymous viewers: the rows stay (address, type,
+    beds, baths) with prices, dates and days on market removed; the price
+    summary is dropped."""
+    out = dict(payload or {})
+    rows = []
+    for row in out.get("results") or []:
+        if not isinstance(row, Mapping):
+            continue
+        item = dict(row)
+        for key in _RECENT_SALE_REDACT_KEYS:
+            if key in item:
+                item[key] = None
+        item["sold_locked"] = True
+        rows.append(item)
+    out["results"] = rows
+    out["summary"] = None
+    out["sold_locked"] = True
+    out["sold_login_required"] = True
     out["access"] = "login_required"
     return out
 

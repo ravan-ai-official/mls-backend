@@ -150,11 +150,11 @@ class SoldBelowPurchaseView(PublicAuthenticatedOptionalView):
     """Homepage rail (limit=3) and sold-below view-all page (higher limit)."""
 
     def get(self, request):
-        from mls.services.sold_access import locked_sold_feed_stub, viewer_can_view_sold
+        from mls.services.sold_access import redact_repeat_sale_feed, viewer_can_view_sold
         from mls.services.visitor_place import cities_for_request
 
-        if not viewer_can_view_sold(request.user):
-            return Response(locked_sold_feed_stub(feed="sold_below_purchase"))
+        # Signed-out viewers get the same cards, locked: no prices or dates.
+        can_view_sold = viewer_can_view_sold(request.user)
 
         # Homepage uses 3; view-all page can request more.
         limit = _int_param(request, "limit", 3, 1, 48)
@@ -163,35 +163,33 @@ class SoldBelowPurchaseView(PublicAuthenticatedOptionalView):
         if raw_cities:
             cities = [c.strip() for c in raw_cities.split(",") if c.strip()]
         city = (request.query_params.get("city") or "").strip() or None
-        return Response(
-            feeds.sold_below_purchase(
-                limit=limit,
-                city=city,
-                cities=cities or None,
-            )
+        payload = feeds.sold_below_purchase(
+            limit=limit,
+            city=city,
+            cities=cities or None,
         )
+        return Response(payload if can_view_sold else redact_repeat_sale_feed(payload))
 
 
 class ProfitableInvestmentsView(PublicAuthenticatedOptionalView):
     """Homepage rail (limit=3) and /profitable-investments view-all (higher limit)."""
 
     def get(self, request):
-        from mls.services.sold_access import locked_sold_feed_stub, viewer_can_view_sold
+        from mls.services.sold_access import redact_repeat_sale_feed, viewer_can_view_sold
         from mls.services.visitor_place import cities_for_request
 
-        if not viewer_can_view_sold(request.user):
-            return Response(locked_sold_feed_stub(feed="profitable_investments"))
+        # Signed-out viewers get the same cards, locked: no prices or dates.
+        can_view_sold = viewer_can_view_sold(request.user)
 
         limit = _int_param(request, "limit", 3, 1, 48)
         cities = cities_for_request(request)
         city = (request.query_params.get("city") or "").strip() or None
-        return Response(
-            feeds.profitable_investments(
-                limit=limit,
-                city=city,
-                cities=cities or None,
-            )
+        payload = feeds.profitable_investments(
+            limit=limit,
+            city=city,
+            cities=cities or None,
         )
+        return Response(payload if can_view_sold else redact_repeat_sale_feed(payload))
 
 
 class MarketSnapshotView(PublicAuthenticatedOptionalView):

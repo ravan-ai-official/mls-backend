@@ -154,13 +154,16 @@ class AllListingsEndpointTests(TestCase):
         body = response.json()
         return body, [row["listing_key"] for row in body["results"]]
 
-    def test_anonymous_gets_active_precon_and_assignments_but_no_sold(self):
+    def test_anonymous_gets_sold_as_locked_cards(self):
         body, keys = self._keys()
-        self.assertEqual(set(keys), {"S1", "R1", f"precon-{PreComProperty.objects.get().id}",
+        self.assertEqual(set(keys), {"S1", "R1", "C1", f"precon-{PreComProperty.objects.get().id}",
                                      f"assignment-{ListingSubmission.objects.get().id}"})
-        self.assertEqual(body["count"], 4)
-        self.assertEqual(body["inventory_counts"], {"mls": 2, "precon": 1, "assignment": 1})
-        self.assertNotIn("C1", keys)
+        self.assertEqual(body["count"], 5)
+        self.assertEqual(body["inventory_counts"], {"mls": 3, "precon": 1, "assignment": 1})
+        self.assertTrue(body["sold_locked"])
+        sold = next(row for row in body["results"] if row["listing_key"] == "C1")
+        self.assertTrue(sold["sold_locked"])
+        self.assertIsNone(sold["close_price"])
         self.assertNotIn("X1", keys)
 
     def test_signed_in_viewer_also_gets_sold(self):
@@ -205,7 +208,7 @@ class AllListingsEndpointTests(TestCase):
     def test_paging_has_no_repeats_or_gaps(self):
         _, everything = self._keys()
         paged = []
-        for offset in range(0, 4, 2):
+        for offset in range(0, len(everything), 2):
             body, keys = self._keys(query=f"transaction_type=all&limit=2&offset={offset}")
             paged.extend(keys)
         self.assertEqual(paged, everything)
