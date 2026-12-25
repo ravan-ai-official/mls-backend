@@ -61,6 +61,9 @@ _SHARED_FILTER_KEYS = frozenset({
 _STATUS_KEYS = ("status", "standard_status", "status_group")
 
 
+INCLUDE_NON_MLS_IN_ALL = False
+
+
 def non_mls_slots(n: int) -> int:
     """How many of the first ``n`` positions are non-MLS slots in the pattern."""
     return n // PERIOD + (1 if n % PERIOD > SLOT else 0)
@@ -128,7 +131,9 @@ def build_all_filter_payload(*, request, limit: int, offset: int, allow_delisted
     qs, price_field = search_queryset(mls_query, allow_delisted=allow_delisted)
     mls_total = cached_count(mls_query, allow_delisted=allow_delisted, qs=qs)
 
-    include_non_mls = non_mls_allowed(params)
+    # Pre-construction and assignments have their own pages now: All is MLS
+    # only (for sale, for rent and sold).
+    include_non_mls = INCLUDE_NON_MLS_IN_ALL and non_mls_allowed(params)
     precon_qs = assignment_qs = None
     precon_total = assignment_total = 0
     if include_non_mls and _inventory_applies(params, PRECON_HOME_TYPES):

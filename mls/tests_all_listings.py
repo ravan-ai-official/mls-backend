@@ -1,6 +1,7 @@
 """transaction_type=all: for sale, for rent, sold, precon and assignments in one list."""
 
 from datetime import date, timedelta
+from unittest import mock
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
@@ -78,6 +79,25 @@ class MixingTests(SimpleTestCase):
         self.assertIn("txn_type", where)
 
 
+class AllIsMlsOnlyTests(TestCase):
+    def test_all_leaves_out_precon_and_assignments(self):
+        content = Content.objects.create(
+            wp_id=990002, content_type=Content.PROPERTY, title="Queen Tower", slug="queen-tower",
+            status=Content.PUBLISH, published_at=timezone.now(),
+        )
+        PreComProperty.objects.update_or_create(
+            content=content,
+            defaults={"price": Decimal("650000"), "address": "1 Queen St, Toronto",
+                      "sales_stage": PreComProperty.SALES_STAGE_NOW_SELLING},
+        )
+        body = APIClient().get("/api/mls/properties/filter/?transaction_type=all&limit=20&offset=0").json()
+        self.assertFalse(any(str(r.get("listing_key", "")).startswith(("precon-", "assignment-")) for r in body["results"]))
+        self.assertEqual(body["inventory_counts"]["precon"], 0)
+        self.assertEqual(body["inventory_counts"]["assignment"], 0)
+
+
+# The mixing machinery, kept for if All ever includes them again.
+@mock.patch("mls.services.all_listings.INCLUDE_NON_MLS_IN_ALL", True)
 class AllListingsEndpointTests(TestCase):
     def setUp(self):
         cache.clear()
