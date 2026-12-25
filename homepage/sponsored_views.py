@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 from homepage.models import SponsoredListingsConfig
 from homepage.services import sponsored
 from mls.serializers import PropertySerializer
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission
 
 PUBLIC_MAX_PAGE_SIZE = 48
 CACHE_SECONDS = 300
@@ -80,9 +80,10 @@ class PublicSponsoredListingsView(APIView):
 
 
 class StudioSponsoredSettingsView(APIView):
-    """GET settings + preview. PUT replaces the settings (every field optional)."""
+    """GET settings + preview (promotions.view). PUT replaces the settings (promotions.edit)."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "promotions"
 
     def _response(self, request, config):
         rows, total, pinned_count = sponsored.sponsored_page(config, offset=0, limit=PREVIEW_SIZE)
@@ -140,9 +141,10 @@ class StudioSponsoredSettingsView(APIView):
 
 
 class StudioSponsoredBrokeragesView(APIView):
-    """GET ?q= — brokerage names with active listing counts."""
+    """GET ?q= — brokerage names with active listing counts (promotions.view)."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "promotions"
 
     def get(self, request):
         query = (request.query_params.get("q") or "").strip()[:80]
@@ -150,9 +152,10 @@ class StudioSponsoredBrokeragesView(APIView):
 
 
 class StudioSponsoredAgentsView(APIView):
-    """GET ?q=<name or agent id>&brokerage=<name> — agents with active listings."""
+    """GET ?q=<name or agent id>&brokerage=<name> — agents with active listings (promotions.view)."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "promotions"
 
     def get(self, request):
         query = (request.query_params.get("q") or "").strip()[:80]

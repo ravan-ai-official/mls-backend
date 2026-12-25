@@ -10,6 +10,8 @@ from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from access.testing import grant_role
+
 from mls.models import (
     Property,
     PropertyInquiry,
@@ -610,6 +612,13 @@ class MapAggregationAndFilterTests(TestCase):
 
 
 class EstatePropertyAPITests(TestCase):
+    def _sign_in(self, user):
+        # The API reads bearer tokens only; force_login's session is ignored.
+        self.client.defaults["HTTP_AUTHORIZATION"] = f"Bearer {RefreshToken.for_user(user).access_token}"
+
+    def _sign_out(self):
+        self.client.defaults.pop("HTTP_AUTHORIZATION", None)
+
     @override_settings(DEBUG=False)
     def test_estate_property_schema_returns_table_metadata(self):
         response = self.client.get("/api/mls/estate-properties/schema/")
@@ -664,8 +673,11 @@ class EstatePropertyAPITests(TestCase):
             email="estate-admin@example.com",
             password="safe-password-123",
             is_staff=True,
+            is_active=True,
         )
-        self.client.force_login(staff_user)
+        # Estate writes are Studio work in the submissions module.
+        staff_user = grant_role(staff_user, "manager")
+        self._sign_in(staff_user)
 
         created = self.client.post(
             "/api/mls/estate-properties/",
@@ -727,8 +739,11 @@ class EstatePropertyAPITests(TestCase):
             email="estate-admin-sections@example.com",
             password="safe-password-123",
             is_staff=True,
+            is_active=True,
         )
-        self.client.force_login(staff_user)
+        # Estate writes are Studio work in the submissions module.
+        staff_user = grant_role(staff_user, "manager")
+        self._sign_in(staff_user)
 
         create_payload = {
             "listing_key": "estate-sections-1",
@@ -778,8 +793,11 @@ class EstatePropertyAPITests(TestCase):
             email="estate-admin-gallery@example.com",
             password="safe-password-123",
             is_staff=True,
+            is_active=True,
         )
-        self.client.force_login(staff_user)
+        # Estate writes are Studio work in the submissions module.
+        staff_user = grant_role(staff_user, "manager")
+        self._sign_in(staff_user)
 
         image_urls = [
             "https://res.cloudinary.com/demo/image/upload/sample-1.jpg",
@@ -813,8 +831,11 @@ class EstatePropertyAPITests(TestCase):
             email="estate-admin-detail-blocks@example.com",
             password="safe-password-123",
             is_staff=True,
+            is_active=True,
         )
-        self.client.force_login(staff_user)
+        # Estate writes are Studio work in the submissions module.
+        staff_user = grant_role(staff_user, "manager")
+        self._sign_in(staff_user)
 
         custom_blocks = [
             {
@@ -909,8 +930,11 @@ class EstatePropertyAPITests(TestCase):
             email="estate-admin-buttons@example.com",
             password="safe-password-123",
             is_staff=True,
+            is_active=True,
         )
-        self.client.force_login(staff_user)
+        # Estate writes are Studio work in the submissions module.
+        staff_user = grant_role(staff_user, "manager")
+        self._sign_in(staff_user)
         created = self.client.post(
             "/api/mls/estate-properties/",
             data=json.dumps(
@@ -940,7 +964,7 @@ class EstatePropertyAPITests(TestCase):
         )
         self.assertEqual(created.status_code, 200)
         estate_id = created.json()["id"]
-        self.client.logout()
+        self._sign_out()
 
         anonymous = self.client.post(
             "/api/mls/estate-properties/buttons/click/",
@@ -958,8 +982,9 @@ class EstatePropertyAPITests(TestCase):
         user = get_user_model().objects.create_user(
             email="estate-button-user@example.com",
             password="safe-password-123",
+            is_active=True,
         )
-        self.client.force_login(user)
+        self._sign_in(user)
         phone_required = self.client.post(
             "/api/mls/estate-properties/buttons/click/",
             data=json.dumps(
@@ -996,8 +1021,11 @@ class EstatePropertyAPITests(TestCase):
             email="estate-admin-upload@example.com",
             password="safe-password-123",
             is_staff=True,
+            is_active=True,
         )
-        self.client.force_login(staff_user)
+        # Estate writes are Studio work in the submissions module.
+        staff_user = grant_role(staff_user, "manager")
+        self._sign_in(staff_user)
 
         gif_bytes = (
             b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"

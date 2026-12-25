@@ -26,7 +26,7 @@ from rest_framework.views import APIView
 from homepage.models import HomepageRailPin, ProfitableInvestment, SoldBelowPurchase
 from homepage.services import feeds
 from mls.models import ListingSubmission
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission
 
 RAILS = ("new-assignments", "sold-below", "profitable", "sponsored")
 SUGGESTIONS = 12
@@ -293,9 +293,13 @@ def _sponsored_patch(key: str, pinned: bool, order: int | None) -> Response:
 
 
 class StudioRailPinsAPIView(APIView):
-    """GET ?q= lists pins and candidates. PATCH {key, pinned, order} pins, reorders, or unpins."""
+    """GET ?q= lists pins and candidates. PATCH {key, pinned, order} pins, reorders, or unpins.
 
-    permission_classes = [IsStaffUser]
+    Rail pins are listing curation: listings.view to read, listings.edit to change.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "listings"
 
     def get(self, request, rail: str):
         if rail not in RAILS:

@@ -2,14 +2,16 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from vlog.models import VlogCategory, VlogPost
 
 
 class CategoryRenameTests(TestCase):
     def setUp(self):
         self.admin = get_user_model().objects.create_user(
-            email="editor@example.com", password="x", is_staff=True
+            email="editor@example.com", password="x", is_active=True, is_staff=True
         )
+        self.admin = grant_role(self.admin, "manager")
         self.client = APIClient()
         self.client.force_authenticate(self.admin)
         self.category = VlogCategory.objects.create(name="Real Estat Tips")

@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     "vlog",
     "mls",
     "accounts",
+    "access",
     "homepage",
     "rest_framework",
     "rest_framework_simplejwt",
@@ -84,6 +85,8 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    # Audits staff writes and denials under /api/ (access/middleware.py).
+    'access.middleware.AuditMiddleware',
     'homepage.integration_middleware.IntegrationOverlayMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -146,6 +149,9 @@ DATABASES = {
         ),
     )
 }
+# Parallel test runs each use their own test database (TEST_DB_NAME=test_x).
+if os.environ.get('TEST_DB_NAME'):
+    DATABASES['default'].setdefault('TEST', {})['NAME'] = os.environ['TEST_DB_NAME']
 if DATABASES['default'].get('ENGINE', '').endswith('postgresql'):
     _db_options = DATABASES['default'].setdefault('OPTIONS', {})
     # Give up on an unreachable database in seconds, not minutes.
@@ -236,6 +242,8 @@ CELERY_BEAT_SCHEDULE = {
     # "What's nearby" places from OpenStreetMap, stored per map cell: fills
     # cells for new listings and refreshes month-old ones (nearby_amenities).
     "refresh-nearby-place-cells": {"task": "mls.tasks.refresh_nearby_place_cells", "schedule": crontab(minute=35)},
+    # Studio temporary access: approved requests past expires_at become
+    # "expired" (access already ends at expires_at; this tidies and audits).
 }
 
 # Homepage feeds (homepage/tasks.py), Toronto time. Off unless enabled, like the newsletter
@@ -578,7 +586,8 @@ EMAIL_VERIFICATION_EXPIRY_HOURS = int(os.environ.get('EMAIL_VERIFICATION_EXPIRY_
 REST_FRAMEWORK = {
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        # simplejwt plus suspension and "sign out everywhere" checks.
+        'access.authentication.AccessJWTAuthentication',
     ),
     'DEFAULT_THROTTLE_RATES': {
         'listing_ai_summary': '10/hour',
@@ -602,6 +611,8 @@ REST_FRAMEWORK = {
         'ai_assist_user': os.environ.get('AI_ASSIST_USER_RATE', '60/hour'),
         'precon_activity_anon': '120/hour',
         'precon_activity_user': '300/hour',
+        # Studio CSV exports (access.exports.ExportViewMixin), per user.
+        'exports': '20/hour',
     },
 }
 
@@ -677,5 +688,29 @@ SIMPLE_JWT = {
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': False,
 }
+
+# Studio security (access app, RBAC Phase 2).
+# The test runner turns MFA and re-authentication off by default, so tests that
+# sign in with force_authenticate or a bare AccessToken keep working; the
+# access MFA tests switch them on with override_settings.
+_TESTING = len(sys.argv) > 1 and sys.argv[1] == "test"
+
+
+def _env_bool(name, default):
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Studio members need an authenticator-app (TOTP) second step to sign in.
+ACCESS_REQUIRE_MFA = _env_bool("ACCESS_REQUIRE_MFA", not _TESTING)
+# Sensitive Studio actions need a fresh X-Reauth-Token.
+ACCESS_REQUIRE_REAUTH = _env_bool("ACCESS_REQUIRE_REAUTH", not _TESTING)
+# A staff sign-in lasts at most this long; refresh then answers session_expired.
+STAFF_SESSION_MAX_AGE = timedelta(hours=12)
+# Fernet key for MFA secrets. Empty: derived from SECRET_KEY.
+MFA_ENCRYPTION_KEY = os.environ.get("MFA_ENCRYPTION_KEY", "").strip()
 if os.environ.get("DJANGO_TEST_WITHOUT_MIGRATIONS") == "1":
     MIGRATION_MODULES = {"mls": None}
+

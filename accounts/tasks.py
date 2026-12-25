@@ -116,10 +116,20 @@ def _send_now(user_id: int, token: str, to_email: str | None = None) -> dict:
         return {"sent": False, "reason": str(exc)}
 
 
-def _send_password_reset_now(user_id: int, token: str) -> dict:
+def _send_password_reset_now(
+    user_id: int,
+    token: str,
+    invite: bool = False,
+    invited_by: str = "",
+    role_name: str = "",
+) -> dict:
     """
     Send the password-reset link. Mirrors `_send_now`: rendered inline and
     called synchronously from the view, no Celery involved.
+
+    ``invite=True`` sends the same link as a Studio team invitation (see
+    access.services.invite_staff): the new member uses it to choose their
+    first password. Invitation links last 72 hours.
     """
     try:
         user = User.objects.get(pk=user_id)
@@ -132,6 +142,8 @@ def _send_password_reset_now(user_id: int, token: str) -> dict:
     ).rstrip("/")
     reset_url = f"{frontend_url}/reset-password?token={token}"
 
+    if invite:
+        return _send_team_invite(user, reset_url, invited_by=invited_by, role_name=role_name)
 
     text_body = (
         f"Hi {user.first_name or 'there'},\n\n"
@@ -177,6 +189,53 @@ def _send_password_reset_now(user_id: int, token: str) -> dict:
         return {"sent": True}
     except Exception as exc:
         logger.error("send_password_reset failed for user %s: %s", user_id, exc)
+        return {"sent": False, "reason": str(exc)}
+
+
+def _send_team_invite(user, reset_url: str, invited_by: str = "", role_name: str = "") -> dict:
+    """The invitation flavour of the password-reset email."""
+    who = invited_by or "The HomeAtlas team"
+    as_role = f" as {role_name}" if role_name else ""
+    intro = (
+        f"{who} added you to the HomeAtlas Studio team{as_role}. "
+        "Choose a password to sign in."
+    )
+    text_body = (
+        f"Hi {user.first_name or 'there'},\n\n"
+        f"{intro} Use the link below. It expires in 72 hours and can only be "
+        f"used once.\n\n"
+        f"{reset_url}\n\n"
+        f"Sign in with this email address: {user.email}\n\n"
+        f"If you weren't expecting this, you can ignore this email."
+    )
+    html_body = render_email(
+        eyebrow="HomeAtlas Studio",
+        heading="You're invited to the Studio",
+        greeting=greeting_for(user.first_name),
+        preheader="Choose a password to join the HomeAtlas Studio team.",
+        blocks=[
+            paragraph(intro),
+            button("Choose a password", reset_url, fallback=True),
+            callout("This link expires in 72 hours and can only be used once."),
+            paragraph(f"Sign in with this email address: {user.email}"),
+            divider(),
+            small("Weren't expecting this? You can safely ignore this email."),
+        ],
+    )
+    from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "info@homeatlas.ca")
+    try:
+        msg = EmailMultiAlternatives(
+            subject="You're invited to HomeAtlas Studio",
+            body=text_body,
+            from_email=from_email,
+            to=[user.email],
+        )
+        msg.attach_alternative(html_body, "text/html")
+        msg.send(fail_silently=False)
+        logger.info("Studio invitation sent to %s (user_id=%s)", user.email, user.pk)
+        return {"sent": True}
+    except Exception as exc:
+        logger.error("Studio invitation failed for user %s: %s", user.pk, exc)
         return {"sent": False, "reason": str(exc)}
 
 

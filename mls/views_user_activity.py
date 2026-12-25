@@ -5,7 +5,8 @@ endpoints follow ONE person: who they are, how engaged they are, what they are
 looking for (cities, prices, home types), the devices they use, what they
 saved, the leads they sent, and every event they left, paginated.
 
-Everything is read-only and staff-only. Events come from the tables the site
+Customers module: reads need customers.view, the CSV export customers.export
+and erasing an account customers.delete. Events come from the tables the site
 already writes (listing views, searches, pre-con clicks, assistant questions,
 favourites, saved searches, alerts, inquiries, submissions).
 """
@@ -43,7 +44,8 @@ from mls.models import (
     UserFavorite,
 )
 from mls.views_activity import _email, _property_snapshot, _props_by_key
-from vlog.permissions import IsStaffUser
+from access.audit import record
+from access.permissions import ModulePermission, denied_message, user_has
 
 try:
     from homepage.models import NearbyAlert, NewsletterSubscriber
@@ -254,7 +256,8 @@ class StudioUserDirectoryAPIView(APIView):
     days), ``leads`` (sent an inquiry), ``dormant`` (nothing in 30 days).
     """
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "customers"
 
     def get(self, request):
         now = timezone.now()
@@ -331,11 +334,14 @@ class StudioUserExportAPIView(APIView):
     """GET /api/mls/studio/users/export/?q=&segment=&sort=
 
     The user directory as a CSV download, with the same filters as the list
-    and every page, not just the one on screen. Staff only; each export is
-    logged with who ran it, since the file holds contact details.
+    and every page, not just the one on screen. Needs customers.export; each
+    export is logged and audited with who ran it, since the file holds
+    contact details.
     """
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "customers"
+    access_actions = {"GET": "export", "HEAD": "export"}
 
     def get(self, request):
         now = timezone.now()
@@ -343,6 +349,15 @@ class StudioUserExportAPIView(APIView):
         logger.info(
             "Studio user export by user id=%s (q=%r segment=%r)",
             request.user.pk, request.query_params.get("q", ""), request.query_params.get("segment", ""),
+        )
+        record(
+            request,
+            action="customers.export",
+            module="customers",
+            metadata={
+                "format": "csv",
+                "filters": {key: request.query_params.get(key, "") for key in ("q", "segment", "sort")},
+            },
         )
 
         writer = csv.writer(_Echo())
@@ -466,9 +481,11 @@ class StudioUserDeletePreviewAPIView(APIView):
     Whether you may delete the account (and why not), whether it is a team
     account (the dialog then asks for their email), how many listings move and
     to whom they can go, and how many blog posts lose their author.
+    Needs customers.view; ``can_delete`` is false without customers.delete.
     """
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "customers"
 
     def get(self, request, pk):
         user = User.objects.filter(pk=pk).first()
@@ -479,6 +496,8 @@ class StudioUserDeletePreviewAPIView(APIView):
         listings = ListingSubmission.objects.filter(submitted_by=user)
         live = listings.filter(status=ListingSubmission.Status.APPROVED).count()
         refusal = deletion_refusal(request.user, user)
+        if refusal is None and not user_has(request.user, "customers.delete"):
+            refusal = denied_message("customers.delete")
         recipients = [_person(member) for member in deletion_recipients(user)[:200]]
         return Response(
             {
@@ -504,10 +523,12 @@ class StudioUserProfileAPIView(APIView):
     searches, alerts and notes go with it; their submitted listings move to a
     team member; inquiries, analytics and blog posts stay, detached. Full
     admins delete anyone but themselves and the last admin; other staff delete
-    members only. Every deletion is recorded in AccountDeletionLog.
+    members only. Every deletion is recorded in AccountDeletionLog and the
+    audit log. GET needs customers.view, DELETE customers.delete.
     """
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "customers"
 
     def delete(self, request, pk):
         """Erase the account now. Body (or query): ``transfer_to`` (team member
@@ -559,7 +580,23 @@ class StudioUserProfileAPIView(APIView):
                 blog_posts_unassigned=posts,
             )
             user_id = user.pk
+            deleted_email = user.email or ""
+            deleted_role = account_role(user)
             user.delete()
+        record(
+            request,
+            action="customers.delete",
+            module="customers",
+            target_type="accounts.user",
+            target_id=str(user_id),
+            target_repr=deleted_email,
+            metadata={
+                "role": deleted_role,
+                "listings_moved": moved,
+                "moved_to": recipient.pk if recipient else None,
+                "blog_posts_unassigned": posts,
+            },
+        )
         logger.info(
             "Studio user %s deleted account id=%s (%s listings moved to %s)",
             request.user.pk,
@@ -989,7 +1026,8 @@ def build_user_timeline(user, *, before: datetime | None, limit: int, kinds: set
 class StudioUserTimelineAPIView(APIView):
     """GET /api/mls/studio/users/<id>/timeline/?before=ISO&limit=50&kind=views"""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "customers"
 
     def get(self, request, pk):
         user = User.objects.filter(pk=pk).first()

@@ -4,6 +4,10 @@ Studio screens behind them (``?section=research`` selects the research cards).
 A resource is an uploaded file (PDF, Word, Excel, PowerPoint or an image) or
 a link. Public pages read ``/api/home/resources/``; Studio manages them at
 ``/api/home/studio/resources/`` and uploads files through ``…/upload/``.
+
+Studio permissions: the resources module by HTTP method; creating an active
+resource or switching ``is_active`` also needs resources.publish /
+resources.unpublish. File uploads and upload tickets need media.add.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
 from rest_framework import serializers, status
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework.permissions import AllowAny, BasePermission
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -24,9 +28,10 @@ from mls.services.precon_assets import (
     precon_asset_storage_configured,
     upload_precon_asset,
 )
-from vlog.permissions import IsStaffUser
+from access.permissions import AccessPermission, ModulePermission, require, user_has
 
 from .models import Resource
+from .studio_permissions import check_active_change
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +127,8 @@ class PublicResourceDetailView(APIView):
 
 
 class StudioResourceListView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "resources"
 
     def get(self, request):
         rows = Resource.objects.filter(section=_section(request))
@@ -131,17 +137,20 @@ class StudioResourceListView(APIView):
     def post(self, request):
         serializer = ResourceSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        check_active_change(request, "resources", None, serializer.validated_data)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 class StudioResourceDetailView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "resources"
 
     def patch(self, request, pk: int):
         row = get_object_or_404(Resource, pk=pk)
         serializer = ResourceSerializer(row, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        check_active_change(request, "resources", row, serializer.validated_data)
         serializer.save()
         return Response(serializer.data)
 
@@ -153,8 +162,8 @@ class StudioResourceDetailView(APIView):
 # Upload tickets. The website's server can only pass about 4.5 MB on to us
 # (Vercel's request limit), so Studio sends a resource file straight from the
 # browser. The browser holds no API token; instead the site's server, signed
-# in as staff, asks for a ticket that allows one kind of thing, a resource
-# upload, for a few minutes.
+# in as a Studio member with media.add, asks for a ticket that allows one kind
+# of thing, a resource upload, for a few minutes.
 UPLOAD_TICKET_SALT = "homepage.resources.upload-ticket"
 UPLOAD_TICKET_MAX_AGE = 10 * 60
 
@@ -166,7 +175,11 @@ def make_upload_ticket(user) -> str:
 
 
 def user_for_upload_ticket(ticket: str | None):
-    """The staff user a still-valid ticket was issued to, else None."""
+    """The user a still-valid ticket was issued to, if they may still upload.
+
+    None once the ticket expires, or once the user loses media.add (role
+    change, removal from the team, suspension) or asks to delete the account.
+    """
     from django.contrib.auth import get_user_model
     from django.core import signing
 
@@ -178,27 +191,42 @@ def user_for_upload_ticket(ticket: str | None):
         return None
     if not isinstance(data, dict) or data.get("p") != "resource-upload":
         return None
-    # Still staff, and not an account being deleted.
-    return get_user_model().objects.filter(
-        pk=data.get("uid"), is_staff=True, deletion_scheduled_at__isnull=True
+    # Still allowed to upload, and not an account being deleted.
+    user = get_user_model().objects.filter(
+        pk=data.get("uid"), is_active=True, deletion_scheduled_at__isnull=True
     ).first()
+    if user is None or not user_has(user, "media.add"):
+        return None
+    return user
 
 
-class IsStaffOrUploadTicket(BasePermission):
-    """Staff, or a browser holding a valid upload ticket (``?ticket=``)."""
+_MediaAdd = require("media.add")
 
-    message = "Only administrators can upload resources."
+
+class MediaAddOrUploadTicket(AccessPermission):
+    """media.add, or a browser holding a valid upload ticket (``?ticket=``)."""
+
+    message = "You don't have permission to add Images & media library."
 
     def has_permission(self, request, view):
-        if IsStaffUser().has_permission(request, view):
+        if user_for_upload_ticket(request.query_params.get("ticket")) is not None:
             return True
-        return user_for_upload_ticket(request.query_params.get("ticket")) is not None
+        check = _MediaAdd()
+        allowed = check.has_permission(request, view)
+        if not allowed:
+            self.message = check.message
+        return allowed
+
+
+# The old name, for any code still importing it.
+IsStaffOrUploadTicket = MediaAddOrUploadTicket
 
 
 class StudioResourceUploadTicketView(APIView):
-    """A short-lived ticket for uploading one resource file from the browser."""
+    """A short-lived ticket for uploading one resource file from the browser (media.add)."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "media"
 
     def post(self, request):
         return Response(
@@ -214,7 +242,7 @@ class StudioResourceUploadView(APIView):
     the browser with an upload ticket, for files too big to pass through it.
     """
 
-    permission_classes = [IsStaffOrUploadTicket]
+    permission_classes = [MediaAddOrUploadTicket]
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):

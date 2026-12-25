@@ -2,6 +2,8 @@ from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
 from drf_spectacular.utils import extend_schema, extend_schema_view
 
+from access.authentication import AccessTokenRefreshSerializer
+
 from .views import (
     RegisterView,
     LoginView,
@@ -23,7 +25,9 @@ from .views import (
     post=extend_schema(tags=["Authentication"], summary="Refresh an access token")
 )
 class AuthenticationTokenRefreshView(TokenRefreshView):
-    pass
+    # Refuses suspended / inactive accounts and tokens issued before
+    # user.tokens_valid_after ("sign out everywhere").
+    serializer_class = AccessTokenRefreshSerializer
 
 urlpatterns = [
     path('register/', RegisterView.as_view(), name='auth-register'),

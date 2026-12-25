@@ -7,6 +7,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from mls.models import Content, PreconActivityEvent, PropertyInquiry
 from mls.services.ai_assist import _keyword_links, _listings_search_href, _parse_intent, _safe_href
 from mls.services.inquiry_ghl import _format_inquiry_note, _inquiry_tags, sync_inquiry_to_ghl
@@ -99,11 +100,14 @@ class PreconActivityTests(TestCase):
         guest = APIClient().get("/api/mls/studio/activity/")
         self.assertIn(guest.status_code, {401, 403})
 
-        staff = get_user_model().objects.create_user(
-            email="staff-activity@example.com",
-            password="safe-password-123",
-            is_staff=True,
-            is_active=True,
+        staff = grant_role(
+            get_user_model().objects.create_user(
+                email="staff-activity@example.com",
+                password="safe-password-123",
+                is_staff=True,
+                is_active=True,
+            ),
+            "analyst",  # dashboard.view is enough
         )
         client = APIClient()
         client.force_authenticate(user=staff)

@@ -5,6 +5,9 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIClient
 
+from access import services
+from access.testing import grant_role
+
 from .models import Resource
 
 
@@ -13,8 +16,9 @@ class ResourceApiTests(TestCase):
         self.client = APIClient()
         User = get_user_model()
         self.staff = User.objects.create_user(
-            email="staff-resources@example.com", password="x-Strong-pass-1", is_staff=True
+            email="staff-resources@example.com", password="x-Strong-pass-1", is_active=True, is_staff=True
         )
+        self.staff = grant_role(self.staff, "manager")
 
     def test_public_list_shows_only_active_and_detail_by_slug(self):
         Resource.objects.create(title="Buyer PDF", slug="buyer-pdf", kind="file", file_url="https://cdn.example.com/a.pdf")
@@ -94,8 +98,22 @@ class ResourceApiTests(TestCase):
 
         ticket = make_upload_ticket(self.staff)
         self.assertEqual(user_for_upload_ticket(ticket), self.staff)
-        self.staff.is_staff = False
-        self.staff.save()
+        # Studio access comes from the StaffProfile: removing it ends the ticket.
+        services.remove_staff(self.staff)
+        self.assertIsNone(user_for_upload_ticket(ticket))
+
+    def test_ticket_stops_working_without_media_add_or_when_suspended(self):
+        from django.utils import timezone
+
+        from homepage.resources import make_upload_ticket, user_for_upload_ticket
+
+        ticket = make_upload_ticket(self.staff)
+        grant_role(self.staff, "analyst")  # no media.add
+        self.assertIsNone(user_for_upload_ticket(ticket))
+        grant_role(self.staff, "marketing")  # media.add again
+        self.assertEqual(user_for_upload_ticket(ticket), self.staff)
+        self.staff.suspended_at = timezone.now()
+        self.staff.save(update_fields=["suspended_at"])
         self.assertIsNone(user_for_upload_ticket(ticket))
 
 

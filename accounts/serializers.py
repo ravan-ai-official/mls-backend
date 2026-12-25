@@ -119,6 +119,12 @@ class UserProfileSerializer(serializers.ModelSerializer):
     # False for Google / Facebook accounts that never set one: the account
     # page then offers "Set a password" without asking for a current one.
     has_password = serializers.SerializerMethodField()
+    # Studio access (access app): role, effective permission codes, Owner
+    # flag and suspension. All read-only.
+    studio_role = serializers.SerializerMethodField()
+    studio_permissions = serializers.SerializerMethodField()
+    is_owner = serializers.SerializerMethodField()
+    is_suspended = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -131,11 +137,13 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'phone', 'phone_verified', 'avatar', 'date_joined',
             'is_staff', 'can_author', 'can_use_studio',
             'pending_email', 'has_password',
+            'studio_role', 'studio_permissions', 'is_owner', 'is_suspended',
         )
         read_only_fields = (
             'id', 'phone_verified', 'avatar', 'date_joined',
             'is_staff', 'can_author', 'can_use_studio',
             'pending_email', 'has_password',
+            'studio_role', 'studio_permissions', 'is_owner', 'is_suspended',
         )
 
     def get_name(self, obj) -> str:
@@ -152,6 +160,25 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def get_has_password(self, obj) -> bool:
         return obj.has_usable_password()
+
+    def get_studio_role(self, obj) -> dict | None:
+        from access.permissions import role_of
+
+        role = role_of(obj)
+        return {"key": role.key, "name": role.name} if role is not None else None
+
+    def get_studio_permissions(self, obj) -> list[str]:
+        from access.permissions import effective_permissions
+
+        return sorted(effective_permissions(obj))
+
+    def get_is_owner(self, obj) -> bool:
+        from access.permissions import is_owner
+
+        return is_owner(obj)
+
+    def get_is_suspended(self, obj) -> bool:
+        return obj.suspended_at is not None
 
     def validate_email(self, value):
         normalized = (value or "").strip().lower()

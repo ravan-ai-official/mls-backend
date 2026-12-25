@@ -8,6 +8,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from mls.models import ListingSubmission
 
 Status = ListingSubmission.Status
@@ -45,8 +46,9 @@ class WithdrawalRequestTests(TestCase):
         runtime_config.invalidate()
         User = get_user_model()
         self.owner = User.objects.create_user(email="owner@example.com", password="pw-123456789", is_active=True)
-        self.staff = User.objects.create_user(
-            email="staff@example.com", password="pw-123456789", is_active=True, is_staff=True
+        self.staff = grant_role(
+            User.objects.create_user(email="staff@example.com", password="pw-123456789", is_active=True, is_staff=True),
+            "manager",
         )
         self.client = APIClient()
 

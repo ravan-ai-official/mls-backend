@@ -20,7 +20,7 @@ from mls.services.precon_assets import (
     precon_asset_storage_configured,
     upload_precon_asset,
 )
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission
 
 from .models import SiteContent, SiteContentRevision
 from .site_content import (
@@ -123,7 +123,10 @@ class PublicSiteContentView(APIView):
 
 
 class StudioSiteContentView(APIView):
-    permission_classes = [IsStaffUser]
+    """GET the draft and published document (site_content.view); PUT saves the draft (site_content.edit)."""
+
+    permission_classes = [ModulePermission]
+    access_module = "site_content"
 
     def get(self, request, key: str):
         if key not in KEYS:
@@ -156,7 +159,11 @@ class StudioSiteContentView(APIView):
 
 
 class StudioSitePublishView(APIView):
-    permission_classes = [IsStaffUser]
+    """Make the draft live (site_content.publish)."""
+
+    permission_classes = [ModulePermission]
+    access_module = "site_content"
+    access_actions = {"POST": "publish"}
 
     def post(self, request, key: str):
         if key not in KEYS:
@@ -191,7 +198,11 @@ class StudioSitePublishView(APIView):
 
 
 class StudioSiteDiscardView(APIView):
-    permission_classes = [IsStaffUser]
+    """Throw away draft changes (site_content.edit)."""
+
+    permission_classes = [ModulePermission]
+    access_module = "site_content"
+    access_actions = {"POST": "edit"}
 
     def post(self, request, key: str):
         if key not in KEYS:
@@ -208,7 +219,8 @@ class StudioSiteDiscardView(APIView):
 
 
 class StudioSiteRevisionListView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "site_content"
 
     def get(self, request, key: str):
         if key not in KEYS:
@@ -229,9 +241,14 @@ class StudioSiteRevisionListView(APIView):
 
 
 class StudioSiteRestoreView(APIView):
-    """Copy a published snapshot back into the draft. It does not go live until publish."""
+    """Copy a published snapshot back into the draft. It does not go live until publish.
 
-    permission_classes = [IsStaffUser]
+    Changes only the draft, so it needs site_content.edit.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "site_content"
+    access_actions = {"POST": "edit"}
 
     def post(self, request, key: str):
         if key not in KEYS:
@@ -253,9 +270,13 @@ class StudioSiteRestoreView(APIView):
 
 
 class StudioSiteMediaView(APIView):
-    """Image upload for hero and section photos and logos. Dimensions are checked before storage."""
+    """Image upload for hero and section photos and logos. Dimensions are checked before storage.
 
-    permission_classes = [IsStaffUser]
+    Needs media.add.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "media"
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):

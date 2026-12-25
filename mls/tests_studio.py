@@ -5,6 +5,7 @@ from unittest import mock
 from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from access.catalogue import DEFAULT_ROLES
 from mls import views_studio
 from mls.models import ListingSubmission
 from mls.serializers_studio import StudioPreconWriteSerializer
@@ -23,8 +24,26 @@ def submission(**overrides):
     return SimpleNamespace(**values)
 
 
-def staff(is_staff=True):
-    return SimpleNamespace(is_authenticated=True, is_staff=is_staff, pk=1)
+ROLE_PERMISSIONS = {role["key"]: frozenset(role["permissions"]) for role in DEFAULT_ROLES}
+
+
+def staff(role="manager", *, perms=None):
+    """A fake signed-in account holding ``role`` (None: a customer).
+
+    ``_access_perms`` is the per-request cache access.permissions reads, so
+    no StaffProfile (or database) is needed. ``perms`` overrides the role.
+    """
+    if perms is None:
+        perms = ROLE_PERMISSIONS[role] if role else frozenset()
+    return SimpleNamespace(
+        is_authenticated=True, is_active=True, is_superuser=False, is_staff=bool(perms), pk=1,
+        email="staff@example.com", _access_perms=frozenset(perms),
+    )
+
+
+def no_audit():
+    """Denials are audited in the database, which these tests don't have."""
+    return mock.patch("access.permissions._audit_denial")
 
 
 @override_settings(FRONTEND_URL="https://estate4u.test")
@@ -64,11 +83,11 @@ class DecisionViewTests(SimpleTestCase):
         subject = submission(status=current)
         with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
             views_studio, "_submission_queryset"
-        ):
+        ), no_audit():
             return views_studio.StudioSubmissionDecisionAPIView.as_view()(request, pk=7)
 
     def test_non_staff_is_refused(self):
-        response = self.post(Status.SUBMITTED, {"status": "approved"}, user=staff(is_staff=False))
+        response = self.post(Status.SUBMITTED, {"status": "approved"}, user=staff(role=None))
         self.assertEqual(response.status_code, 403)
 
     def test_disallowed_transition_is_a_conflict(self):
@@ -100,6 +119,140 @@ class DecisionViewTests(SimpleTestCase):
         self.assertNotIn("precon_property", subject.save.call_args.kwargs["update_fields"])
         send.assert_called_once_with(subject)
         self.assertTrue(response.data["emailed"])
+
+
+class DecisionPermissionTests(SimpleTestCase):
+    """Approving publishes, unpublishing needs unpublish, archive and restore need archive."""
+
+    EDIT = {"submissions.view", "submissions.edit"}
+
+    def decide(self, current, decision, perms):
+        request = APIRequestFactory().post("/x/", {"status": decision, "review_note": "Because."}, format="json")
+        force_authenticate(request, user=staff(perms=perms))
+        subject = submission(status=current, withdrawal_requested_at=None)
+        subject.save = mock.Mock()
+        with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
+            views_studio, "_submission_queryset"
+        ), mock.patch.object(views_studio, "StudioSubmissionDetailSerializer") as serializer, mock.patch.object(
+            views_studio, "send_submission_decision_email", return_value=False
+        ), mock.patch.object(views_studio, "send_owner_withdrawal_email", return_value=False), mock.patch.object(
+            views_studio, "ensure_assignment_coordinates"
+        ), no_audit():
+            serializer.return_value.data = {}
+            response = views_studio.StudioSubmissionDecisionAPIView.as_view()(request, pk=7)
+        return response, subject
+
+    def assertRefused(self, current, decision, perms):
+        response, subject = self.decide(current, decision, perms)
+        self.assertEqual(response.status_code, 403, (current, decision))
+        subject.save.assert_not_called()
+
+    def assertDecided(self, current, decision, perms):
+        response, subject = self.decide(current, decision, perms)
+        self.assertEqual(response.status_code, 200, (current, decision, getattr(response, "data", None)))
+        self.assertEqual(subject.status, decision)
+
+    def test_listing_data_role_approves(self):
+        self.assertDecided(Status.SUBMITTED, Status.APPROVED, ROLE_PERMISSIONS["listing_data"])
+
+    def test_view_only_roles_cannot_decide(self):
+        for role in ("analyst", "marketing", "support"):
+            self.assertRefused(Status.SUBMITTED, Status.UNDER_REVIEW, ROLE_PERMISSIONS[role])
+
+    def test_edit_covers_review_moves_but_not_publishing(self):
+        self.assertDecided(Status.SUBMITTED, Status.UNDER_REVIEW, self.EDIT)
+        self.assertDecided(Status.SUBMITTED, Status.NEEDS_CHANGES, self.EDIT)
+        self.assertRefused(Status.SUBMITTED, Status.APPROVED, self.EDIT)
+        self.assertDecided(Status.SUBMITTED, Status.APPROVED, self.EDIT | {"submissions.publish"})
+
+    def test_taking_an_approved_listing_down_needs_unpublish(self):
+        self.assertRefused(Status.APPROVED, Status.NEEDS_CHANGES, self.EDIT)
+        self.assertRefused(Status.APPROVED, Status.REJECTED, self.EDIT)
+        self.assertDecided(Status.APPROVED, Status.REJECTED, self.EDIT | {"submissions.unpublish"})
+        # Deactivating on the owner's request is an unpublish whatever the status.
+        self.assertRefused(Status.SUBMITTED, Status.WITHDRAWN, self.EDIT | {"submissions.publish"})
+
+    def test_archive_and_restore_need_archive(self):
+        self.assertRefused(Status.APPROVED, Status.ARCHIVED, self.EDIT | {"submissions.unpublish"})
+        self.assertDecided(Status.APPROVED, Status.ARCHIVED, self.EDIT | {"submissions.archive"})
+        self.assertRefused(Status.ARCHIVED, Status.UNDER_REVIEW, self.EDIT)
+        self.assertDecided(Status.ARCHIVED, Status.UNDER_REVIEW, self.EDIT | {"submissions.archive"})
+        # Straight back live: archive and publish.
+        self.assertRefused(Status.ARCHIVED, Status.APPROVED, self.EDIT | {"submissions.archive"})
+        self.assertDecided(
+            Status.ARCHIVED, Status.APPROVED, self.EDIT | {"submissions.archive", "submissions.publish"}
+        )
+
+
+class PreconPermissionTests(SimpleTestCase):
+    """precon.* on the Studio project endpoints; status changes need their own action."""
+
+    EDIT = {"precon.view", "precon.edit"}
+
+    def patch(self, current, body, perms):
+        request = APIRequestFactory().patch("/x/", body, format="json")
+        force_authenticate(request, user=staff(perms=perms))
+        instance = SimpleNamespace(content=SimpleNamespace(status=current))
+        with mock.patch.object(views_studio, "get_object_or_404", return_value=instance), mock.patch.object(
+            views_studio, "_precon_queryset"
+        ), mock.patch.object(views_studio, "save_precon", return_value=instance) as save, mock.patch.object(
+            views_studio, "ensure_precon_coordinates"
+        ), mock.patch.object(views_studio, "StudioPreconDetailSerializer") as serializer, no_audit():
+            serializer.return_value.data = {}
+            response = views_studio.StudioPreconDetailAPIView.as_view()(request, pk=3)
+        return response.status_code, save.called
+
+    def test_plain_edits_need_edit_only(self):
+        self.assertEqual(self.patch("publish", {"title": "New name"}, self.EDIT), (200, True))
+        self.assertEqual(self.patch("draft", {"status": "draft"}, self.EDIT), (200, True))
+
+    def test_going_live_needs_publish(self):
+        self.assertEqual(self.patch("draft", {"status": "publish"}, self.EDIT), (403, False))
+        self.assertEqual(self.patch("draft", {"status": "publish"}, self.EDIT | {"precon.publish"}), (200, True))
+
+    def test_leaving_publish_needs_unpublish(self):
+        for target in ("draft", "private"):
+            self.assertEqual(self.patch("publish", {"status": target}, self.EDIT), (403, False))
+            self.assertEqual(self.patch("publish", {"status": target}, self.EDIT | {"precon.unpublish"}), (200, True))
+
+    def test_archive_and_restore_need_archive(self):
+        self.assertEqual(self.patch("publish", {"status": "archived"}, self.EDIT | {"precon.unpublish"}), (403, False))
+        self.assertEqual(self.patch("publish", {"status": "archived"}, self.EDIT | {"precon.archive"}), (200, True))
+        self.assertEqual(self.patch("archived", {"status": "draft"}, self.EDIT), (403, False))
+        self.assertEqual(self.patch("archived", {"status": "publish"}, self.EDIT | {"precon.publish"}), (403, False))
+        self.assertEqual(
+            self.patch("archived", {"status": "publish"}, self.EDIT | {"precon.publish", "precon.archive"}), (200, True)
+        )
+
+    def test_marketing_and_analyst_cannot_write_projects(self):
+        for role in ("marketing", "analyst"):
+            self.assertEqual(self.patch("draft", {"title": "X"}, ROLE_PERMISSIONS[role]), (403, False))
+
+    def test_create_checks_add_and_the_starting_status(self):
+        def create(body, perms):
+            request = APIRequestFactory().post("/x/", body, format="json")
+            force_authenticate(request, user=staff(perms=perms))
+            with mock.patch.object(views_studio, "save_precon") as save, no_audit():
+                response = views_studio.StudioPreconListCreateAPIView.as_view()(request)
+            return response.status_code, save.called
+
+        self.assertEqual(create({"title": "New"}, ROLE_PERMISSIONS["marketing"]), (403, False))
+        self.assertEqual(create({"title": "New"}, {"precon.edit"}), (403, False))
+        self.assertEqual(create({"title": "New", "status": "publish"}, {"precon.add"}), (403, False))
+        self.assertEqual(create({"title": "New", "status": "archived"}, {"precon.add"}), (403, False))
+
+    def test_asset_upload_needs_add_or_edit(self):
+        def upload(perms):
+            request = APIRequestFactory().post("/x/", {}, format="multipart")
+            force_authenticate(request, user=staff(perms=perms))
+            with no_audit():
+                return views_studio.StudioPreconAssetUploadAPIView.as_view()(request).status_code
+
+        self.assertEqual(upload(ROLE_PERMISSIONS["marketing"]), 403)
+        self.assertEqual(upload({"precon.view"}), 403)
+        # Past the permission check: no file sent.
+        self.assertEqual(upload({"precon.edit"}), 400)
+        self.assertEqual(upload({"precon.add"}), 400)
 
 
 class TransitionTableTests(SimpleTestCase):
@@ -192,12 +345,12 @@ class SubmissionDeleteTests(SimpleTestCase):
         subject.delete = mock.Mock()
         with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
             views_studio, "_submission_queryset"
-        ):
+        ), no_audit():
             response = views_studio.StudioSubmissionDetailAPIView.as_view()(request, pk=7)
         return response, subject
 
     def test_non_staff_is_refused(self):
-        response, subject = self.delete(user=staff(is_staff=False))
+        response, subject = self.delete(user=staff(role=None))
         self.assertEqual(response.status_code, 403)
         subject.delete.assert_not_called()
 
@@ -217,13 +370,13 @@ class SubmissionEditTests(SimpleTestCase):
         subject.save = mock.Mock()
         with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
             views_studio, "_submission_queryset"
-        ), mock.patch.object(views_studio, "StudioSubmissionDetailSerializer") as serializer:
+        ), mock.patch.object(views_studio, "StudioSubmissionDetailSerializer") as serializer, no_audit():
             serializer.return_value.data = {}
             response = views_studio.StudioSubmissionDetailAPIView.as_view()(request, pk=7)
         return response, subject
 
     def test_non_staff_is_refused(self):
-        response, subject = self.patch({"city": "Toronto"}, user=staff(is_staff=False))
+        response, subject = self.patch({"city": "Toronto"}, user=staff(role=None))
         self.assertEqual(response.status_code, 403)
         subject.save.assert_not_called()
 

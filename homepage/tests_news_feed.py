@@ -5,6 +5,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from homepage.models import NewsArticle, NewsSource
 from homepage.services import news
 
@@ -28,7 +29,8 @@ class PublicNewsTests(TestCase):
         self.assertEqual([row["title"] for row in rows], ["With picture"])
 
     def test_studio_cannot_add_news_by_hand(self):
-        admin = get_user_model().objects.create_user(email="admin@example.com", password="x", is_staff=True)
+        admin = get_user_model().objects.create_user(email="admin@example.com", password="x", is_active=True, is_staff=True)
+        admin = grant_role(admin, "manager")
         client = APIClient()
         client.force_authenticate(admin)
         response = client.post("/api/home/studio/news/", {"title": "x", "url": "https://x.com"}, format="json")
@@ -55,7 +57,7 @@ class HiddenSourceTests(TestCase):
                                        published_at=now + timedelta(minutes=i + 1))
         self.staff = APIClient()
         self.staff.force_authenticate(
-            get_user_model().objects.create_user(email="staff@example.com", password="x", is_staff=True)
+            grant_role(get_user_model().objects.create_user(email="staff@example.com", password="x", is_active=True, is_staff=True))
         )
 
     def public_titles(self):

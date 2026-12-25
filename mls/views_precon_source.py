@@ -1,4 +1,4 @@
-"""Studio → Pre-construction → "From the website" (staff only).
+"""Studio → Pre-construction → "From the website" (precon module).
 
 Lists the client's WordPress projects, opens one as an editor payload, and
 copies its photos / floor plans into our storage before the project is saved.
@@ -19,7 +19,7 @@ from mls.services.precon_wp_source import (
     list_source_projects,
     source_project,
 )
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission, require
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,8 @@ def _refresh(request) -> bool:
 
 
 class StudioPreconSourceListAPIView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "precon"
 
     def get(self, request):
         try:
@@ -40,7 +41,8 @@ class StudioPreconSourceListAPIView(APIView):
 
 
 class StudioPreconSourceDetailAPIView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "precon"
 
     def get(self, request, wp_id):
         try:
@@ -55,7 +57,8 @@ class StudioPreconSourceDetailAPIView(APIView):
 class StudioPreconSourceCopyAPIView(APIView):
     """POST ``{"urls": [...]}`` → ``{"files": {source_url: {url, mime_type}}, "skipped": {source_url: reason}}``."""
 
-    permission_classes = [IsStaffUser]
+    # The files are for a project about to be created or edited.
+    permission_classes = [require("precon.add", "precon.edit", any_of=True)]
 
     def post(self, request):
         urls = request.data.get("urls") if isinstance(request.data, dict) else None

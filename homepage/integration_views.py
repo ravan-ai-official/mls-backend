@@ -4,7 +4,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission
 
 from .runtime_config import public_payload, save_values, staff_payload
 
@@ -19,9 +19,10 @@ class PublicIntegrationsView(APIView):
 
 
 class StudioIntegrationsView(APIView):
-    """GET/PUT /api/home/studio/integrations/ — staff only."""
+    """GET/PUT /api/home/studio/integrations/ — integrations.view / integrations.edit."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "integrations"
 
     def get(self, request):
         return Response(staff_payload())

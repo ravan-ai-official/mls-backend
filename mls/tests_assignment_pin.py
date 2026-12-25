@@ -8,6 +8,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from mls.models import ListingSubmission
 from mls.services import assignment_geocode
 
@@ -17,7 +18,9 @@ class ManualPinTests(TestCase):
     def setUp(self):
         User = get_user_model()
         owner = User.objects.create_user(email="owner@example.com", password="x", is_active=True)
-        self.staff = User.objects.create_user(email="staff@example.com", password="x", is_active=True, is_staff=True)
+        self.staff = grant_role(
+            User.objects.create_user(email="staff@example.com", password="x", is_active=True, is_staff=True), "manager"
+        )
         self.submission = ListingSubmission.objects.create(
             submitted_by=owner, submitter_type="owner", purpose="assignment",
             status=ListingSubmission.Status.APPROVED, address_line_1="123 Heritage Strret",

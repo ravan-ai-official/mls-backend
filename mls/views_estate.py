@@ -12,10 +12,12 @@ from django.db.models import Q
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated, SAFE_METHODS
+from rest_framework.permissions import AllowAny, IsAuthenticated, SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from drf_spectacular.utils import OpenApiTypes, extend_schema
+
+from access.permissions import ModulePermission, check, require
 
 from .models import (
     EstateProperty,
@@ -169,10 +171,29 @@ class EstatePropertyAPIViewMixinMethods(EstatePropertyAPIViewMixin):
     MAX_MEDIA_UPLOAD_FILES = 30
     MAX_MEDIA_UPLOAD_SIZE_BYTES = 15 * 1024 * 1024
 
+    # The site's own listings. Reads are public; writes are Studio work in the
+    # submissions module (POST add, PUT/PATCH edit, DELETE delete), and a
+    # publish_status change also needs publish / unpublish.
+    access_module = "submissions"
+
     def get_permissions(self):
         if self.request and self.request.method in SAFE_METHODS:
             return [AllowAny()]
-        return [IsAdminUser()]
+        return [ModulePermission()]
+
+    @staticmethod
+    def _check_publish_change(request, current, payload):
+        """403 unless the user may make the publish_status change in ``payload``."""
+        if "publish_status" not in payload:
+            return
+        new = payload.get("publish_status")
+        if new == current:
+            return
+        published = EstateProperty.PublishStatus.PUBLISHED
+        if new == published:
+            check(request, "submissions.publish")
+        elif current == published:
+            check(request, "submissions.unpublish")
 
     @classmethod
     def _db_data_type(cls, field):
@@ -994,6 +1015,7 @@ class EstatePropertyAPIViewMixinMethods(EstatePropertyAPIViewMixin):
             len(gallery_urls),
         )
         payload.setdefault("is_featured", False)
+        self._check_publish_change(request, None, payload)
         if not payload.get("listing_key"):
             return Response(
                 {"listing_key": ["This field is required."]},
@@ -1057,6 +1079,7 @@ class EstatePropertyAPIViewMixinMethods(EstatePropertyAPIViewMixin):
         instance = EstateProperty.objects.filter(id=pk).first()
         if not instance:
             return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        self._check_publish_change(request, instance.publish_status, payload)
 
         for key, value in payload.items():
             setattr(instance, key, value)
@@ -1183,6 +1206,11 @@ def _list_gcs_image_assets(*, prefix: str, max_results: int, page_token: str = "
 
 class EstatePropertyMediaUploadAPIView(EstatePropertyAPIViewMixinMethods, APIView):
     parser_classes = (MultiPartParser, FormParser)
+    # Images for a listing being created or edited.
+    permission_classes = [require("submissions.add", "submissions.edit", any_of=True)]
+
+    def get_permissions(self):
+        return [permission() for permission in self.permission_classes]
 
     @extend_schema(request=OpenApiTypes.OBJECT, responses=OpenApiTypes.OBJECT)
     def post(self, request, *args, **kwargs):
@@ -1299,9 +1327,11 @@ class EstatePropertyMediaAssetsAPIView(EstatePropertyAPIViewMixinMethods, APIVie
     """Browse previously uploaded estate images from the GCS media bucket."""
 
     MAX_PICK_RESULTS = 60
+    # The image picker of the listing editor.
+    permission_classes = [require("submissions.add", "submissions.edit", any_of=True)]
 
     def get_permissions(self):
-        return [IsAdminUser()]
+        return [permission() for permission in self.permission_classes]
 
     @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request, *args, **kwargs):
@@ -1365,6 +1395,11 @@ EstatePropertyCloudinaryAssetsAPIView = EstatePropertyMediaAssetsAPIView
 
 class EstatePropertyButtonClickAPIView(EstatePropertyAPIViewMixinMethods, APIView):
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        # A signed-in visitor's click, not Studio work: the mixin's rule for
+        # writes (which made this POST staff-only) doesn't apply.
+        return [permission() for permission in self.permission_classes]
 
     @staticmethod
     def _find_button(buttons, button_id):

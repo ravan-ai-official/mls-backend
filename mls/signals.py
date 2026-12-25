@@ -9,12 +9,17 @@ from .services.precon_search_index import (
 
 
 @receiver(post_save, sender=Content)
-def create_precom_property_for_content(sender, instance, **kwargs):
+def create_precom_property_for_content(sender, instance, raw=False, **kwargs):
     """Keep every manually-created pre-con Content record listable.
 
     The public pre-con endpoints query PreComProperty, not Content.  Creating
     the related row here avoids a second, easy-to-miss admin step.
+
+    Skipped for raw saves (fixtures and loaddata):
+    those bring their own PreComProperty row, and a second one would clash.
     """
+    if raw:
+        return
     if instance.content_type == Content.PROPERTY:
         PreComProperty.objects.get_or_create(content=instance)
         sync_precon_for_content(instance.pk)

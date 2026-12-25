@@ -15,7 +15,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
-from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -32,6 +32,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 # Local imports
+from access.permissions import ModulePermission
 from .models import AccessToken
 from .helpers import get_access_token, fetch_properties_by_property_data
 from mls.models import (
@@ -603,10 +604,13 @@ def _build_query_params_cache_key(prefix: str, params) -> str:
 
 class FetchProperties(APIView):
     """
-    API view to fetch properties from the REALTOR.ca API
+    API view to fetch properties from the REALTOR.ca API.
+
+    A raw DDF pull for technical staff: integrations.view.
     """
 
-    permission_classes = [IsAdminUser]
+    permission_classes = [ModulePermission]
+    access_module = "integrations"
 
     @extend_schema(
         operation_id="mls_properties_list",
@@ -2913,7 +2917,12 @@ class UploadPreConnListingsAPIView(APIView):
     POST /api/upload-pre-conn/
     Upload CSV or Excel file with column: listing_id
     Then GET /api/upload-pre-conn/ with filters to see updated listings
+
+    Listings module (listings.edit): it rewrites listings' category in bulk.
     """
+    permission_classes = [ModulePermission]
+    access_module = "listings"
+    access_actions = {"POST": "edit"}
     parser_classes = (MultiPartParser, FormParser)
 
     def post(self, request):

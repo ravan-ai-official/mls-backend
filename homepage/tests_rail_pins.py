@@ -8,6 +8,7 @@ from django.core.cache import cache
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from homepage.models import HomepageRailPin, ProfitableInvestment, SoldBelowPurchase
 from homepage.services import feeds
 from mls.models import ListingSubmission
@@ -30,7 +31,10 @@ def _no_photos(rows, **_kwargs):
 class StudioRailPinTests(TestCase):
     def setUp(self):
         cache.clear()  # ranked rails are cached between calls
-        self.staff = get_user_model().objects.create_user(username="rail-staff", password="x", is_staff=True)
+        self.staff = get_user_model().objects.create_user(
+            email="rail-staff@example.com", password="x", is_active=True, is_staff=True
+        )
+        self.staff = grant_role(self.staff, "manager")
         self.client = APIClient()
         self.client.force_authenticate(user=self.staff)
         self.below = SoldBelowPurchase.objects.create(

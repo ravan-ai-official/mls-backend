@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -472,6 +473,60 @@ class PhoneOtpViewTests(TestCase):
             r = self.client.post("/api/auth/send-otp/", {"phone": "+1123"}, format="json")
         self.assertEqual(r.status_code, 400)
         self.assertIn("valid mobile number", r.data["detail"])
+
+    def _twilio_ok(self):
+        client = MagicMock()
+        client.verify.v2.services.return_value.verification_checks.create.return_value.status = "approved"
+        return client, patch("accounts.views._get_twilio_client", return_value=(client, "VA123", ""))
+
+    def test_send_otp_only_to_canada_and_us(self):
+        refused = [
+            "+919876543210",  # India
+            "+447911123456",  # United Kingdom
+            "+18765551234",   # Jamaica: +1, not Canada or the US
+            "+18095551234",   # Dominican Republic
+            "+12425551234",   # Bahamas
+        ]
+        client, twilio = self._twilio_ok()
+        with twilio:
+            for phone in refused:
+                r = self.client.post("/api/auth/send-otp/", {"phone": phone}, format="json")
+                self.assertEqual(r.status_code, 400, phone)
+                self.assertIn("Canadian or US", r.data["detail"], phone)
+            client.verify.v2.services.return_value.verifications.create.assert_not_called()
+
+            cache.clear()  # the refusals above used up the hourly send limit
+            for phone in ("+14165550123", "+12125550123", "+17875550123"):  # Toronto, New York, Puerto Rico
+                r = self.client.post("/api/auth/send-otp/", {"phone": phone}, format="json")
+                self.assertEqual(r.status_code, 200, phone)
+            sent_to = [c.kwargs["to"] for c in client.verify.v2.services.return_value.verifications.create.call_args_list]
+            self.assertEqual(sent_to, ["+14165550123", "+12125550123", "+17875550123"])
+
+    def test_send_otp_refuses_toll_free_and_malformed_numbers(self):
+        client, twilio = self._twilio_ok()
+        with twilio:
+            for phone in ("+18005550123", "+19005550123", "+14111234567", "+10165550123"):
+                r = self.client.post("/api/auth/send-otp/", {"phone": phone}, format="json")
+                self.assertEqual(r.status_code, 400, phone)
+                self.assertIn("valid mobile number", r.data["detail"], phone)
+        client.verify.v2.services.return_value.verifications.create.assert_not_called()
+
+    def test_send_otp_normalizes_a_formatted_number(self):
+        client, twilio = self._twilio_ok()
+        with twilio:
+            r = self.client.post("/api/auth/send-otp/", {"phone": "+1 (416) 555-0123"}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(client.verify.v2.services.return_value.verifications.create.call_args.kwargs["to"], "+14165550123")
+
+    def test_verify_otp_refuses_numbers_outside_canada_and_us(self):
+        client, twilio = self._twilio_ok()
+        with twilio:
+            r = self.client.post("/api/auth/verify-otp/", {"phone": "+919876543210", "code": "123456"}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Canadian or US", r.data["detail"])
+        client.verify.v2.services.return_value.verification_checks.create.assert_not_called()
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.phone_verified)
 
     @override_settings(
         FACEBOOK_APP_ID="test_app_id",

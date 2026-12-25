@@ -13,8 +13,10 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from access.permissions import ModulePermission, check
+
 from .models import VlogPost, VlogCategory
-from .permissions import CanAuthorPosts, CanAuthorPostsOrReadOnly
+from .permissions import ModulePermissionOrReadOnly
 from .serializers import (
     VlogCategorySerializer,
     VlogPostSerializer,
@@ -65,20 +67,32 @@ class VlogPostDetailView(generics.RetrieveAPIView):
 
 
 # -----------------------------------------------------------------------------
-# CRUD endpoints for VlogPost (authenticated).
+# CRUD endpoints for VlogPost (Studio: the blog module).
 # -----------------------------------------------------------------------------
+
+
+def check_status_change(request, before, after):
+    """Publishing a post needs blog.publish; taking it back to draft, blog.unpublish."""
+    if after is None or after == before:
+        return
+    if after == VlogPost.PUBLISHED:
+        check(request, "blog.publish")
+    elif before == VlogPost.PUBLISHED:
+        check(request, "blog.unpublish")
 
 
 class VlogPostManageListCreateView(generics.ListCreateAPIView):
     """GET  /api/vlog/manage/       list all posts (drafts included)
     POST /api/vlog/manage/       create a new post.
 
-    Studio users (staff or `can_author`) see and manage every post. The team is
-    small and trusted, and a shared editorial queue is what the client asked for
-    — so posts are deliberately NOT scoped per author.
+    Studio members with blog.view see every post; blog.add creates one, and a
+    post created as published also needs blog.publish. The team is small and
+    trusted, and a shared editorial queue is what the client asked for — so
+    posts are deliberately NOT scoped per author.
     """
 
-    permission_classes = [CanAuthorPosts]
+    permission_classes = [ModulePermission]
+    access_module = "blog"
     parser_classes = [JSONParser, MultiPartParser, FormParser]
     queryset = VlogPost.objects.all().order_by("-created_at")
 
@@ -88,13 +102,21 @@ class VlogPostManageListCreateView(generics.ListCreateAPIView):
         return VlogPostSerializer
 
     def perform_create(self, serializer):
+        check_status_change(
+            self.request, VlogPost.DRAFT, serializer.validated_data.get("status", VlogPost.DRAFT)
+        )
         serializer.save(author=self.request.user)
 
 
 class VlogPostManageDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """GET / PUT / PATCH / DELETE /api/vlog/manage/<slug>/  (Studio users)."""
+    """GET / PUT / PATCH / DELETE /api/vlog/manage/<slug>/.
 
-    permission_classes = [CanAuthorPosts]
+    blog.view / blog.edit / blog.delete; publishing needs blog.publish and
+    moving a published post back to draft needs blog.unpublish.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "blog"
     parser_classes = [JSONParser, MultiPartParser, FormParser]
     lookup_field = "slug"
     queryset = VlogPost.objects.all()
@@ -104,6 +126,12 @@ class VlogPostManageDetailView(generics.RetrieveUpdateDestroyAPIView):
             return VlogPostWriteSerializer
         return VlogPostSerializer
 
+    def perform_update(self, serializer):
+        check_status_change(
+            self.request, serializer.instance.status, serializer.validated_data.get("status")
+        )
+        serializer.save()
+
 
 # -----------------------------------------------------------------------------
 # CRUD endpoints for VlogCategory.
@@ -112,21 +140,23 @@ class VlogPostManageDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 class VlogCategoryListCreateView(generics.ListCreateAPIView):
     """GET  /api/vlog/categories/   list categories (public)
-    POST /api/vlog/categories/   create a category (Studio users).
+    POST /api/vlog/categories/   create a category (blog.add).
     """
 
     queryset = VlogCategory.objects.annotate(post_count=Count("vlogpost")).order_by("name")
     serializer_class = VlogCategorySerializer
-    permission_classes = [CanAuthorPostsOrReadOnly]
+    permission_classes = [ModulePermissionOrReadOnly]
+    access_module = "blog"
 
 
 class VlogCategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """GET is public; PUT / PATCH / DELETE are admin-only."""
+    """GET is public; PUT / PATCH need blog.edit and DELETE blog.delete."""
 
     queryset = VlogCategory.objects.all()
     serializer_class = VlogCategorySerializer
     lookup_field = "slug"
-    permission_classes = [CanAuthorPostsOrReadOnly]
+    permission_classes = [ModulePermissionOrReadOnly]
+    access_module = "blog"
 
 
 # -----------------------------------------------------------------------------
@@ -144,9 +174,12 @@ class VlogImageUploadView(APIView):
     Uploads are re-encoded with Pillow rather than stored as received. That
     normalises the bytes to a known-good image and drops EXIF and any trailing
     payload smuggled into a file that merely *starts* with image magic bytes.
+
+    Needs media.add (blog image uploads belong to the media library).
     """
 
-    permission_classes = [CanAuthorPosts]
+    permission_classes = [ModulePermission]
+    access_module = "media"
     parser_classes = [MultiPartParser, FormParser]
 
     MAX_BYTES = 5 * 1024 * 1024

@@ -1054,9 +1054,10 @@ class SavedSearchSerializer(serializers.ModelSerializer):
         if len(str(value)) > 4096:
             raise serializers.ValidationError("filters_json is too large.")
         txn = str(value.get("transaction_type") or "").strip().lower()
-        if txn and txn not in {"sale", "rent", "sold", "precon", "assignment"}:
+        # "all" = every active MLS listing, for sale and for rent.
+        if txn and txn not in {"all", "sale", "rent", "sold", "precon", "assignment"}:
             raise serializers.ValidationError(
-                "transaction_type must be sale, rent, sold, precon, or assignment."
+                "transaction_type must be all, sale, rent, sold, precon, or assignment."
             )
         # Coerce every value to a scalar string so replay produces a clean URL.
         return {str(k): ("" if v is None else str(v)) for k, v in value.items()}

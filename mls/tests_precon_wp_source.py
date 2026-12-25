@@ -11,6 +11,7 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
 
+from access.testing import grant_role, make_staff
 from mls.models import ContentMeta, PreComProperty
 from mls.serializers_studio import StudioPreconWriteSerializer
 from mls.services import precon_wp_source as source
@@ -103,8 +104,11 @@ class MappingTests(SimpleTestCase):
 class SourceApiTests(TestCase):
     @classmethod
     def setUpTestData(cls):
-        cls.staff = get_user_model().objects.create_user(
-            email="studio-import@example.com", password="safe-password-123", is_staff=True, is_active=True
+        cls.staff = grant_role(
+            get_user_model().objects.create_user(
+                email="studio-import@example.com", password="safe-password-123", is_staff=True, is_active=True
+            ),
+            "manager",
         )
         cls.member = get_user_model().objects.create_user(
             email="member-import@example.com", password="safe-password-123", is_active=True
@@ -119,6 +123,17 @@ class SourceApiTests(TestCase):
         other = APIClient()
         other.force_authenticate(self.member)
         self.assertEqual(other.get("/api/mls/studio/precon/source/").status_code, 403)
+
+    def test_marketing_cannot_import_and_analyst_only_reads(self, _get):
+        copy = {"urls": ["https://whitesmoke-walrus-553332.hostingersite.com/a.jpg"]}
+        marketing = APIClient()
+        marketing.force_authenticate(make_staff("mkt-import@example.com", "marketing"))
+        self.assertEqual(marketing.get("/api/mls/studio/precon/source/").status_code, 403)
+        self.assertEqual(marketing.post("/api/mls/studio/precon/source/copy/", copy, format="json").status_code, 403)
+        analyst = APIClient()
+        analyst.force_authenticate(make_staff("analyst-import@example.com", "analyst"))
+        self.assertEqual(analyst.get("/api/mls/studio/precon/source/").status_code, 200)
+        self.assertEqual(analyst.post("/api/mls/studio/precon/source/copy/", copy, format="json").status_code, 403)
 
     def test_list(self, _get):
         body = self.client.get("/api/mls/studio/precon/source/").json()

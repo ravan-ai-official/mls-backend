@@ -6,6 +6,8 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from access.models import AuditLogEntry
+from access.testing import grant_role, make_staff
 from mls.models import ListingViewEvent, PropertyInquiry, SavedSearch, SearchEvent, UserFavorite
 from mls.views_user_activity import describe_user_agent
 
@@ -24,6 +26,7 @@ class UserTrackingTests(TestCase):
         cls.staff.is_staff = True
         cls.staff.is_active = True
         cls.staff.save()
+        cls.staff = grant_role(cls.staff, "manager")
         cls.buyer = User.objects.create_user(email="buyer@example.com", password="x", first_name="Bea", last_name="Buyer")
         cls.idle = User.objects.create_user(email="idle@example.com", password="x", first_name="Idle")
         for i in range(30):
@@ -152,7 +155,12 @@ class UserExportTests(TestCase):
     """CSV export of the directory, on the same data as UserTrackingTests."""
 
     setUpTestData = UserTrackingTests.__dict__["setUpTestData"]
-    setUp = UserTrackingTests.setUp
+
+    def setUp(self):
+        # Exports need customers.export, which only the Owner holds by default.
+        self.owner = make_staff("owner-export@example.com", "owner")
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
 
     @staticmethod
     def _rows(res):
@@ -167,6 +175,25 @@ class UserExportTests(TestCase):
         client = APIClient()
         client.force_authenticate(self.buyer)
         self.assertEqual(client.get("/api/mls/studio/users/export/").status_code, 403)
+
+    def test_manager_and_support_read_the_directory_but_cannot_export(self):
+        support = make_staff("support@example.com", "support")
+        for user in (self.staff, support):
+            client = APIClient()
+            client.force_authenticate(user)
+            self.assertEqual(client.get("/api/mls/studio/users/").status_code, 200)
+            self.assertEqual(client.get(f"/api/mls/studio/users/{self.buyer.pk}/").status_code, 200)
+            self.assertEqual(client.get("/api/mls/studio/users/export/").status_code, 403)
+        denied = AuditLogEntry.objects.filter(action="access.denied", actor_id=support.pk).first()
+        self.assertIsNotNone(denied)
+        self.assertEqual(denied.metadata["required"], ["customers.export"])
+
+    def test_export_is_audited(self):
+        res = self.client.get("/api/mls/studio/users/export/", {"q": "idle"})
+        self.assertEqual(res.status_code, 200)
+        entry = AuditLogEntry.objects.get(action="customers.export")
+        self.assertEqual((entry.actor_id, entry.module), (self.owner.pk, "customers"))
+        self.assertEqual(entry.metadata["filters"]["q"], "idle")
 
     def test_exports_every_user_with_activity_columns(self):
         res = self.client.get("/api/mls/studio/users/export/", {"sort": "views"})

@@ -10,7 +10,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission
 
 from .models import Property
 
@@ -46,9 +46,13 @@ def clear_investor_cache() -> None:
 
 
 class StudioHighReturnAPIView(APIView):
-    """GET lists pins plus a search. PATCH sets is_high_return, order, and an optional end time."""
+    """GET lists pins plus a search. PATCH sets is_high_return, order, and an optional end time.
 
-    permission_classes = [IsStaffUser]
+    Listings module: GET needs listings.view, PATCH listings.edit.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "listings"
 
     def get(self, request):
         query = (request.query_params.get("q") or "").strip()[:120]

@@ -90,6 +90,12 @@ class FilterQTests(SimpleTestCase):
 
 
 class SearchQuerysetTests(SimpleTestCase):
+    def test_all_transactions_has_no_sale_or_rent_filter(self):
+        """"All" (for sale and for rent) leaves the transaction unfiltered."""
+        where = sql("transaction_type=all&status_group=active&search=123 Main")
+        self.assertNotIn("txn_type", where)
+        self.assertIn("txn_type", sql("transaction_type=sale&status_group=active"))
+
     def test_rent_uses_classified_column(self):
         query = sql("transaction_type=rent")
         self.assertIn("txn_type", query)

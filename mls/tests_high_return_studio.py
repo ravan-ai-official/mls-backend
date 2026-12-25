@@ -4,6 +4,8 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
+from access.testing import grant_role, make_staff
+
 from .models import Property
 
 URL = "/api/mls/studio/high-return/"
@@ -12,10 +14,9 @@ URL = "/api/mls/studio/high-return/"
 class StudioHighReturnTests(TestCase):
     def setUp(self):
         User = get_user_model()
-        self.staff = User.objects.create_user(
-            username="hr-staff",
-            password="x",
-            is_staff=True,
+        self.staff = grant_role(
+            User.objects.create_user(email="hr-staff@example.com", password="x", is_active=True),
+            "manager",
         )
         self.client = APIClient()
         self.client.force_authenticate(user=self.staff)
@@ -59,6 +60,25 @@ class StudioHighReturnTests(TestCase):
     def test_requires_staff(self):
         anon = APIClient()
         self.assertEqual(anon.get(URL).status_code, 401)
+
+    def test_analyst_reads_pins_but_cannot_change_them(self):
+        client = APIClient()
+        client.force_authenticate(make_staff("analyst@example.com", "analyst"))
+        body = {"listing_key": "HR-1", "is_high_return": True}
+        featured = {"listing_key": "HR-1", "is_featured": True}
+        self.assertEqual(client.get(URL).status_code, 200)
+        self.assertEqual(client.patch(URL, body, format="json").status_code, 403)
+        self.assertEqual(client.get("/api/mls/studio/featured/").status_code, 200)
+        self.assertEqual(client.patch("/api/mls/studio/featured/", featured, format="json").status_code, 403)
+        self.assertFalse(Property.objects.get(listing_key="HR-1").is_high_return)
+
+    def test_customers_and_marketing_are_refused(self):
+        customer = get_user_model().objects.create_user(email="c@example.com", password="x", is_active=True)
+        for user in (customer, make_staff("mkt@example.com", "marketing")):
+            client = APIClient()
+            client.force_authenticate(user)
+            self.assertEqual(client.get(URL).status_code, 403)
+            self.assertEqual(client.get("/api/mls/studio/featured/").status_code, 403)
 
 
 class HighReturnPinReachesFeedTests(TestCase):

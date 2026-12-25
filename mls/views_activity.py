@@ -24,7 +24,7 @@ from mls.models import (
     SearchEvent,
 )
 from mls.services.request_meta import client_ip, user_agent
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission
 
 try:
     from homepage.models import NearbyAlert, NewsletterSubscriber
@@ -187,9 +187,10 @@ def _props_by_key(keys: list[str]) -> dict[str, Property]:
 
 
 class StudioActivityAPIView(APIView):
-    """GET /api/mls/studio/activity/?days=30&user_id= — staff report."""
+    """GET /api/mls/studio/activity/?days=30&user_id= — Studio report (dashboard.view)."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "dashboard"
 
     def get(self, request):
         days = _window_days(request.query_params.get("days"))

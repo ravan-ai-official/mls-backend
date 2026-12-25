@@ -1,8 +1,10 @@
 """Staff Studio endpoints (scope #2d): pre-con projects and listing submission review.
 
-Everything here is staff-only (``is_staff``), a stricter bar than the blog's
-``can_author``: these edit public project pages and decide what gets published.
-The frontend's ``/api/studio/*`` proxy checks staff independently.
+Access comes from Studio roles (``access.permissions``): the pre-con views
+need ``precon.*`` and the review views ``submissions.*``. The method sets the
+base action (GET view, POST add, PATCH edit, DELETE delete); a body that
+changes what is public also needs publish, unpublish or archive, checked in
+the view (``_check_precon_status`` / ``_check_decision``).
 """
 import logging
 import mimetypes
@@ -40,7 +42,7 @@ from mls.services.assignment_geocode import ensure_assignment_coordinates, refre
 from mls.services.precon_geocode import ensure_precon_coordinates
 from mls.services.precon_search_index import sync_precon_search_fields
 from mls.services.submission_notifications import send_owner_withdrawal_email, send_submission_decision_email
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission, check, require
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,24 @@ def _precon_queryset():
     return PreComProperty.objects.select_related("content").prefetch_related(
         "content__attachments", "content__meta"
     )
+
+
+def _check_precon_status(request, current: str | None, data: dict) -> None:
+    """403 unless the user may make the status change in ``data``.
+
+    ``current`` is the project's status now (None when creating). Going live
+    needs precon.publish, leaving "publish" for draft / private / pending
+    needs precon.unpublish, and archiving or restoring needs precon.archive.
+    """
+    new = data.get("status")
+    if new is None or new == current:
+        return
+    if Content.ARCHIVED in (new, current):
+        check(request, "precon.archive")
+    if new == Content.PUBLISH:
+        check(request, "precon.publish")
+    elif current == Content.PUBLISH and new != Content.ARCHIVED:
+        check(request, "precon.unpublish")
 
 
 @transaction.atomic
@@ -146,7 +166,8 @@ def save_precon(instance: PreComProperty | None, data: dict) -> PreComProperty:
 class StudioPreconListCreateAPIView(APIView):
     """GET: every project, any status (``?q=``, ``?status=``, ``?page=``). POST: create one."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "precon"
 
     def get(self, request):
         params = request.query_params
@@ -177,6 +198,7 @@ class StudioPreconListCreateAPIView(APIView):
     def post(self, request):
         serializer = StudioPreconWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        _check_precon_status(request, None, serializer.validated_data)
         try:
             instance = save_precon(None, serializer.validated_data)
         except IntegrityError:
@@ -195,7 +217,8 @@ class StudioPreconListCreateAPIView(APIView):
 
 
 class StudioPreconDetailAPIView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "precon"
 
     def get(self, request, pk):
         instance = get_object_or_404(_precon_queryset(), pk=pk)
@@ -205,6 +228,7 @@ class StudioPreconDetailAPIView(APIView):
         instance = get_object_or_404(_precon_queryset(), pk=pk)
         serializer = StudioPreconWriteSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        _check_precon_status(request, instance.content.status, serializer.validated_data)
         instance = save_precon(instance, serializer.validated_data)
         # Outside save_precon's transaction: an address lookup is a network call.
         ensure_precon_coordinates(instance)
@@ -230,7 +254,8 @@ class StudioPreconDetailAPIView(APIView):
 class StudioPreconAssetUploadAPIView(APIView):
     """POST a photo or PDF (``file``); stores it in GCS (or Cloudinary fallback) and returns its URL."""
 
-    permission_classes = [IsStaffUser]
+    # Uploads belong to a project being created or edited.
+    permission_classes = [require("precon.add", "precon.edit", any_of=True)]
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):
@@ -349,10 +374,28 @@ def _submission_queryset():
     ).prefetch_related("media")
 
 
+def _check_decision(request, current: str, decision: str) -> None:
+    """403 unless the user may move a submission from ``current`` to ``decision``.
+
+    Approving publishes (submissions.publish). Deactivating on the owner's
+    request, or moving an approved listing anywhere but the archive,
+    unpublishes (submissions.unpublish). Archiving, and restoring from the
+    archive, needs submissions.archive. Other review moves are edits, which
+    the view's base permission already covers.
+    """
+    if Status.ARCHIVED in (decision, current):
+        check(request, "submissions.archive")
+    if decision == Status.APPROVED:
+        check(request, "submissions.publish")
+    elif decision == Status.WITHDRAWN or (current == Status.APPROVED and decision != Status.ARCHIVED):
+        check(request, "submissions.unpublish")
+
+
 class StudioSubmissionListAPIView(APIView):
     """Review queue. ``?queue=open|needs_changes|approved|rejected|all|withdrawals``, ``?purpose=``, ``?q=``."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "submissions"
 
     def get(self, request):
         params = request.query_params
@@ -402,7 +445,8 @@ class StudioSubmissionListAPIView(APIView):
 
 
 class StudioSubmissionDetailAPIView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "submissions"
 
     def get(self, request, pk):
         submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)
@@ -443,9 +487,15 @@ class StudioSubmissionDetailAPIView(APIView):
 
 
 class StudioSubmissionDecisionAPIView(APIView):
-    """POST {status, review_note, precon_property?, notify?}: record a review decision."""
+    """POST {status, review_note, precon_property?, notify?}: record a review decision.
 
-    permission_classes = [IsStaffUser]
+    submissions.edit, plus publish / unpublish / archive for the decision
+    (``_check_decision``).
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "submissions"
+    access_actions = {"POST": "edit"}
 
     def post(self, request, pk):
         submission = get_object_or_404(_submission_queryset(), pk=pk)
@@ -453,6 +503,7 @@ class StudioSubmissionDecisionAPIView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         decision = data["status"]
+        _check_decision(request, submission.status, decision)
 
         if decision == Status.APPROVED and _withdrawal_pending(submission):
             return Response(
@@ -513,10 +564,13 @@ class StudioSubmissionDecisionAPIView(APIView):
 class StudioSubmissionWithdrawalDismissAPIView(APIView):
     """POST: clear an owner's withdrawal request without deactivating the listing.
 
-    For when staff contacted the owner and the listing should stay as it is.
+    For when staff contacted the owner and the listing should stay as it is,
+    so it needs submissions.edit only.
     """
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "submissions"
+    access_actions = {"POST": "edit"}
 
     def post(self, request, pk):
         submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)
@@ -532,9 +586,10 @@ class StudioSubmissionWithdrawalDismissAPIView(APIView):
 
 
 class StudioSubmissionFeatureAPIView(APIView):
-    """PATCH {is_featured, featured_order}: pin an assignment to the homepage rail."""
+    """PATCH {is_featured, featured_order}: pin an assignment to the homepage rail (submissions.edit)."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "submissions"
 
     def patch(self, request, pk):
         submission = get_object_or_404(
@@ -566,7 +621,8 @@ class StudioSubmissionFeatureAPIView(APIView):
 class StudioSubmissionLinkAPIView(APIView):
     """PATCH {precon_property: id | null}: link an assignment to a project without a decision."""
 
-    permission_classes = [IsStaffUser]
+    permission_classes = [ModulePermission]
+    access_module = "submissions"
 
     def patch(self, request, pk):
         submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)

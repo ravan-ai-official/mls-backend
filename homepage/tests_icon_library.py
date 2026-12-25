@@ -6,6 +6,7 @@ from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from homepage.icons import is_library_icon
 from homepage.models import BuyerIncentive
 from homepage.site_content import SiteValidationError, default_documents, validate_document
@@ -46,6 +47,7 @@ class IncentiveIconTests(TestCase):
         staff = get_user_model().objects.create_user(
             email="staff@example.com", password="pw-123456789", is_active=True, is_staff=True
         )
+        staff = grant_role(staff, "manager")
         self.client = APIClient()
         self.client.force_authenticate(staff)
 

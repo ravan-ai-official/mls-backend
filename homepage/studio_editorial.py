@@ -1,4 +1,13 @@
-"""Staff CRUD for homepage lists that already live in Django admin."""
+"""Studio CRUD for homepage lists that already live in Django admin.
+
+Permissions (access module, by HTTP method; see ``access.permissions``):
+
+- incentives and partners: promotions. Creating an active row, or switching
+  ``is_active``, also needs promotions.publish / promotions.unpublish.
+- community images: media.
+- news stories and sources: news. Hiding needs news.unpublish and showing
+  again news.publish.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +17,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from vlog.permissions import IsStaffUser
+from access.permissions import ModulePermission, check
 
 from .models import BuyerIncentive, CommunityImage, NewsArticle, NewsSource, Partner
 from .serializers import (
@@ -18,13 +27,27 @@ from .serializers import (
     StudioNewsArticleSerializer,
     StudioNewsSourceSerializer,
 )
+from .studio_permissions import check_active_change, check_hidden_change
 
 
-class _Staff(APIView):
-    permission_classes = [IsStaffUser]
+class _StudioModuleView(APIView):
+    permission_classes = [ModulePermission]
+    access_module = ""  # set by each view
 
 
-class StudioIncentiveListView(_Staff):
+class _Promotions(_StudioModuleView):
+    access_module = "promotions"
+
+
+class _Media(_StudioModuleView):
+    access_module = "media"
+
+
+class _News(_StudioModuleView):
+    access_module = "news"
+
+
+class StudioIncentiveListView(_Promotions):
     def get(self, request):
         rows = BuyerIncentive.objects.all()
         return Response({"results": BuyerIncentiveSerializer(rows, many=True).data})
@@ -32,15 +55,17 @@ class StudioIncentiveListView(_Staff):
     def post(self, request):
         serializer = BuyerIncentiveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        check_active_change(request, "promotions", None, serializer.validated_data)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class StudioIncentiveDetailView(_Staff):
+class StudioIncentiveDetailView(_Promotions):
     def patch(self, request, pk: int):
         row = get_object_or_404(BuyerIncentive, pk=pk)
         serializer = BuyerIncentiveSerializer(row, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        check_active_change(request, "promotions", row, serializer.validated_data)
         serializer.save()
         return Response(serializer.data)
 
@@ -49,22 +74,24 @@ class StudioIncentiveDetailView(_Staff):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class StudioPartnerListView(_Staff):
+class StudioPartnerListView(_Promotions):
     def get(self, request):
         return Response({"results": PartnerSerializer(Partner.objects.all(), many=True).data})
 
     def post(self, request):
         serializer = PartnerSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        check_active_change(request, "promotions", None, serializer.validated_data)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class StudioPartnerDetailView(_Staff):
+class StudioPartnerDetailView(_Promotions):
     def patch(self, request, pk: int):
         row = get_object_or_404(Partner, pk=pk)
         serializer = PartnerSerializer(row, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        check_active_change(request, "promotions", row, serializer.validated_data)
         serializer.save()
         return Response(serializer.data)
 
@@ -73,7 +100,7 @@ class StudioPartnerDetailView(_Staff):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class StudioCommunityImageListView(_Staff):
+class StudioCommunityImageListView(_Media):
     def get(self, request):
         return Response({"results": CommunityImageSerializer(CommunityImage.objects.all(), many=True).data})
 
@@ -84,13 +111,14 @@ class StudioCommunityImageListView(_Staff):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class StudioCommunityImageDetailView(_Staff):
+class StudioCommunityImageDetailView(_Media):
     def patch(self, request, city_key: str):
         key = city_key.strip().lower()
         row = CommunityImage.objects.filter(city_key=key).first()
         payload = {**dict(request.data), "city_key": key}
         if row is None:
             # First save for a city that only had a frontend fallback photo.
+            check(request, "media.add")
             serializer = CommunityImageSerializer(data=payload)
             serializer.is_valid(raise_exception=True)
             serializer.save()
@@ -105,7 +133,7 @@ class StudioCommunityImageDetailView(_Staff):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class StudioNewsListView(_Staff):
+class StudioNewsListView(_News):
     def get(self, request):
         # Feed stories only: hand-entered ones no longer appear on the site.
         rows = NewsArticle.objects.filter(source__feed_url__startswith="http").select_related("source")[:100]
@@ -126,7 +154,7 @@ class StudioNewsListView(_Staff):
         )
 
 
-class StudioNewsDetailView(_Staff):
+class StudioNewsDetailView(_News):
     def patch(self, request, pk: int):
         row = get_object_or_404(NewsArticle.objects.select_related("source"), pk=pk)
         data = request.data
@@ -136,6 +164,7 @@ class StudioNewsDetailView(_Staff):
             hidden = data.get("is_hidden")
             if not isinstance(hidden, bool):
                 return Response({"detail": "Set is_hidden to true or false."}, status=status.HTTP_400_BAD_REQUEST)
+            check_hidden_change(request, "news", row.is_hidden, hidden)
             row.is_hidden = hidden
             update_fields.append("is_hidden")
 
@@ -146,14 +175,15 @@ class StudioNewsDetailView(_Staff):
         return Response(StudioNewsArticleSerializer(row).data)
 
 
-class StudioNewsSourceDetailView(_Staff):
-    """Hide or show every story from one news source at once."""
+class StudioNewsSourceDetailView(_News):
+    """Hide (news.unpublish) or show (news.publish) every story from one news source at once."""
 
     def patch(self, request, pk: int):
         source = get_object_or_404(NewsSource, pk=pk, feed_url__startswith="http")
         hidden = request.data.get("is_hidden") if hasattr(request.data, "get") else None
         if not isinstance(hidden, bool):
             return Response({"detail": "Set is_hidden to true or false."}, status=status.HTTP_400_BAD_REQUEST)
+        check_hidden_change(request, "news", source.is_hidden, hidden)
         source.is_hidden = hidden
         source.save(update_fields=["is_hidden"])
         source.story_count = source.articles.count()

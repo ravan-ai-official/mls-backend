@@ -30,6 +30,15 @@ class User(AbstractBaseUser, PermissionsMixin):
     # clears it and restores the account. Separate from is_active, which on
     # its own also means "email not verified yet".
     deletion_scheduled_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Suspension (Studio Security, Owner only): a suspended account cannot
+    # sign in, and every token it holds is refused (access.authentication).
+    suspended_at = models.DateTimeField(null=True, blank=True)
+    suspended_by = models.ForeignKey(
+        'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
+    suspension_reason = models.CharField(max_length=255, blank=True)
+    # "Sign out everywhere": tokens issued before this moment are refused.
+    tokens_valid_after = models.DateTimeField(null=True, blank=True)
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['first_name']
@@ -44,12 +53,20 @@ class User(AbstractBaseUser, PermissionsMixin):
         return f"{self.first_name} {self.last_name}".strip()
 
     @property
+    def is_suspended(self) -> bool:
+        return self.suspended_at is not None
+
+    @property
     def can_use_studio(self) -> bool:
         """Single source of truth for Studio access.
 
-        Staff keep access so existing admins are not locked out by the new flag.
+        A Studio member holds a StaffProfile (access app, related name
+        ``staff_access``) and is not suspended. What they may do there is
+        decided by their role: see access.permissions.
         """
-        return bool(self.is_staff or self.can_author)
+        from access.permissions import effective_permissions
+
+        return bool(effective_permissions(self))
 
 
 class PasswordResetToken(models.Model):

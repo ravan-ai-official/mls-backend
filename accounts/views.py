@@ -10,6 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from drf_spectacular.utils import (
     OpenApiResponse,
     OpenApiTypes,
@@ -17,7 +18,6 @@ from drf_spectacular.utils import (
     extend_schema_view,
     inline_serializer,
 )
-from rest_framework_simplejwt.tokens import RefreshToken
 from google.oauth2 import id_token as google_id_token
 from google.auth.transport import requests as google_requests
 from django.conf import settings
@@ -29,6 +29,7 @@ except ImportError:
     _twilio_available = False
 
 from .models import EmailChangeRequest, EmailVerificationToken, PasswordResetToken
+from .phone import normalize_phone, otp_phone_error
 from .serializers import (
     RegisterSerializer,
     LoginSerializer,
@@ -73,24 +74,92 @@ def _facebook_allowed_redirect_uris():
     return uris
 
 
-def get_tokens_for_user(user):
-    # Every sign-in route (password, Google, Facebook, OTP) issues tokens here,
-    # so this is where "last sign-in" is recorded for Studio user tracking.
-    # SimpleJWT does not update last_login on its own.
+def _is_studio_staff(user) -> bool:
+    """Staff for audit purposes: is_staff, or a Studio profile (access app)."""
+    if user is None:
+        return False
+    if user.is_staff or user.is_superuser:
+        return True
+    from django.core.exceptions import ObjectDoesNotExist
+
+    try:
+        user.staff_access
+    except ObjectDoesNotExist:
+        return False
+    return True
+
+
+def _audit_failed_login(request, email, reason, user=None, method='password'):
+    """auth.login_failed for an email that belongs to a staff (or suspended) account.
+
+    The actor stays empty: a failed sign-in proves nothing about who tried.
+    Staff accounts also get a LoginEvent (Studio login history).
+    """
+    from access.audit import record
+
+    email = (email or '').strip().lower()
+    if user is None and email:
+        user = User.objects.filter(email__iexact=email).first()
+    if user is None:
+        return
+    if reason != 'suspended' and not _is_studio_staff(user):
+        return
+    record(
+        request,
+        action='auth.login_failed',
+        module='security',
+        target=user,
+        metadata={'email': email or user.email, 'reason': reason},
+        outcome='failed',
+    )
+    if _is_studio_staff(user):
+        from access.mfa import log_login_event
+
+        log_login_event(
+            request,
+            user=user,
+            email=email or user.email,
+            method=method,
+            outcome='blocked_suspended' if reason == 'suspended' else 'failed',
+        )
+
+
+SUSPENDED_DETAIL = {'detail': 'This account is suspended.', 'code': 'account_suspended'}
+
+
+def refuse_suspended(user, request=None, method='password'):
+    """403 {"detail", "code": "account_suspended"} for a suspended account (audited)."""
+    if getattr(user, 'suspended_at', None) is not None:
+        _audit_failed_login(request, user.email, 'suspended', user=user, method=method)
+        raise PermissionDenied(dict(SUSPENDED_DETAIL), code='account_suspended')
+
+
+def get_tokens_for_user(user, request=None, *, mfa=False, method='password', first_factor=None):
+    # Every sign-in route (password, Google, Facebook, email link, two-step
+    # verification) issues tokens here, so this is where "last sign-in" is
+    # recorded for Studio user tracking. SimpleJWT does not update last_login
+    # on its own. access.tokens.issue_tokens adds the mfa / auth_time /
+    # session_start claims.
+    from access.tokens import issue_tokens
+
+    refuse_suspended(user, request, method)
     try:
         update_last_login(None, user)
     except Exception:  # never block a sign-in on bookkeeping
         pass
-    refresh = RefreshToken.for_user(user)
-    return {
-        'refresh': str(refresh),
-        'access': str(refresh.access_token),
-    }
+    tokens = issue_tokens(user, mfa=mfa, method=method)
+    if _is_studio_staff(user):
+        from access.mfa import record_sign_in
+
+        record_sign_in(request, user, mfa=mfa, method=method, first_factor=first_factor)
+    return tokens
 
 
-def _issue_token_and_respond(user, extra: dict = None):
-    """Return a 200 response with JWT pair + user profile."""
-    tokens = get_tokens_for_user(user)
+def token_payload(user, request=None, *, mfa=False, method='password', first_factor=None, extra=None):
+    """The sign-in body: {"user", "superadmin", "refresh", "access", **extra}."""
+    tokens = get_tokens_for_user(
+        user, request=request, mfa=mfa, method=method, first_factor=first_factor
+    )
     data = {
         'user': UserProfileSerializer(user).data,
         'superadmin': bool(user.is_staff),
@@ -98,7 +167,29 @@ def _issue_token_and_respond(user, extra: dict = None):
     }
     if extra:
         data.update(extra)
-    return Response(data)
+    return data
+
+
+def _staff_mfa_challenge(user, request, method):
+    """Studio members get no tokens until two-step verification (access.mfa).
+
+    Returns the 200 {"mfa_required", "mfa_token", "enrolled", "email"} response,
+    or None when the user signs in directly (customers, or ACCESS_REQUIRE_MFA off).
+    """
+    from access.mfa import mfa_required_for, start_challenge
+
+    if not mfa_required_for(user):
+        return None
+    refuse_suspended(user, request, method)
+    return Response(start_challenge(request, user, method))
+
+
+def _issue_token_and_respond(user, extra: dict = None, request=None, method='password'):
+    """Return a 200 response with JWT pair + user profile (or the MFA challenge)."""
+    challenge = _staff_mfa_challenge(user, request, method)
+    if challenge is not None:
+        return challenge
+    return Response(token_payload(user, request, method=method, extra=extra))
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +264,10 @@ class LoginView(APIView):
                 return _issue_token_and_respond(
                     pending,
                     extra={'detail': 'Welcome back. Your account has been restored.', 'account_restored': True},
+                    request=request,
                 )
+            # Studio Security wants to see failed sign-ins to team accounts.
+            _audit_failed_login(request, serializer.validated_data['email'], 'invalid_credentials')
             # Distinguish "wrong password" from "not verified" for UX.
             unverified = User.objects.filter(
                 email=serializer.validated_data['email'].lower(),
@@ -182,7 +276,10 @@ class LoginView(APIView):
             ).first()
             if unverified:
                 return Response(
-                    {'detail': 'Please verify your email address before logging in.'},
+                    {
+                        'detail': 'Please verify your email address before logging in.',
+                        'code': 'email_not_verified',
+                    },
                     status=status.HTTP_403_FORBIDDEN,
                 )
             return Response(
@@ -190,7 +287,7 @@ class LoginView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        return _issue_token_and_respond(user)
+        return _issue_token_and_respond(user, request=request)
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +340,9 @@ class VerifyEmailView(APIView):
         logger.info("Email verified for user %s (id=%s)", user.email, user.pk)
 
         # Auto-login: return JWT pair.
-        return _issue_token_and_respond(user, extra={'detail': 'Email verified successfully.'})
+        return _issue_token_and_respond(
+            user, extra={'detail': 'Email verified successfully.'}, request=request, method='email_link'
+        )
 
     def _confirm_email_change(self, change):
         """A link sent to a requested new address: switch the account to it."""
@@ -277,7 +376,10 @@ class VerifyEmailView(APIView):
             update_ghl_contact(user.ghl_contact_id, email=new_email)
         logger.info("Email changed for user id=%s", user.pk)
         return _issue_token_and_respond(
-            user, extra={'detail': 'Your new email address is confirmed.', 'email_changed': True}
+            user,
+            extra={'detail': 'Your new email address is confirmed.', 'email_changed': True},
+            request=self.request,
+            method='email_link',
         )
 
 
@@ -459,7 +561,10 @@ class GoogleAuthView(APIView):
             user.save(update_fields=['avatar_url'])
 
         restored = restore_if_pending(user)
-        tokens = get_tokens_for_user(user)
+        challenge = _staff_mfa_challenge(user, request, 'google')
+        if challenge is not None:
+            return challenge
+        tokens = get_tokens_for_user(user, request=request, method='google')
         return Response({
             'user': UserProfileSerializer(user).data,
             'is_new_user': is_new,
@@ -622,7 +727,10 @@ class FacebookAuthView(APIView):
                     user.save(update_fields=["ghl_contact_id"])
 
         restored = restore_if_pending(user)
-        tokens = get_tokens_for_user(user)
+        challenge = _staff_mfa_challenge(user, request, 'facebook')
+        if challenge is not None:
+            return challenge
+        tokens = get_tokens_for_user(user, request=request, method='facebook')
         return Response(
             {
                 "user": UserProfileSerializer(user).data,
@@ -696,9 +804,13 @@ class SendOtpView(APIView):
     throttle_scope = 'otp_send'
 
     def post(self, request):
-        phone = (request.data.get('phone') or '').strip()
+        phone = normalize_phone(request.data.get('phone') or '')
         if not phone:
             return Response({'detail': 'Phone number is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        # Codes go to Canadian and US numbers only (accounts/phone.py).
+        phone_error = otp_phone_error(phone)
+        if phone_error:
+            return Response({'detail': phone_error}, status=status.HTTP_400_BAD_REQUEST)
 
         client, service_sid, config_error = _get_twilio_client()
         if not client:
@@ -721,10 +833,13 @@ class VerifyOtpView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        phone = (request.data.get('phone') or '').strip()
+        phone = normalize_phone(request.data.get('phone') or '')
         code = (request.data.get('code') or '').strip()
         if not phone or not code:
             return Response({'detail': 'Phone and code are required.'}, status=status.HTTP_400_BAD_REQUEST)
+        phone_error = otp_phone_error(phone)
+        if phone_error:
+            return Response({'detail': phone_error}, status=status.HTTP_400_BAD_REQUEST)
 
         client, service_sid, config_error = _get_twilio_client()
         if not client:

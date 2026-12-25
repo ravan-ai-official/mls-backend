@@ -17,10 +17,11 @@ from rest_framework import status
 from rest_framework.generics import ListAPIView, RetrieveAPIView
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from access.permissions import ModulePermission
 from mls.models import Content, PreComFloorPlanIntent, PreComProperty
 from mls.serializers_precon import (
     PRECON_DOCUMENT_ENTRY,
@@ -646,9 +647,12 @@ class PreComPropertyBulkUploadAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser]
-    # Imports modify public listing data, so they must never be available to
-    # anonymous visitors. Manual entry remains available through Django admin.
-    permission_classes = [IsAdminUser]
+    # Imports create and change public project pages. Rows are published by
+    # default and a row's status can also unpublish or archive a project, so
+    # the upload needs every non-destructive pre-con permission.
+    permission_classes = [ModulePermission]
+    access_module = "precon"
+    access_actions = {"POST": ["add", "edit", "publish", "unpublish", "archive"]}
 
     @extend_schema(
         request=PreComBulkUploadSerializer,

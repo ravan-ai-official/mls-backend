@@ -8,6 +8,7 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from homepage.models import HomepageRailPin, SponsoredListingsConfig
 from homepage.services import sponsored
 from mls.models import DdfMember, Property
@@ -130,7 +131,10 @@ class SponsoredRulesTests(TestCase):
 class SponsoredStudioTests(TestCase):
     def setUp(self):
         cache.clear()
-        self.staff = get_user_model().objects.create_user(email="sp-staff@example.com", password="x", is_staff=True)
+        self.staff = get_user_model().objects.create_user(
+            email="sp-staff@example.com", password="x", is_active=True, is_staff=True
+        )
+        self.staff = grant_role(self.staff, "manager")
         self.client = APIClient()
         self.client.force_authenticate(user=self.staff)
         listing("A1", office="HomeAtlas Realty", agent="AG-1")

@@ -5,6 +5,7 @@ from django.core import mail
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
+from access.testing import grant_role
 from mls.models import AccountDeletionLog, ListingSubmission, UserFavorite
 from mls.tests_withdrawal_request import make_submission
 
@@ -16,8 +17,9 @@ class ArchiveAssignmentTests(TestCase):
     def setUp(self):
         User = get_user_model()
         self.owner = User.objects.create_user(email="owner@example.com", password="pw-123456789", is_active=True)
-        self.staff = User.objects.create_user(
-            email="staff@example.com", password="pw-123456789", is_active=True, is_staff=True
+        self.staff = grant_role(
+            User.objects.create_user(email="staff@example.com", password="pw-123456789", is_active=True),
+            "manager",
         )
         self.client = APIClient()
         self.client.force_authenticate(self.staff)
@@ -57,8 +59,12 @@ class StudioDeleteUserTests(TestCase):
     def setUp(self):
         User = get_user_model()
         self.member = User.objects.create_user(email="member@example.com", password="pw-123456789", is_active=True)
-        self.staff = User.objects.create_user(
-            email="staff@example.com", password="pw-123456789", is_active=True, is_staff=True
+        # A Manager allowed to delete customer accounts: not a full admin, so
+        # deletion_refusal still keeps team accounts out of reach.
+        self.staff = grant_role(
+            User.objects.create_user(email="staff@example.com", password="pw-123456789", is_active=True),
+            "manager",
+            granted=["customers.delete"],
         )
         self.admin = User.objects.create_user(
             email="admin@example.com", password="pw-123456789", is_active=True, is_staff=True, is_superuser=True
