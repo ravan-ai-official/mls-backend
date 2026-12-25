@@ -30,7 +30,7 @@ from . import openai_client
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 MAX_QUERY_CHARS = 300
 PARSE_CACHE_TTL = 24 * 60 * 60
 CITY_CACHE_TTL = 60 * 60
@@ -62,7 +62,7 @@ FILTER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "transaction": _nullable("string", enum=["sale", "rent", None]),
+        "transaction": _nullable("string", enum=["sale", "rent", "precon", "assignment", None]),
         "listing_status": _nullable("string", enum=["active", "sold", None]),
         "property_type": _nullable("string", enum=[*PROPERTY_TYPES, None]),
         "city": _nullable("string"),
@@ -88,7 +88,7 @@ Fill every field of the schema; use null (or an empty list) when the request doe
 
 Rules:
 - Prices are CAD. "900k" = 900000, "1.2m" = 1200000. "under/below/max X" = price_max; "over/at least X" = price_min; "around X" = price_min 90% and price_max 110% of X.
-- transaction: "rent"/"lease"/"for rent" or a monthly price = rent (prices are then monthly rent); buying = sale; otherwise null.
+- transaction: "rent"/"lease"/"for rent" or a monthly price = rent (prices are then monthly rent); "pre-construction"/"preconstruction"/"pre-con"/"new construction"/"new development" = precon; "assignment"/"assignment sale" = assignment; buying = sale; otherwise null.
 - listing_status: "sold"/"recently sold" = sold; otherwise null.
 - property_type: detached house = Detached; semi = Semi-Detached; townhouse/townhome/row house = Townhome; condo/apartment/loft = Condo. A generic "house"/"home"/"place" = null.
 - "luxury" with no size given: sqft_min 3501 (living area more than 3500 sq ft) and property_type Detached; put "2+ garage" in semantic_text. Do not set a price floor for luxury.
@@ -185,7 +185,7 @@ def validate_filters(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return out
 
-    if raw.get("transaction") in ("sale", "rent"):
+    if raw.get("transaction") in ("sale", "rent", "precon", "assignment"):
         out["transaction"] = raw["transaction"]
     if raw.get("listing_status") in ("active", "sold"):
         out["listing_status"] = raw["listing_status"]
@@ -354,6 +354,10 @@ def local_filters(text: str) -> dict[str, Any]:
 
     if re.search(r"\b(rent|lease|for rent)\b", low):
         filters["transaction"] = "rent"
+    if re.search(r"\bpre[-\s]?con(?:struction)?\b|\bnew (?:construction|development)s?\b", low):
+        filters["transaction"] = "precon"
+    if re.search(r"\bassignments?\b", low):
+        filters["transaction"] = "assignment"
     if re.search(r"\b(sold|recently sold)\b", low):
         filters["listing_status"] = "sold"
 

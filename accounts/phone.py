@@ -74,3 +74,34 @@ def otp_phone_error(phone: str) -> str | None:
     if area in NON_MOBILE_AREA_CODES:
         return INVALID_NUMBER
     return None
+
+
+ONLY_CANADA_US_PHONE = "Only Canadian and US phone numbers are accepted."
+INVALID_PHONE = "Enter a valid 10-digit phone number including the area code."
+
+
+def canada_us_phone_error(value: str) -> str | None:
+    """Why a phone isn't a Canadian or US number, or None when it is (or is blank).
+
+    Every phone field on the site takes Canadian and US numbers only. Looser
+    than otp_phone_error: a contact number need not take texts, so toll-free
+    and other well-formed +1 numbers pass; only the Caribbean area codes and
+    other country codes are refused.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
+    if raw.startswith("+"):
+        if not digits.startswith("1"):
+            return ONLY_CANADA_US_PHONE
+        national = digits[1:]
+    elif len(digits) == 11 and digits.startswith("1"):
+        national = digits[1:]
+    else:
+        national = digits
+    if len(national) != 10:
+        return INVALID_PHONE
+    if national[:3] in NON_CANADA_US_AREA_CODES:
+        return ONLY_CANADA_US_PHONE
+    return None

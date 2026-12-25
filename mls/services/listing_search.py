@@ -42,6 +42,7 @@ from mls.services.query_helpers import (
     _split_csv,
     _wants_livestream_only,
     _wants_open_house_only,
+    STATUS_GROUPS,
     bbox_q,
     is_delisted_status,
     price_field_for,
@@ -235,6 +236,15 @@ def transaction_q(txn: str) -> Q | None:
     return None
 
 
+def closed_rental_q() -> Q:
+    """A rental that has been leased or rented: in none of the For sale, For
+    rent or Sold tabs (Sold is closed sales)."""
+    closed = Q()
+    for word in STATUS_GROUPS["sold"]:
+        closed |= Q(standard_status__iexact=word)
+    return transaction_q("rent") & closed
+
+
 def units_q(values) -> Q | None:
     """Multiplex unit counts ("2", "3", "4", "5+"), from the count or the building name."""
     q = Q()
@@ -412,6 +422,10 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
     txn_q = transaction_q(txn)
     if txn_q is not None:
         qs = qs.filter(txn_q)
+    elif txn == "all":
+        # "All" is the For sale, For rent and Sold tabs together, so its count
+        # is their sum: sales and rentals only, and no closed rentals.
+        qs = qs.filter(transaction_q("sale") | transaction_q("rent")).exclude(closed_rental_q())
     if p.get("has_lease") in ("true", "1", "True"):
         qs = qs.filter(transaction_q("rent"))
 
@@ -528,6 +542,10 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
     common = p.without(_OWN_PARAMS | {"transaction_type", "has_lease"})
     if txn == "sold" and not p.get("status_group"):
         common = common.with_values(status_group="sold")
+    elif txn == "all" and not any(p.get(k) for k in ("status", "standard_status", "status_group")):
+        # "All" with no status means live listings. Only the list view adds
+        # sold (services/all_listings.py; locked cards for signed-out viewers).
+        common = common.with_values(status_group="active")
     try:
         qs = _apply_common_filters(qs, common, allow_delisted=allow_delisted)
     except (TypeError, ValueError) as exc:
@@ -548,7 +566,9 @@ TAB_STATUS = {"sale": "active", "rent": "active", "sold": "sold"}
 def _cache_key(params: Params, allow_delisted: bool, can_view_sold: bool) -> str:
     items = [(k, sorted(str(v) for v in params.getlist(k))) for k in params.keys()]
     raw = json.dumps([items, allow_delisted, can_view_sold], sort_keys=True)
-    return "listing-facets:v3:" + hashlib.md5(raw.encode()).hexdigest()
+    # "All" totals changed meaning (now the tabs' sum); a new key skips the old ones.
+    version = "v4" if (params.get("transaction_type") or "").strip().lower() == "all" else "v3"
+    return f"listing-facets:{version}:" + hashlib.md5(raw.encode()).hexdigest()
 
 
 def tab_params(params: Params, txn: str) -> Params:
@@ -606,7 +626,9 @@ def _count_items(params) -> list:
 
 def count_cache_key(params, allow_delisted: bool) -> str:
     raw = json.dumps([_count_items(params), bool(allow_delisted)], sort_keys=True)
-    return "search-count:v1:" + hashlib.md5(raw.encode()).hexdigest()
+    # "All" counts changed meaning (now the tabs' sum); a new key skips the old ones.
+    version = "v2" if (as_params(params).get("transaction_type") or "").strip().lower() == "all" else "v1"
+    return f"search-count:{version}:" + hashlib.md5(raw.encode()).hexdigest()
 
 
 # Searches people actually run (keyword pages, popular cities, filters), so
@@ -762,13 +784,12 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     selected = selected_home_types(p)
     txn = (p.get("transaction_type") or "sale").strip().lower()
 
-    if txn == "sold" and not can_view_sold:
-        tabs = _run_jobs({
-            "sale": lambda: _count(tab_params(p, "sale"), allow_delisted),
-            "rent": lambda: _count(tab_params(p, "rent"), allow_delisted),
-        })
-        tabs["sold"] = None
-        return {"tabs": tabs, "total": 0, "home_type": [], "fields": {}, "visible_fields": [], "empty_hint": None}
+    # Signed-out viewers see sold listings as locked cards, so they get the
+    # counts too, but no sold price range and no price filtering (either would
+    # reveal sale prices); the filter view drops their price params the same way.
+    locked_sold = txn == "sold" and not can_view_sold
+    if locked_sold:
+        p = drop_groups(p, ["price"])
 
     total_qs, price_field = search_queryset(p, allow_delisted=allow_delisted)
     base_qs, _ = search_queryset(p, allow_delisted=allow_delisted, skip=["home_type"], ignore_scoped=True)
@@ -816,9 +837,8 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "beds_plus": lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra"),
         "baths": lambda: grouped(facet_qs("baths"), "bathrooms_total_integer"),
         "price": lambda: facet_qs("price").aggregate(min=Min(price_field), max=Max(price_field)),
+        "tab:sold": lambda: _count(tab_params(p, "sold"), allow_delisted),
     }
-    if can_view_sold:
-        jobs["tab:sold"] = lambda: _count(tab_params(p, "sold"), allow_delisted)
     for t in scoped_types:
         jobs[f"type:{t}"] = (lambda t=t: _count(p.with_values(home_type=t), allow_delisted))
     if "storeys" in visible:
@@ -827,7 +847,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         jobs[f"cond:{group}"] = (lambda group=group, options=options: _conditional_counts(facet_qs(group), options))
     done = _run_jobs(jobs)
 
-    tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done.get("tab:sold")}
+    tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done["tab:sold"]}
     total = done["total"]
     by_type = {row["home_type"]: row["n"] for row in done["by_type"]}
     home_types = [
@@ -842,8 +862,8 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     }
     price_range = done["price"]
     fields["price"] = {
-        "min": float(price_range["min"]) if price_range["min"] is not None else None,
-        "max": float(price_range["max"]) if price_range["max"] is not None else None,
+        "min": float(price_range["min"]) if price_range["min"] is not None and not locked_sold else None,
+        "max": float(price_range["max"]) if price_range["max"] is not None and not locked_sold else None,
     }
     if "storeys" in done:
         by_label = {row["storeys_label"]: row["n"] for row in done["storeys"]}

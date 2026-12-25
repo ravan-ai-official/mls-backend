@@ -2,6 +2,8 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
+from .phone import canada_us_phone_error
+
 User = get_user_model()
 
 # Notification keys accepted on register (HomeAtlasUI AuthModal checkboxes).
@@ -39,6 +41,13 @@ class RegisterSerializer(serializers.Serializer):
                 )
             raise serializers.ValidationError('A user with this email already exists.')
         return value.lower()
+
+    def validate_phone(self, value):
+        # Canadian and US numbers only, like every phone field (accounts/phone.py).
+        error = canada_us_phone_error(value)
+        if error:
+            raise serializers.ValidationError(error)
+        return value.strip()
 
     def validate_agree_terms(self, value):
         if value is not True:
@@ -179,6 +188,17 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def get_is_suspended(self, obj) -> bool:
         return obj.suspended_at is not None
+
+    def validate_phone(self, value):
+        # Canadian and US numbers only. A stored number sent back unchanged
+        # still saves, so an older account can edit its name.
+        phone = (value or "").strip()
+        if self.instance is not None and phone == (self.instance.phone or "").strip():
+            return value
+        error = canada_us_phone_error(phone)
+        if error:
+            raise serializers.ValidationError(error)
+        return value
 
     def validate_email(self, value):
         normalized = (value or "").strip().lower()

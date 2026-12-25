@@ -174,9 +174,9 @@ class PropertyFilterView(APIView):
     )
     def get(self, request):
         from mls.services.sold_access import (
-            locked_sold_query_payload,
             request_is_sold_query,
             viewer_can_view_sold,
+            without_sold_price_filters,
         )
         from mls.services.unified_listings import (
             build_non_mls_filter_payload,
@@ -185,9 +185,11 @@ class PropertyFilterView(APIView):
         )
 
         allow_delisted = viewer_can_see_delisted(request.user)
-        # Strict: anonymous sold / closed inventory returns an empty locked stub.
+        # Signed-out viewers still get sold listings, as locked cards: the rows
+        # are redacted below (no prices, dates or history). Their price filters
+        # are dropped so a price range can't reveal what a home sold for.
         if request_is_sold_query(request.GET) and not viewer_can_view_sold(request.user):
-            return Response(locked_sold_query_payload())
+            request._request.GET = without_sold_price_filters(request.GET)
 
         limit = min(int(request.GET.get("limit", 6)), 100)
         offset = int(request.GET.get("offset", 0))
@@ -201,6 +203,31 @@ class PropertyFilterView(APIView):
                 limit=limit,
                 offset=offset,
             )
+            return Response(payload)
+
+        # "All": for sale, for rent, sold (signed-in viewers), preconstruction
+        # and assignments in one list. A drawn map area, the relaxed fallback
+        # and relevance ranking stay on the MLS-only path below.
+        txn = str(request.GET.get("transaction_type") or "").strip().lower()
+        if (
+            txn == "all"
+            and not request.GET.get("polygon")
+            and not _is_truthy(request.GET.get("allow_fallback") or "")
+            and request.GET.get("orderby") != "relevance"
+        ):
+            from mls.services.all_listings import build_all_filter_payload
+
+            try:
+                payload = build_all_filter_payload(
+                    request=request,
+                    limit=limit,
+                    offset=offset,
+                    allow_delisted=allow_delisted,
+                    card_row=card_row,
+                )
+            except SearchParamError as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            self._record_search(request, payload["count"])
             return Response(payload)
 
         filter_cache_key = _build_property_filter_cache_key(request)
@@ -356,6 +383,11 @@ class PropertyFilterView(APIView):
             payload["sold_login_required"] = True
             payload["access"] = "login_required"
         cache.set(filter_cache_key, payload, MAP_VIEW_CACHE_TTL_SECONDS)
+        self._record_search(request, total)
+        return Response(payload)
+
+    @staticmethod
+    def _record_search(request, total):
         query = (request.GET.get("search") or "").strip()
         city = (request.GET.get("city") or "").strip()
         # Internal replays (saved-search alerts) are not user searches.
@@ -368,4 +400,3 @@ class PropertyFilterView(APIView):
                 filters_json={k: v for k, v in request.GET.items() if k != "session_key"},
                 result_count=total,
             )
-        return Response(payload)

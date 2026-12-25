@@ -91,6 +91,34 @@ def _ownership_q(field: str, raw: str) -> Q:
     return combined
 
 
+_LISTING_ID_RE = re.compile(r"^\s*(?:(precon|assignment)[-\s#]*|#)?(\d{1,9})\s*$", re.IGNORECASE)
+
+
+def listing_id_from_search(term: str, kind: str) -> int | None:
+    """'14', '#14' or 'precon-14' (the card's listing key) -> 14 for that kind."""
+    match = _LISTING_ID_RE.match(term or "")
+    if not match:
+        return None
+    prefix = (match.group(1) or "").lower()
+    if prefix and prefix != kind:
+        return None
+    return int(match.group(2))
+
+
+def text_parts_q(term: str, fields) -> Q:
+    """Free text matched per comma-separated part, so a pasted card address
+    ('123 Main Street, Uxbridge') matches the street in one field and the
+    city in another. Every part must match some field."""
+    parts = [p.strip() for p in (term or "").split(",") if p.strip()] or [term]
+    combined = Q()
+    for part in parts:
+        any_field = Q()
+        for field in fields:
+            any_field |= Q(**{f"{field}__icontains": part})
+        combined &= any_field
+    return combined
+
+
 def _has_value_q(field: str) -> Q:
     """True when a free-text amenity field says something other than none/no."""
     return (
@@ -343,13 +371,14 @@ def filter_precon_queryset(params: Mapping[str, Any]):
     if search and search.lower() not in {"null", "undefined"}:
         text_terms.append(search)
     for term in text_terms:
+        listing_id = listing_id_from_search(term, "precon")
+        id_q = Q(pk=listing_id) if listing_id is not None else Q(pk__in=[])
         qs = qs.filter(
-            Q(content__title__icontains=term)
-            | Q(address__icontains=term)
-            | Q(developer_name__icontains=term)
-            | Q(city__icontains=term)
-            | Q(neighbourhood__icontains=term)
-            | Q(search_text__icontains=term)
+            id_q
+            | text_parts_q(
+                term,
+                ("content__title", "address", "developer_name", "city", "neighbourhood", "search_text"),
+            )
         )
 
     # Beds/baths/area are ranges on a project (min column + *_max column).
@@ -493,12 +522,14 @@ def filter_assignment_queryset(params: Mapping[str, Any]):
 
     search = (params.get("search") or params.get("keywords") or "").strip()
     if search:
+        listing_id = listing_id_from_search(search, "assignment")
+        id_q = Q(pk=listing_id) if listing_id is not None else Q(pk__in=[])
         qs = qs.filter(
-            Q(project_name__icontains=search)
-            | Q(builder_name__icontains=search)
-            | Q(address_line_1__icontains=search)
-            | Q(city__icontains=search)
-            | Q(description__icontains=search)
+            id_q
+            | text_parts_q(
+                search,
+                ("project_name", "builder_name", "address_line_1", "city", "description"),
+            )
         )
 
     price_min = _to_int(params.get("price_min"))

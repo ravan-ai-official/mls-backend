@@ -98,6 +98,24 @@ class RegisterViewTests(TestCase):
 
     @patch("accounts.views._send_verification_email")
     @patch("accounts.views.create_ghl_contact", return_value=None)
+    def test_register_rejects_non_canada_us_phone(self, _ghl, _send):
+        r = self.client.post(
+            "/api/auth/register/",
+            {
+                "name": "Far Away",
+                "email": "faraway@example.com",
+                "password": "StrongP@ss1",
+                "phone": "+919876543210",
+                "agree_terms": True,
+            },
+            format="json",
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Canadian and US", str(r.data["phone"]))
+        self.assertFalse(User.objects.filter(email="faraway@example.com").exists())
+
+    @patch("accounts.views._send_verification_email")
+    @patch("accounts.views.create_ghl_contact", return_value=None)
     def test_register_rejects_without_agree_terms(self, _ghl, _send):
         r = self.client.post(
             "/api/auth/register/",
@@ -713,3 +731,44 @@ class ProfileReverificationTests(TestCase):
         self.assertFalse(r.data["phone_verified"])
         self.user.refresh_from_db()
         self.assertFalse(self.user.phone_verified)
+
+    def test_profile_phone_must_be_canada_or_us(self, *_):
+        for phone in ("+919876543210", "+18765551234"):
+            r = self.client.patch("/api/auth/profile/", {"phone": phone}, format="json")
+            self.assertEqual(r.status_code, 400, phone)
+            self.assertIn("Canadian and US", str(r.data["phone"]))
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.phone, "+14165550000")
+        self.assertTrue(self.user.phone_verified)
+
+    def test_older_foreign_number_left_as_is_still_saves(self, *_):
+        self.user.phone = "+447911123456"
+        self.user.save(update_fields=["phone"])
+        r = self.client.patch(
+            "/api/auth/profile/", {"phone": "+447911123456", "first_name": "New"}, format="json"
+        )
+        self.assertEqual(r.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.first_name, "New")
+
+
+class CanadaUsPhoneRuleTests(TestCase):
+    """accounts.phone.canada_us_phone_error: the rule every phone field shares."""
+
+    def test_canadian_and_us_numbers_pass(self):
+        from accounts.phone import canada_us_phone_error
+
+        for phone in ("", "+14165550123", "+1 (416) 555-0123", "4165550123", "14165550123", "+12125550123"):
+            self.assertIsNone(canada_us_phone_error(phone), phone)
+
+    def test_other_countries_are_refused(self):
+        from accounts.phone import ONLY_CANADA_US_PHONE, canada_us_phone_error
+
+        for phone in ("+919876543210", "+447911123456", "+18765551234", "809-555-1234"):
+            self.assertEqual(canada_us_phone_error(phone), ONLY_CANADA_US_PHONE, phone)
+
+    def test_incomplete_numbers_are_refused(self):
+        from accounts.phone import INVALID_PHONE, canada_us_phone_error
+
+        for phone in ("+1 416 555", "41655", "+141655501234"):
+            self.assertEqual(canada_us_phone_error(phone), INVALID_PHONE, phone)
