@@ -155,7 +155,8 @@ class StudioSubmissionListSerializer(serializers.ModelSerializer):
             "asking_price", "assignment_fee", "contact_name", "contact_email",
             "submitted_at", "reviewed_at", "precon_property", "precon_title",
             "cover_url", "photo_count", "is_featured", "featured_order",
-            "withdrawal_requested_at", "withdrawal_reason",
+            "withdrawal_requested_at", "withdrawal_reason", "archived_for_withdrawal",
+            "status_before_archive", "status_changed_at",
         ]
 
     def _photos(self, obj):
@@ -323,6 +324,9 @@ class StudioSubmissionUpdateSerializer(serializers.ModelSerializer):
 class SubmissionDecisionSerializer(serializers.Serializer):
     status = serializers.ChoiceField(
         choices=[
+            # Only as a restore: a withdrawal-archived listing goes back to the
+            # status it had (submission_transitions.allowed_decisions).
+            ListingSubmission.Status.SUBMITTED,
             ListingSubmission.Status.UNDER_REVIEW,
             ListingSubmission.Status.NEEDS_CHANGES,
             ListingSubmission.Status.APPROVED,

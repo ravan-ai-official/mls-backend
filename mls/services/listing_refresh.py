@@ -689,11 +689,18 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
             defaults.get("modification_timestamp") or timezone.now()
         )
 
+    from mls.services.listing_events import (
+        clear_reverted_sale,
+        record_change,
+        status_update_allowed,
+        tracked_state,
+    )
     from mls.services.listing_merge import (
         apply_primary,
         apply_supplement,
     )
 
+    before = tracked_state(prop)
     # TRREB is the source board, so its status/price/timestamps are the most
     # current and move the row forward. Descriptive fields follow the shared
     # rule: DDF stays primary, AMPRE fills gaps and its TRREB-only facts.
@@ -707,7 +714,16 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
         "modification_timestamp",
         "status_change_timestamp",
     )
-    changed = apply_primary(prop, {k: defaults.get(k) for k in status_fields})
+    # ...unless this record is older than the row's off-market status
+    # (status precedence: mls/services/listing_events.py).
+    if status_update_allowed(
+        prop, defaults.get("standard_status"), defaults.get("modification_timestamp"), source="ampre"
+    ):
+        changed = apply_primary(prop, {k: defaults.get(k) for k in status_fields})
+        # Not sold any more (a sale that fell through): drop the old sale.
+        changed += clear_reverted_sale(prop, defaults)
+    else:
+        changed = []
     changed += apply_supplement(
         prop,
         {k: v for k, v in defaults.items() if k not in status_fields},
@@ -717,6 +733,7 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
     changed += classify_property(prop)
     if changed:
         prop.save(update_fields=sorted(set(changed)))
+        record_change(prop, before, source="ampre")
     # Room dimensions live on PropertyRooms — fill when DDF left rooms empty.
     try:
         from mls.services.ampre_rooms import refresh_property_rooms_from_ampre
@@ -840,6 +857,9 @@ def import_listings_from_ampre(keys, *, with_media: bool = True) -> list[Propert
         except IntegrityError:
             continue  # saved meanwhile by another request or the sync
         created.append(prop)
+        from mls.services.listing_events import record_change
+
+        record_change(prop, None, source="ampre")
         if with_media:
             try:
                 from mls.services.ampre_media import refresh_property_media_from_ampre

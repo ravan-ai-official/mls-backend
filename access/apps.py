@@ -8,6 +8,7 @@ def _owner_only_admin(request):
         user.is_active
         and user.is_superuser
         and not getattr(user, "suspended_at", None)
+        and not getattr(user, "archived_at", None)
     )
 
 

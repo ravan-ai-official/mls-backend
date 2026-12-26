@@ -72,6 +72,9 @@ def restore_if_pending(user) -> bool:
     """Undo a pending deletion on sign-in. Returns True if the account was restored."""
     if user.deletion_scheduled_at is None:
         return False
+    # An archived account stays as it is: sign-in refuses it right after.
+    if getattr(user, "archived_at", None) is not None:
+        return False
     user.deletion_scheduled_at = None
     user.is_active = True
     user.save(update_fields=["deletion_scheduled_at", "is_active"])
@@ -100,6 +103,8 @@ def purge_due_accounts(now=None, dry_run: bool = False) -> dict:
         # Belt and braces: team accounts cannot schedule this themselves.
         is_staff=False,
         is_superuser=False,
+        # Archiving promises nothing is erased until someone chooses to.
+        archived_at__isnull=True,
     ).order_by("pk")
 
     deleted = failed = 0

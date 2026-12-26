@@ -499,17 +499,28 @@ def filter_precon_queryset(params: Mapping[str, Any]):
     return qs
 
 
-def _public_assignments_qs():
+def public_assignments_queryset():
+    """Assignments the public site lists: approved, consenting, with a price.
+
+    The one definition of an assignment's publish rules, used by /assignments
+    (unified listings) and listing-submissions/public/?purpose=assignment.
+    Listings without photos are included (the /assignments grid shows them).
+    """
     return (
         ListingSubmission.objects.filter(
             status=ListingSubmission.Status.APPROVED,
             publication_consent=True,
             purpose=ListingSubmission.Purpose.ASSIGNMENT,
             asking_price__isnull=False,
+            # Hidden while the seller's account is archived (accounts/archive.py).
+            submitted_by__archived_at__isnull=True,
         )
         .prefetch_related("media")
         .order_by("-reviewed_at", "-submitted_at", "-id")
     )
+
+
+_public_assignments_qs = public_assignments_queryset
 
 
 def filter_assignment_queryset(params: Mapping[str, Any]):

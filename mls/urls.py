@@ -13,7 +13,9 @@ from .views_estate import (
 from .views_ai import AIAssistAPIView, AISearchParseAPIView
 from .views_activity import PreconActivityAPIView, StudioActivityAPIView
 from .views_user_activity import (
+    StudioUserArchiveAPIView,
     StudioUserDeletePreviewAPIView,
+    StudioUserRestoreAPIView,
     StudioUserDirectoryAPIView,
     StudioUserExportAPIView,
     StudioUserProfileAPIView,
@@ -112,6 +114,8 @@ urlpatterns = [
     path('listing-submissions/public/<int:pk>/document/', PublicListingSubmissionDocumentAPIView.as_view(), name='listing-submission-public-document'),
     path('listing-submissions/<int:pk>/', ListingSubmissionDetailAPIView.as_view(), name='listing-submission-detail'),
     path('listing-submissions/<int:pk>/media/', ListingSubmissionMediaUploadAPIView.as_view(), name='listing-submission-media'),
+    path('listing-submissions/<int:pk>/media/<int:media_id>/', ListingSubmissionMediaDeleteAPIView.as_view(), name='listing-submission-media-delete'),
+    path('listing-submissions/<int:pk>/copy/', ListingSubmissionCopyAPIView.as_view(), name='listing-submission-copy'),
     path('listing-submissions/<int:pk>/submit/', ListingSubmissionSubmitAPIView.as_view(), name='listing-submission-submit'),
     path('listing-submissions/<int:pk>/withdraw/', ListingSubmissionWithdrawAPIView.as_view(), name='listing-submission-withdraw'),
     path('listing-submissions/<int:pk>/withdraw/cancel/', ListingSubmissionWithdrawCancelAPIView.as_view(), name='listing-submission-withdraw-cancel'),
@@ -141,6 +145,8 @@ urlpatterns = [
     path('studio/users/<int:pk>/', StudioUserProfileAPIView.as_view(), name='studio-user-profile'),
     path('studio/users/<int:pk>/timeline/', StudioUserTimelineAPIView.as_view(), name='studio-user-timeline'),
     path('studio/users/<int:pk>/delete-preview/', StudioUserDeletePreviewAPIView.as_view(), name='studio-user-delete-preview'),
+    path('studio/users/<int:pk>/archive/', StudioUserArchiveAPIView.as_view(), name='studio-user-archive'),
+    path('studio/users/<int:pk>/restore/', StudioUserRestoreAPIView.as_view(), name='studio-user-restore'),
     path('studio/featured/', StudioFeaturedAPIView.as_view(), name='studio-featured'),
     path('studio/high-return/', StudioHighReturnAPIView.as_view(), name='studio-high-return'),
     path('studio/rail-pins/<slug:rail>/', StudioRailPinsAPIView.as_view(), name='studio-rail-pins'),

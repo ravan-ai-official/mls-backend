@@ -5,8 +5,9 @@ endpoints follow ONE person: who they are, how engaged they are, what they are
 looking for (cities, prices, home types), the devices they use, what they
 saved, the leads they sent, and every event they left, paginated.
 
-Customers module: reads need customers.view, the CSV export customers.export
-and erasing an account customers.delete. Events come from the tables the site
+Customers module: reads need customers.view, the CSV export customers.export,
+archiving or restoring an account customers.delete, and erasing one for good
+customers.permanent_delete (plus re-authentication). Events come from the tables the site
 already writes (listing views, searches, pre-con clicks, assistant questions,
 favourites, saved searches, alerts, inquiries, submissions).
 """
@@ -45,7 +46,9 @@ from mls.models import (
 )
 from mls.views_activity import _email, _property_snapshot, _props_by_key
 from access.audit import record
-from access.permissions import ModulePermission, denied_message, user_has
+from access.permissions import ModulePermission, denied_message, holds_owner_role, is_owner, user_has
+from access.services import active_owner_count
+from accounts.archive import archive_account, restore_account
 
 try:
     from homepage.models import NearbyAlert, NewsletterSubscriber
@@ -113,6 +116,8 @@ def _account(user) -> dict:
         # also False while a deleted account waits out its grace period.
         "email_verified": bool(user.is_active or user.deletion_scheduled_at),
         "deletion_scheduled_at": _iso(user.deletion_scheduled_at),
+        # Archived from Studio (accounts/archive.py): can't sign in, listings hidden.
+        "archived_at": _iso(getattr(user, "archived_at", None)),
         "is_staff": bool(user.is_staff),
         "avatar_url": getattr(user, "avatar_url", None) or None,
         "providers": _providers(user),
@@ -157,15 +162,21 @@ def _count_all(model):
 
 
 def _directory_queryset(params, now):
-    """Users matching the Studio directory's ``q`` / ``segment`` / ``sort``.
+    """Users matching the Studio directory's ``status`` / ``q`` / ``segment`` / ``sort``.
 
     Shared by the paged list and the CSV export, so an export always holds
-    exactly the rows the list shows. Returns ``(queryset, active7, active30)``.
+    exactly the rows the list shows. ``status`` is ``active`` (the default:
+    archived accounts are hidden) or ``archived``. Returns
+    ``(queryset, active7, active30)``.
     """
     since30 = now - timedelta(days=30)
     since7 = now - timedelta(days=7)
 
     qs = User.objects.all()
+    if directory_status(params) == "archived":
+        qs = qs.filter(archived_at__isnull=False)
+    else:
+        qs = qs.filter(archived_at__isnull=True)
     query = (params.get("q") or "").strip()[:120]
     if query:
         filters = (
@@ -228,6 +239,11 @@ def _directory_queryset(params, now):
     return qs, active7, active30
 
 
+def directory_status(params) -> str:
+    """``archived`` or ``active`` (anything else means active)."""
+    return "archived" if (params.get("status") or "").strip().lower() == "archived" else "active"
+
+
 def _activity_row(user) -> dict:
     """The directory's per-user engagement columns (needs the annotations above)."""
     seen = [
@@ -249,9 +265,11 @@ def _activity_row(user) -> dict:
 
 
 class StudioUserDirectoryAPIView(APIView):
-    """GET /api/mls/studio/users/?q=&sort=active|recent|joined|views&segment=&page=
+    """GET /api/mls/studio/users/?status=active|archived&q=&sort=active|recent|joined|views&segment=&page=
 
     One row per account with last sign-in, last activity and 30-day engagement.
+    ``status`` defaults to ``active``: archived accounts show only under
+    ``archived``. The summary counts active accounts, plus ``archived``.
     ``segment``: ``active7`` (did something in 7 days), ``new7`` (joined in 7
     days), ``leads`` (sent an inquiry), ``dormant`` (nothing in 30 days).
     """
@@ -268,9 +286,11 @@ class StudioUserDirectoryAPIView(APIView):
         page = paginator.paginate_queryset(qs, request, view=self)
         rows = [{**_account(user), **_activity_row(user)} for user in page]
         response = paginator.get_paginated_response(rows)
+        active_users = User.objects.filter(archived_at__isnull=True)
         response.data["summary"] = {
-            "total": User.objects.count(),
-            "new_7d": User.objects.filter(date_joined__gte=since7).count(),
+            "total": active_users.count(),
+            "archived": User.objects.filter(archived_at__isnull=False).count(),
+            "new_7d": active_users.filter(date_joined__gte=since7).count(),
             "active_7d": len(active7),
             "active_30d": len(active30),
             "with_leads": PropertyInquiry.objects.filter(user__isnull=False).values("user").distinct().count(),
@@ -300,6 +320,7 @@ EXPORT_COLUMNS = (
     ("Saved searches", lambda u, a: a["saved_searches_total"]),
     ("Inquiries", lambda u, a: a["inquiries_total"]),
     ("Account deleted on", lambda u, a: _local(u.deletion_scheduled_at)),
+    ("Archived on", lambda u, a: _local(u.archived_at)),
 )
 
 
@@ -331,7 +352,7 @@ class _Echo:
 
 
 class StudioUserExportAPIView(APIView):
-    """GET /api/mls/studio/users/export/?q=&segment=&sort=
+    """GET /api/mls/studio/users/export/?status=&q=&segment=&sort=
 
     The user directory as a CSV download, with the same filters as the list
     and every page, not just the one on screen. Needs customers.export; each
@@ -356,7 +377,7 @@ class StudioUserExportAPIView(APIView):
             module="customers",
             metadata={
                 "format": "csv",
-                "filters": {key: request.query_params.get(key, "") for key in ("q", "segment", "sort")},
+                "filters": {key: request.query_params.get(key, "") for key in ("status", "q", "segment", "sort")},
             },
         )
 
@@ -429,6 +450,12 @@ def _filter_label(filters: dict) -> str:
 
 
 TEAM_NEEDS_ADMIN = "Only a full admin can delete a team account."
+TEAM_NEEDS_OWNER = {
+    "archive": "Only the Owner can archive a team account.",
+    "restore": "Only the Owner can restore a team account.",
+}
+LAST_ADMIN = "This is the only admin account. Make someone else an admin first."
+LAST_OWNER = "This is the only active Owner. Make someone else an Owner first."
 
 
 def is_team_account(user) -> bool:
@@ -445,20 +472,53 @@ def account_role(user) -> str:
     return "member"
 
 
-def deletion_refusal(actor, user) -> str | None:
-    """Why ``actor`` may not delete ``user`` from Studio, or None.
+def _acts_as_owner(actor) -> bool:
+    return bool(getattr(actor, "is_superuser", False) or is_owner(actor))
 
-    Full admins (superusers) delete anyone; other staff delete members only.
-    Nobody deletes themselves here (Account -> Delete keeps the 30-day grace),
-    and the last active full admin always stays.
+
+def _last_owner_refusal(user) -> str | None:
+    """Refusal if ``user`` is the last active full admin / Owner, else None.
+
+    An archived account is already out of the count, so erasing it never
+    leaves the Studio without an Owner.
+    """
+    if getattr(user, "archived_at", None) is not None:
+        return None
+    if user.is_superuser and not (
+        User.objects.filter(is_superuser=True, is_active=True, archived_at__isnull=True).exclude(pk=user.pk).exists()
+    ):
+        return LAST_ADMIN
+    if holds_owner_role(user) and active_owner_count(exclude=user) == 0:
+        return LAST_OWNER
+    return None
+
+
+def account_action_refusal(actor, user, verb: str = "delete") -> str | None:
+    """Why ``actor`` may not ``verb`` (delete, archive, restore) ``user``, or None.
+
+    The Owner (or a full admin) acts on anyone; other staff act on members
+    only. Nobody archives or deletes themselves here (Account -> Delete keeps
+    the 30-day grace), and the last active Owner / full admin always stays.
+    Permission codes are checked separately.
     """
     if user.pk == actor.pk:
-        return "You can't delete your own account here. Use Account → Delete account instead."
-    if is_team_account(user) and not actor.is_superuser:
-        return TEAM_NEEDS_ADMIN
-    if user.is_superuser and not User.objects.filter(is_superuser=True, is_active=True).exclude(pk=user.pk).exists():
-        return "This is the only admin account. Make someone else an admin first."
+        if verb == "delete":
+            return "You can't delete your own account here. Use Account → Delete account instead."
+        return f"You can't {verb} your own account."
+    if is_team_account(user) and not _acts_as_owner(actor):
+        return TEAM_NEEDS_OWNER.get(verb, TEAM_NEEDS_ADMIN)
+    if verb != "restore":
+        return _last_owner_refusal(user)
     return None
+
+
+def deletion_refusal(actor, user) -> str | None:
+    """Why ``actor`` may not permanently delete ``user`` from Studio, or None."""
+    return account_action_refusal(actor, user, "delete")
+
+
+def _refusal_status(refusal: str) -> int:
+    return 403 if refusal == TEAM_NEEDS_ADMIN or refusal in TEAM_NEEDS_OWNER.values() else 400
 
 
 def deletion_recipients(user):
@@ -476,12 +536,17 @@ def _person(user) -> dict:
 
 
 class StudioUserDeletePreviewAPIView(APIView):
-    """GET /api/mls/studio/users/<id>/delete-preview/ — what deleting would do.
+    """GET /api/mls/studio/users/<id>/delete-preview/ — what archiving or deleting would do.
 
-    Whether you may delete the account (and why not), whether it is a team
-    account (the dialog then asks for their email), how many listings move and
-    to whom they can go, and how many blog posts lose their author.
-    Needs customers.view; ``can_delete`` is false without customers.delete.
+    ``archived`` (and ``archived_at``); ``can_archive`` / ``archive_reason``
+    (customers.delete; false once archived); ``can_restore`` /
+    ``restore_reason`` (customers.delete; only when archived);
+    ``can_permanently_delete`` / ``permanent_delete_reason``
+    (customers.permanent_delete; works on active and archived accounts).
+    ``can_delete`` / ``reason`` mirror the permanent-delete pair for older
+    clients. Also: whether it is a team account (the delete dialog then asks
+    for their email), how many listings move and to whom they can go, and how
+    many blog posts lose their author. Needs customers.view.
     """
 
     permission_classes = [ModulePermission]
@@ -495,14 +560,33 @@ class StudioUserDeletePreviewAPIView(APIView):
 
         listings = ListingSubmission.objects.filter(submitted_by=user)
         live = listings.filter(status=ListingSubmission.Status.APPROVED).count()
-        refusal = deletion_refusal(request.user, user)
-        if refusal is None and not user_has(request.user, "customers.delete"):
-            refusal = denied_message("customers.delete")
+        archived = user.archived_at is not None
+
+        def reason_for(verb, code):
+            if not user_has(request.user, code):
+                return denied_message(code)
+            return account_action_refusal(request.user, user, verb)
+
+        delete_reason = reason_for("delete", "customers.permanent_delete")
+        if archived:
+            archive_reason = "This account is already archived."
+            restore_reason = reason_for("restore", "customers.delete")
+        else:
+            archive_reason = reason_for("archive", "customers.delete")
+            restore_reason = "This account isn't archived."
         recipients = [_person(member) for member in deletion_recipients(user)[:200]]
         return Response(
             {
-                "can_delete": refusal is None,
-                "reason": refusal,
+                "archived": archived,
+                "archived_at": _iso(user.archived_at),
+                "can_archive": archive_reason is None,
+                "archive_reason": archive_reason,
+                "can_restore": restore_reason is None,
+                "restore_reason": restore_reason,
+                "can_permanently_delete": delete_reason is None,
+                "permanent_delete_reason": delete_reason,
+                "can_delete": delete_reason is None,
+                "reason": delete_reason,
                 "is_team": is_team_account(user),
                 "role": account_role(user),
                 "name": user.full_name or user.email,
@@ -516,19 +600,105 @@ class StudioUserDeletePreviewAPIView(APIView):
         )
 
 
-class StudioUserProfileAPIView(APIView):
-    """GET /api/mls/studio/users/<id>/?days=90 — everything about one account.
+def _hidden_listing_count(user) -> int:
+    return ListingSubmission.objects.filter(
+        submitted_by=user, status=ListingSubmission.Status.APPROVED, publication_consent=True
+    ).count()
 
-    DELETE erases an account at once (no grace period): their saved homes,
-    searches, alerts and notes go with it; their submitted listings move to a
-    team member; inquiries, analytics and blog posts stay, detached. Full
-    admins delete anyone but themselves and the last admin; other staff delete
-    members only. Every deletion is recorded in AccountDeletionLog and the
-    audit log. GET needs customers.view, DELETE customers.delete.
+
+class StudioUserArchiveAPIView(APIView):
+    """POST /api/mls/studio/users/<id>/archive/ — archive an account (reversible).
+
+    They can't sign in and every token they hold stops working, their listings
+    are hidden from the public site and alerts stop. Nothing is erased; see
+    accounts/archive.py. Same refusals as deleting (not yourself, team
+    accounts only by the Owner, never the last active Owner). Needs
+    customers.delete; audited as ``customers.archive``.
     """
 
     permission_classes = [ModulePermission]
     access_module = "customers"
+    access_actions = {"POST": "delete"}
+
+    def post(self, request, pk):
+        user = User.objects.filter(pk=pk).first()
+        if user is None:
+            return Response({"error": "User not found."}, status=404)
+        if user.archived_at is not None:
+            return Response({"error": "This account is already archived."}, status=400)
+        refusal = account_action_refusal(request.user, user, "archive")
+        if refusal:
+            return Response({"error": refusal}, status=_refusal_status(refusal))
+        hidden = _hidden_listing_count(user)
+        archive_account(user, actor=request.user)
+        record(
+            request,
+            action="customers.archive",
+            module="customers",
+            target_type="accounts.user",
+            target_id=str(user.pk),
+            target_repr=user.email or "",
+            changes={"archived": {"from": False, "to": True}},
+            metadata={"role": account_role(user), "listings_hidden": hidden},
+        )
+        return Response({"archived": True, "archived_at": _iso(user.archived_at), "listings_hidden": hidden})
+
+
+class StudioUserRestoreAPIView(APIView):
+    """POST /api/mls/studio/users/<id>/restore/ — undo an archive.
+
+    They can sign in again (old sessions stay ended), their listings return
+    and alerts resume. Needs customers.delete; audited as ``customers.restore``.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "customers"
+    access_actions = {"POST": "delete"}
+
+    def post(self, request, pk):
+        user = User.objects.filter(pk=pk).first()
+        if user is None:
+            return Response({"error": "User not found."}, status=404)
+        if user.archived_at is None:
+            return Response({"error": "This account isn't archived."}, status=400)
+        refusal = account_action_refusal(request.user, user, "restore")
+        if refusal:
+            return Response({"error": refusal}, status=_refusal_status(refusal))
+        archived_at = user.archived_at
+        restore_account(user, actor=request.user)
+        record(
+            request,
+            action="customers.restore",
+            module="customers",
+            target_type="accounts.user",
+            target_id=str(user.pk),
+            target_repr=user.email or "",
+            changes={"archived": {"from": True, "to": False}},
+            metadata={"role": account_role(user), "archived_at": _iso(archived_at),
+                      "listings_restored": _hidden_listing_count(user)},
+        )
+        return Response({"archived": False, "archived_at": None})
+
+
+class StudioUserProfileAPIView(APIView):
+    """GET /api/mls/studio/users/<id>/?days=90 — everything about one account.
+
+    DELETE permanently erases an account at once (no grace period), active or
+    archived: their saved homes, searches, alerts and notes go with it; their
+    submitted listings move to a team member; inquiries, analytics and blog
+    posts stay, detached. The Owner deletes anyone but themselves and the last
+    Owner; other staff delete members only. Every deletion is recorded in
+    AccountDeletionLog and the audit log. GET needs customers.view; DELETE
+    needs customers.permanent_delete and, as a sensitive action, a fresh
+    re-authentication (X-Reauth-Token, see access.permissions.require_reauth).
+    Archiving (StudioUserArchiveAPIView) is the everyday alternative.
+    """
+
+    permission_classes = [ModulePermission]
+    access_module = "customers"
+    # permanent_delete is in SENSITIVE_ACTIONS, so ModulePermission also asks
+    # for re-authentication (403 reauth_required) when ACCESS_REQUIRE_REAUTH.
+    access_actions = {"DELETE": "permanent_delete"}
 
     def delete(self, request, pk):
         """Erase the account now. Body (or query): ``transfer_to`` (team member
@@ -539,7 +709,7 @@ class StudioUserProfileAPIView(APIView):
             return Response({"error": "User not found."}, status=404)
         refusal = deletion_refusal(request.user, user)
         if refusal:
-            return Response({"error": refusal}, status=403 if refusal == TEAM_NEEDS_ADMIN else 400)
+            return Response({"error": refusal}, status=_refusal_status(refusal))
 
         data = request.data if isinstance(request.data, dict) else {}
         team = is_team_account(user)
@@ -582,6 +752,7 @@ class StudioUserProfileAPIView(APIView):
             user_id = user.pk
             deleted_email = user.email or ""
             deleted_role = account_role(user)
+            was_archived = user.archived_at is not None
             user.delete()
         record(
             request,
@@ -592,6 +763,7 @@ class StudioUserProfileAPIView(APIView):
             target_repr=deleted_email,
             metadata={
                 "role": deleted_role,
+                "was_archived": was_archived,
                 "listings_moved": moved,
                 "moved_to": recipient.pk if recipient else None,
                 "blog_posts_unassigned": posts,

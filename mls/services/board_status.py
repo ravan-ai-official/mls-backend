@@ -103,6 +103,7 @@ def apply_board_statuses(statuses: dict[str, str], *, clear_missing: bool = Fals
     number the board no longer lists are cleared (a full pass only: an
     incremental fetch sees just the recent changes)."""
     by_status: dict[str, list[int]] = defaultdict(list)
+    previous: dict[int, str | None] = {}
     stale: list[int] = []
     rows = (
         Property.objects.filter(_on_market_q())
@@ -122,15 +123,31 @@ def apply_board_statuses(statuses: dict[str, str], *, clear_missing: bool = Fals
             continue
         if found != current:
             by_status[found].append(pk)
+            previous[pk] = current
 
     updated = 0
     for status, pks in by_status.items():
         for start in range(0, len(pks), _UPDATE_CHUNK):
-            updated += Property.objects.filter(pk__in=pks[start : start + _UPDATE_CHUNK]).update(mls_status=status)
+            chunk = pks[start : start + _UPDATE_CHUNK]
+            updated += Property.objects.filter(pk__in=chunk).update(mls_status=status)
+            _record_board_events(chunk, previous)
     cleared = 0
     for start in range(0, len(stale), _UPDATE_CHUNK):
         cleared += Property.objects.filter(pk__in=stale[start : start + _UPDATE_CHUNK]).update(mls_status=None)
     return {"fetched": len(statuses), "updated": updated, "cleared": cleared}
+
+
+def _record_board_events(pks: list[int], previous: dict[int, str | None]) -> None:
+    """A new board status ("Sold Conditional", "Deal Fell Through", ...) is a
+    listing event. ``.update()`` skips model hooks, so record it here."""
+    from mls.services.listing_events import STATE_FIELDS, EventBuffer
+
+    events = EventBuffer("board")
+    for row in Property.objects.filter(pk__in=pks).values("pk", *STATE_FIELDS):
+        before = dict(row)
+        before["mls_status"] = previous.get(row["pk"])
+        events.add(row, before)
+    events.save()
 
 
 def sync_board_statuses(*, full: bool = False, since_hours: int = 3) -> dict:

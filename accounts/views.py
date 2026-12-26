@@ -128,10 +128,19 @@ SUSPENDED_DETAIL = {'detail': 'This account is suspended.', 'code': 'account_sus
 
 
 def refuse_suspended(user, request=None, method='password'):
-    """403 {"detail", "code": "account_suspended"} for a suspended account (audited)."""
+    """403 for a suspended (``account_suspended``) or archived
+    (``account_archived``, accounts/archive.py) account, audited.
+
+    Every sign-in route reaches this before tokens are issued.
+    """
     if getattr(user, 'suspended_at', None) is not None:
         _audit_failed_login(request, user.email, 'suspended', user=user, method=method)
         raise PermissionDenied(dict(SUSPENDED_DETAIL), code='account_suspended')
+    if getattr(user, 'archived_at', None) is not None:
+        from .archive import ARCHIVED_CODE, ARCHIVED_DETAIL
+
+        _audit_failed_login(request, user.email, 'archived', user=user, method=method)
+        raise PermissionDenied(dict(ARCHIVED_DETAIL), code=ARCHIVED_CODE)
 
 
 def get_tokens_for_user(user, request=None, *, mfa=False, method='password', first_factor=None):

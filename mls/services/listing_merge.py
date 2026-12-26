@@ -176,17 +176,23 @@ def enrich_from_ampre(properties) -> int:
         logger.warning("AMPRE enrichment skipped: %s", exc)
         return 0
 
+    from mls.services.listing_events import EventBuffer, tracked_state
+
     to_save = []
     fields: set[str] = set()
+    events = EventBuffer("ampre")
     for mls, row in rows.items():
         values = map_ampre_row(row)
         for prop in by_mls.get(mls, []):
+            before = tracked_state(prop)
             changed = apply_supplement(prop, values)
             # AMPRE may fill the TransactionType or style DDF lacked.
             changed += classify_property(prop)
             if changed:
                 fields.update(changed)
                 to_save.append(prop)
+                events.add(prop, before)
     if to_save:
         Property.objects.bulk_update(to_save, sorted(fields), batch_size=500)
+        events.save()
     return len(to_save)

@@ -25,6 +25,12 @@ from mls.services.ampre_media import (
     is_trreb_property,
     refresh_property_media_from_ampre,
 )
+from mls.services.listing_events import (
+    EventBuffer,
+    clear_reverted_sale,
+    status_update_allowed,
+    tracked_state,
+)
 from mls.services.listing_merge import apply_primary, apply_supplement
 from mls.services.listing_classify import classify_property
 from mls.services.listing_refresh import SELECT_FIELDS_EXTENDED
@@ -401,6 +407,7 @@ class Command(BaseCommand):
         update_fields: set[str] = set()
         media_candidates: list[Property] = []
         created = updated = skipped = media_filled = 0
+        events = EventBuffer("ampre")
 
         for ampre_key, row in keyed.items():
             defaults = map_ampre_inactive(row)
@@ -413,12 +420,21 @@ class Command(BaseCommand):
                 old_mt = existing.modification_timestamp
                 # Skip property-field write when upstream has not moved,
                 # but still queue the row for empty-gallery media fill.
+                # (A reactivated row still holding its old sale price/date
+                # is not "unchanged": the sale fell through and is cleared.)
+                stale_sale = (
+                    (defaults.get("standard_status") or "").strip().lower() == "active"
+                    and defaults.get("close_price") is None
+                    and not defaults.get("close_date")
+                    and (existing.close_price is not None or existing.close_date)
+                )
                 if (
                     old_mt is not None
                     and new_mt is not None
                     and old_mt == new_mt
                     and (existing.standard_status or "")
                     == (defaults.get("standard_status") or "")
+                    and not stale_sale
                 ):
                     skipped += 1
                     media_candidates.append(existing)
@@ -427,23 +443,37 @@ class Command(BaseCommand):
                 values = {
                     k: v for k, v in defaults.items() if k != "category_type"
                 }
+                before = tracked_state(existing)
                 status = (values.get("standard_status") or "").strip().lower()
                 if status == "active":
                     # DDF owns active rows: AMPRE moves status/price/time
                     # forward and fills gaps, but never blanks DDF values.
-                    changed = apply_primary(
-                        existing,
-                        {k: values.get(k) for k in _AMPRE_STATUS_FIELDS},
-                    )
+                    # An AMPRE record older than the row's off-market status
+                    # doesn't reopen it (mls/services/listing_events.py).
+                    if status_update_allowed(
+                        existing, values.get("standard_status"), new_mt, source="ampre"
+                    ):
+                        changed = apply_primary(
+                            existing,
+                            {k: values.get(k) for k in _AMPRE_STATUS_FIELDS},
+                        )
+                        # Back on the market with no sale: the sale fell
+                        # through, so its old price/date go.
+                        changed += clear_reverted_sale(existing, values)
+                    else:
+                        changed = []
                     changed += apply_supplement(existing, values)
                 else:
                     # Closed / de-listed: AMPRE is the only live source, so
-                    # its values win, but a blank still never erases data.
+                    # its values win, but a blank still never erases data
+                    # (except a sale AMPRE no longer reports).
                     changed = apply_primary(existing, values)
+                    changed += clear_reverted_sale(existing, values)
                 changed += classify_property(existing)
                 if changed:
                     update_fields.update(changed)
                     to_update.append(existing)
+                    events.add(existing, before)
                     updated += 1
                 else:
                     skipped += 1
@@ -464,6 +494,12 @@ class Command(BaseCommand):
                 fields=sorted(update_fields),
                 batch_size=1000,
             )
+
+        # bulk_create / bulk_update bypass model signals, so the events for
+        # this page are recorded here, after the rows are written.
+        for prop in to_create:
+            events.add(prop, None)
+        events.save()
 
         if skip_media or not media_candidates:
             return created, updated, skipped, media_filled

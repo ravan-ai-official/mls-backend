@@ -906,7 +906,8 @@ class ListingSubmissionAdmin(admin.ModelAdmin):
     )
     readonly_fields = (
         "submitted_by", "submitted_at", "created_at", "updated_at", "reviewed_at",
-        "submitted_ip", "submitted_user_agent",
+        "submitted_ip", "submitted_user_agent", "status_changed_at", "status_before_archive",
+        "archived_for_withdrawal",
     )
     # PreComProperty has thousands of rows; a raw id avoids a giant <select>.
     raw_id_fields = ("precon_property",)
@@ -927,31 +928,85 @@ class ListingSubmissionAdmin(admin.ModelAdmin):
             "contact_name", "contact_email", "contact_phone", "ownership_confirmed",
             "publication_consent",
         )}),
-        ("Review", {"fields": ("review_note", "reviewed_by", "reviewed_at")}),
+        ("Review", {"fields": ("review_note", "reviewed_by", "reviewed_at", "status_changed_at")}),
+        ("Withdrawal", {"classes": ("collapse",), "fields": (
+            "withdrawal_requested_at", "withdrawal_reason", "archived_for_withdrawal", "status_before_archive",
+        )}),
     )
     actions = ("mark_under_review", "mark_needs_changes", "approve", "reject")
 
     def save_model(self, request, obj, form, change):
         if change and "status" in form.changed_data:
             obj.reviewed_by = request.user
-            obj.reviewed_at = timezone.now()
+            obj.status_changed_at = timezone.now()
+            # reviewed_at is the public "published" date: archiving or
+            # restoring from the archive keeps it (submission_transitions).
+            restoring = form.initial.get("status") == ListingSubmission.Status.ARCHIVED
+            if obj.reviewed_at is None or not (restoring or obj.status == ListingSubmission.Status.ARCHIVED):
+                obj.reviewed_at = timezone.now()
         super().save_model(request, obj, form, change)
+
+    def _bulk_decide(self, request, queryset, decision):
+        """Run each row through the Studio's decision path (submission_transitions).
+
+        Same status rules, emails, geocoding and reviewed fields as the Studio,
+        and the same Studio permissions (access.permissions). Rows the rules or
+        the user's permissions don't allow are skipped and counted.
+        """
+        from access.permissions import effective_permissions
+        from mls.services import submission_transitions as transitions
+
+        perms = effective_permissions(request.user)
+        if "submissions.edit" not in perms:
+            self.message_user(
+                request, "You don't have permission to review listing submissions.", level=messages.ERROR
+            )
+            return
+        done = denied = invalid = 0
+        reasons: set[str] = set()
+        for submission in queryset.select_related("precon_property"):
+            missing = [code for code in transitions.decision_permissions(submission.status, decision) if code not in perms]
+            if missing:
+                denied += 1
+                continue
+            try:
+                transitions.apply_decision(submission, decision, actor=request.user)
+            except transitions.TransitionError as error:
+                invalid += 1
+                reasons.add(error.message)
+                continue
+            done += 1
+        label = ListingSubmission.Status(decision).label.lower()
+        if done:
+            self.message_user(request, f"{done} submission(s) moved to {label}.", level=messages.SUCCESS)
+        if invalid:
+            self.message_user(
+                request,
+                f"{invalid} skipped by the review rules: {' '.join(sorted(reasons))}",
+                level=messages.WARNING,
+            )
+        if denied:
+            self.message_user(
+                request, f"{denied} skipped: your Studio role can't make that change.", level=messages.WARNING
+            )
 
     @admin.action(description="Mark selected submissions under review")
     def mark_under_review(self, request, queryset):
-        queryset.update(status=ListingSubmission.Status.UNDER_REVIEW, reviewed_by=request.user, reviewed_at=timezone.now())
+        self._bulk_decide(request, queryset, ListingSubmission.Status.UNDER_REVIEW)
 
-    @admin.action(description="Request changes for selected submissions")
+    @admin.action(description="Request changes (needs a note: use the Studio)")
     def mark_needs_changes(self, request, queryset):
-        queryset.update(status=ListingSubmission.Status.NEEDS_CHANGES, reviewed_by=request.user, reviewed_at=timezone.now())
+        # Needs a note to the seller, which a bulk action can't give: every row
+        # is skipped with that reason. Kept so the rule is explained here.
+        self._bulk_decide(request, queryset, ListingSubmission.Status.NEEDS_CHANGES)
 
     @admin.action(description="Approve selected submissions for public listing")
     def approve(self, request, queryset):
-        queryset.update(status=ListingSubmission.Status.APPROVED, reviewed_by=request.user, reviewed_at=timezone.now())
+        self._bulk_decide(request, queryset, ListingSubmission.Status.APPROVED)
 
-    @admin.action(description="Reject selected submissions")
+    @admin.action(description="Reject (needs a note: use the Studio)")
     def reject(self, request, queryset):
-        queryset.update(status=ListingSubmission.Status.REJECTED, reviewed_by=request.user, reviewed_at=timezone.now())
+        self._bulk_decide(request, queryset, ListingSubmission.Status.REJECTED)
 
 
 class EstateUnitTypeInline(admin.TabularInline):

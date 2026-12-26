@@ -27,32 +27,25 @@ def record_property_snapshot(property_instance) -> None:
 
     Board ModificationTimestamp-only bumps must not create history rows — those
     produced duplicate identical Buy/Sell History lines in the UI.
+
+    For writers that don't know the row's earlier values; feed syncs use
+    mls/services/listing_events.py (EventBuffer) with the before-state.
     """
-    from mls.models import PropertySnapshot  # local import avoids circular models↔helpers
+    from mls.services.listing_events import EVENT_FIELDS, EventBuffer, latest_snapshots, tracked_state
 
     try:
         key = property_instance.listing_key
         if not key:
             return
-        last = (
-            PropertySnapshot.objects.filter(listing_key=key)
-            .order_by("-created_at")
-            .first()
-        )
-        lp = property_instance.list_price
-        st = (property_instance.standard_status or "").strip()
-        mt = _aware_utc(property_instance.modification_timestamp)
-        if last:
-            same_price = last.list_price == lp
-            same_status = (last.standard_status or "") == st
-            if same_price and same_status:
-                return
-        PropertySnapshot.objects.create(
-            listing_key=key,
-            list_price=lp,
-            standard_status=st,
-            source_modification_timestamp=mt,
-        )
+        last = latest_snapshots([key]).get(key)
+        before = None
+        if last is not None:
+            before = tracked_state(property_instance)
+            before.update({field: getattr(last, field, None) for field in EVENT_FIELDS})
+            before["modification_timestamp"] = last.source_modification_timestamp
+        buffer = EventBuffer("legacy")
+        buffer.add(property_instance, before)
+        buffer.save()
     except Exception as e:
         logger.warning("record_property_snapshot failed: %s", e)
 

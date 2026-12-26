@@ -41,7 +41,8 @@ from mls.serializers_studio import (
 from mls.services.assignment_geocode import ensure_assignment_coordinates, refresh_assignment_coordinates
 from mls.services.precon_geocode import ensure_precon_coordinates
 from mls.services.precon_search_index import sync_precon_search_fields
-from mls.services.submission_notifications import send_owner_withdrawal_email, send_submission_decision_email
+from mls.services import submission_transitions as transitions
+from mls.services.submission_notifications import send_owner_withdrawal_email
 from access.permissions import ModulePermission, check, require
 
 logger = logging.getLogger(__name__)
@@ -324,48 +325,15 @@ QUEUE_FILTERS = {
     "archived": [Status.ARCHIVED],
 }
 
-# Which decisions a reviewer may make from each status.
-ALLOWED_DECISIONS = {
-    Status.SUBMITTED: {Status.UNDER_REVIEW, Status.NEEDS_CHANGES, Status.APPROVED, Status.REJECTED},
-    Status.UNDER_REVIEW: {Status.NEEDS_CHANGES, Status.APPROVED, Status.REJECTED},
-    Status.NEEDS_CHANGES: {Status.APPROVED, Status.REJECTED},
-    # Unpublishing an approved listing, or sending it back for edits.
-    Status.APPROVED: {Status.NEEDS_CHANGES, Status.REJECTED},
-    Status.REJECTED: {Status.UNDER_REVIEW},
-    # Restore an archived listing: straight back live, or back into review.
-    Status.ARCHIVED: {Status.APPROVED, Status.UNDER_REVIEW},
-}
-NOTE_REQUIRED = {Status.NEEDS_CHANGES, Status.REJECTED}
+# Transition rules live in mls/services/submission_transitions.py, shared
+# with the Django admin actions. The names below are kept for callers.
+ALLOWED_DECISIONS = transitions.ALLOWED_DECISIONS
+NOTE_REQUIRED = transitions.NOTE_REQUIRED
 # Owners' withdrawal requests: listed by request, whatever the status.
 WITHDRAWAL_QUEUE = "withdrawals"
-
-
-def _withdrawal_pending(submission) -> bool:
-    """The owner asked to withdraw and staff haven't deactivated, archived or dismissed it."""
-    return bool(getattr(submission, "withdrawal_requested_at", None)) and submission.status not in (
-        Status.WITHDRAWN,
-        Status.ARCHIVED,
-    )
-
-
-def _pending_withdrawals(queryset):
-    return queryset.filter(withdrawal_requested_at__isnull=False).exclude(status__in=[Status.WITHDRAWN, Status.ARCHIVED])
-
-
-def _allowed_decisions(submission) -> list[str]:
-    """Review decisions, plus Withdraw while the owner's request is pending.
-
-    Staff can archive any listing (it leaves the public site, the record stays).
-    """
-    allowed = set(ALLOWED_DECISIONS.get(submission.status, ()))
-    if submission.status not in (Status.ARCHIVED, Status.DRAFT):
-        allowed.add(Status.ARCHIVED)
-    if _withdrawal_pending(submission):
-        allowed.add(Status.WITHDRAWN)
-        # The owner asked to take it down: deactivate or dismiss the request
-        # before anyone can publish it.
-        allowed.discard(Status.APPROVED)
-    return sorted(allowed)
+_withdrawal_pending = transitions.withdrawal_pending
+_pending_withdrawals = transitions.pending_withdrawals
+_allowed_decisions = transitions.allowed_decisions
 
 
 def _submission_queryset():
@@ -377,18 +345,12 @@ def _submission_queryset():
 def _check_decision(request, current: str, decision: str) -> None:
     """403 unless the user may move a submission from ``current`` to ``decision``.
 
-    Approving publishes (submissions.publish). Deactivating on the owner's
-    request, or moving an approved listing anywhere but the archive,
-    unpublishes (submissions.unpublish). Archiving, and restoring from the
-    archive, needs submissions.archive. Other review moves are edits, which
-    the view's base permission already covers.
+    See ``transitions.decision_permissions``. submissions.edit is the view's
+    base permission already, so only the extra codes are checked here.
     """
-    if Status.ARCHIVED in (decision, current):
-        check(request, "submissions.archive")
-    if decision == Status.APPROVED:
-        check(request, "submissions.publish")
-    elif decision == Status.WITHDRAWN or (current == Status.APPROVED and decision != Status.ARCHIVED):
-        check(request, "submissions.unpublish")
+    for code in transitions.decision_permissions(current, decision):
+        if code != "submissions.edit":
+            check(request, code)
 
 
 class StudioSubmissionListAPIView(APIView):
@@ -422,7 +384,7 @@ class StudioSubmissionListAPIView(APIView):
         }
         counts[WITHDRAWAL_QUEUE] = _pending_withdrawals(base).count()
         if queue == WITHDRAWAL_QUEUE:
-            # Oldest request first: each one is due within 24 hours.
+            # Oldest request first: first asked, first settled.
             qs = _submission_queryset().filter(pk__in=_pending_withdrawals(base).values("pk")).order_by(
                 "withdrawal_requested_at", "id"
             )
@@ -504,56 +466,17 @@ class StudioSubmissionDecisionAPIView(APIView):
         data = serializer.validated_data
         decision = data["status"]
         _check_decision(request, submission.status, decision)
-
-        if decision == Status.APPROVED and _withdrawal_pending(submission):
-            return Response(
-                {"detail": "The owner asked to withdraw this listing. Deactivate it or dismiss the request first."},
-                status=status.HTTP_409_CONFLICT,
+        try:
+            emailed = transitions.apply_decision(
+                submission,
+                decision,
+                actor=request.user,
+                note=data.get("review_note", ""),
+                precon_property=data["precon_property"] if "precon_property" in data else transitions._UNSET,
+                notify=data.get("notify", True),
             )
-        if decision not in _allowed_decisions(submission):
-            return Response(
-                {"detail": f"A {Status(submission.status).label.lower()} submission can't be moved to that status."},
-                status=status.HTTP_409_CONFLICT,
-            )
-        note = data.get("review_note", "").strip()
-        if decision in NOTE_REQUIRED and not note:
-            return Response(
-                {"review_note": ["Tell the submitter what to change or why it was declined."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        was_pending = _withdrawal_pending(submission)
-        restoring = submission.status == Status.ARCHIVED
-        submission.status = decision
-        submission.review_note = note
-        submission.reviewed_by = request.user
-        # reviewed_at doubles as the public "published" date, so approval stamps it last.
-        submission.reviewed_at = timezone.now()
-        fields = ["status", "review_note", "reviewed_by", "reviewed_at", "updated_at"]
-        if "precon_property" in data:
-            submission.precon_property = data["precon_property"]
-            fields.append("precon_property")
-        # Archiving takes the listing off the site, which is what the owner asked
-        # for; restoring an archived listing drops a request it already settled.
-        settles_request = (decision == Status.ARCHIVED and was_pending) or (
-            restoring and submission.withdrawal_requested_at is not None
-        )
-        if settles_request:
-            submission.withdrawal_requested_at = None
-            submission.withdrawal_reason = ""
-            fields += ["withdrawal_requested_at", "withdrawal_reason"]
-        submission.save(update_fields=fields)
-        if decision == Status.APPROVED and submission.purpose == ListingSubmission.Purpose.ASSIGNMENT:
-            # Live now: it needs a pin for map search and "View on map".
-            ensure_assignment_coordinates(submission)
-
-        if decision == Status.ARCHIVED and was_pending:
-            # The owner is always told their request was carried out.
-            emailed = send_owner_withdrawal_email(submission, "archived")
-        elif decision == Status.WITHDRAWN and was_pending:
-            emailed = send_submission_decision_email(submission)
-        else:
-            emailed = send_submission_decision_email(submission) if data.get("notify", True) else False
+        except transitions.TransitionError as error:
+            return Response(error.as_response_data(), status=error.status_code)
         submission = _submission_queryset().get(pk=pk)
         payload = StudioSubmissionDetailSerializer(submission).data
         payload["allowed_decisions"] = _allowed_decisions(submission)
@@ -562,10 +485,11 @@ class StudioSubmissionDecisionAPIView(APIView):
 
 
 class StudioSubmissionWithdrawalDismissAPIView(APIView):
-    """POST: clear an owner's withdrawal request without deactivating the listing.
+    """POST: settle an owner's withdrawal request by keeping the listing.
 
-    For when staff contacted the owner and the listing should stay as it is,
-    so it needs submissions.edit only.
+    A withdrawal-archived listing is restored to the status it had (the same
+    move, rules and permissions as that decision). An older request on a
+    listing that is still up is just cleared: submissions.edit only.
     """
 
     permission_classes = [ModulePermission]
@@ -574,7 +498,12 @@ class StudioSubmissionWithdrawalDismissAPIView(APIView):
 
     def post(self, request, pk):
         submission = get_object_or_404(_submission_queryset().exclude(status=Status.DRAFT), pk=pk)
-        if submission.withdrawal_requested_at is not None:
+        if transitions.archived_for_withdrawal(submission):
+            target = transitions.restore_target(submission)
+            _check_decision(request, submission.status, target)
+            transitions.apply_decision(submission, target, actor=request.user)
+            submission = _submission_queryset().get(pk=pk)
+        elif submission.withdrawal_requested_at is not None:
             submission.withdrawal_requested_at = None
             submission.withdrawal_reason = ""
             submission.save(update_fields=["withdrawal_requested_at", "withdrawal_reason", "updated_at"])

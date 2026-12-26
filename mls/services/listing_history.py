@@ -49,6 +49,16 @@ def _ts(value: Any):
     return value
 
 
+_CLOSED_STATUSES = {"closed", "sold", "leased", "rented"}
+_HIDDEN_STATUSES = {"duplicate", "delete", "deleted"}
+
+
+def _snap_get(snap: Any, field: str):
+    if isinstance(snap, dict):
+        return snap.get(field)
+    return getattr(snap, field, None)
+
+
 def coalesce_snapshots(
     snapshots: list[Any],
     *,
@@ -59,24 +69,41 @@ def coalesce_snapshots(
     Collapse consecutive same price+status snapshots into listing periods.
 
     ``snapshots`` should be oldest-first. Each item needs list_price,
-    standard_status, and preferably source_modification_timestamp (else created_at).
+    standard_status, and preferably event_at / source_modification_timestamp
+    (else created_at). A board milestone (Sold Conditional, Deal Fell
+    Through, Extension) starts a new period; a sold period shows the sale
+    price and ends on the sale date.
     """
     periods: list[dict[str, Any]] = []
     for snap in snapshots:
-        price = getattr(snap, "list_price", None)
-        if isinstance(snap, dict):
-            price = snap.get("list_price")
-            status = (snap.get("standard_status") or "").strip()
-            start = snap.get("source_modification_timestamp") or snap.get("created_at")
-        else:
-            status = (getattr(snap, "standard_status", None) or "").strip()
-            start = getattr(snap, "source_modification_timestamp", None) or getattr(
-                snap, "created_at", None
-            )
+        status = (_snap_get(snap, "standard_status") or "").strip()
+        if status.lower() in _HIDDEN_STATUSES:
+            continue  # an internal hide (cross-board copy), not an event
+        start = (
+            _snap_get(snap, "event_at")
+            or _snap_get(snap, "source_modification_timestamp")
+            or _snap_get(snap, "created_at")
+        )
+        closed = status.lower() in _CLOSED_STATUSES
+        close_price = _snap_get(snap, "close_price")
+        price = close_price if closed and close_price is not None else _snap_get(snap, "list_price")
+        board = None
+        if not closed:
+            board = BOARD_MILESTONES.get(((_snap_get(snap, "mls_status") or "").strip().lower()))
 
         if periods:
             last = periods[-1]
-            if last["_price_key"] == _price_key(price) and last["_status"] == status:
+            if closed and last["_closed"] and last["_status"] == status:
+                # One sale recorded twice (older rows kept no sale price).
+                if close_price is not None:
+                    last["price"] = float(close_price)
+                    last["_price_key"] = _price_key(close_price)
+                continue
+            if (
+                last["_price_key"] == _price_key(price)
+                and last["_status"] == status
+                and last["_board"] == board
+            ):
                 # Same listing period — keep earliest start, ignore MT-only noise.
                 continue
 
@@ -84,10 +111,12 @@ def coalesce_snapshots(
             {
                 "_price_key": _price_key(price),
                 "_status": status,
+                "_board": board,
+                "_closed": closed,
                 "date_start": _ts(start),
                 "date_end": None,
                 "price": float(price) if price is not None else None,
-                "event": event_label(status),
+                "event": board or event_label(status),
                 "standard_status": status or None,
                 "listing_id": listing_id,
                 "listing_key": listing_key,
@@ -95,7 +124,10 @@ def coalesce_snapshots(
         )
 
     for i, period in enumerate(periods):
-        if i + 1 < len(periods):
+        if period["_closed"]:
+            # The sale is an event on one day: it ends when it happened.
+            period["date_end"] = period["date_start"]
+        elif i + 1 < len(periods):
             period["date_end"] = periods[i + 1]["date_start"]
         # else leave open (still listed) or unknown end
 
@@ -164,6 +196,23 @@ def _is_rental(row: dict[str, Any] | None) -> bool:
     return bool(row) and (_is_rent(row) or (row.get("txn_type") or "").lower() == "rent")
 
 
+def _row_is_sold(row: dict[str, Any]) -> bool:
+    """Sold by its status; an on-market row only when its sale is newer than
+    its status (a stale status). An on-market row whose sale came before it
+    went back on the market (a sale that fell through), or a terminated /
+    expired one carrying an old sale date, is not sold."""
+    from mls.services.listing_events import ON_MARKET, OFF_MARKET, close_is_current
+
+    status = (row.get("standard_status") or "").strip().lower()
+    if status in _CLOSED_STATUSES:
+        return True
+    if status in ON_MARKET:
+        return close_is_current(row)
+    if status in OFF_MARKET:
+        return False
+    return bool(row.get("close_date"))
+
+
 def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
     """One Buy/Sell History row for an earlier listing of the same home."""
     from mls.services.cross_listings import DUPLICATE_STATUS
@@ -172,7 +221,9 @@ def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
     if not status or status == DUPLICATE_STATUS or status.lower() in {"delete", "deleted"}:
         return None  # a copy we hid, or an entry the board deleted
     rent = _is_rental(row)
-    closed = status.lower() in {"sold", "closed", "leased", "rented"} or row.get("close_date")
+    closed = _row_is_sold(row)
+    if closed and status.lower() not in _CLOSED_STATUSES:
+        status = "Closed"  # a Sold row carries the sold status
     if closed:
         event = "Leased" if rent else "Sold"
         price = row.get("close_price") or row.get("list_price")
@@ -341,6 +392,13 @@ BOARD_STATUS_EVENTS = {
     "leased conditional escape": "Leased Conditional (Escape Clause)",
 }
 ON_MARKET_EVENTS = {"For Sale", "For Lease", "Pending", *BOARD_STATUS_EVENTS.values()}
+# Board statuses that are events of their own in a listing's history ("New"
+# and "Price Change" are already the listed / price rows).
+BOARD_MILESTONES = {
+    key: label
+    for key, label in BOARD_STATUS_EVENTS.items()
+    if key not in {"new", "price change"}
+}
 
 
 def _open_own_row(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -412,6 +470,8 @@ def order_own_rows(rows: list[dict[str, Any]], *, rental: bool, prop_row: dict[s
         for row in rows:
             if row.get("event") == "For Sale":
                 row["event"] = "For Lease"
+            elif row.get("event") == "Sold":
+                row["event"] = "Leased"
     final = rows[0]
     earlier = rows[1:]
     if final.get("event") not in ON_MARKET_EVENTS and earlier:
@@ -605,18 +665,26 @@ def merge_board_twins(own: list[dict[str, Any]], past: list[dict[str, Any]], pro
 def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, Any]:
     from mls.models import Property, PropertySnapshot
 
+    from mls.services.listing_events import snapshot_sort_key
+
     key = (listing_key or "").strip()
     prop_row = (
         Property.objects.filter(listing_key=key).values(*_ADDRESS_FIELDS).first()
         if key
         else None
     )
+    if prop_row is None and key:
+        # Linked by MLS number while the row is keyed by DDF's ListingKey.
+        prop_row = Property.objects.filter(listing_id=key).values(*_ADDRESS_FIELDS).first()
     mls_id = ((prop_row or {}).get("listing_id") or "").strip() or None
+    keys = {key, ((prop_row or {}).get("listing_key") or "").strip()} - {""}
 
-    qs = list(
-        PropertySnapshot.objects.filter(listing_key=key)
-        .order_by("created_at", "id")[:limit]
-    )
+    # Events in the order they happened (backfilled ones are written later
+    # than they occurred), newest ``limit`` kept.
+    qs = sorted(
+        PropertySnapshot.objects.filter(listing_key__in=keys).order_by("-created_at", "-id")[: limit * 5],
+        key=snapshot_sort_key,
+    )[-limit:]
     history = coalesce_snapshots(
         qs,
         listing_id=mls_id,

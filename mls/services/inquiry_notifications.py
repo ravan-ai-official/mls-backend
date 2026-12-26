@@ -2,7 +2,6 @@
 Email realtor when a property inquiry is submitted.
 """
 import logging
-from urllib.parse import urljoin
 
 from django.conf import settings
 from django.core.mail import send_mail
@@ -17,8 +16,8 @@ logger = logging.getLogger(__name__)
 
 
 def _admin_change_url(inquiry_id: int) -> str:
-    base = getattr(settings, "PUBLIC_BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
-    return urljoin(base +  f"admin/mls/propertyinquiry/{inquiry_id}/change/")
+    base = str(getattr(settings, "PUBLIC_BACKEND_URL", "") or "http://127.0.0.1:8000").rstrip("/")
+    return f"{base}/admin/mls/propertyinquiry/{inquiry_id}/change/"
 
 
 def send_inquiry_email_to_realtor(inquiry: PropertyInquiry) -> None:

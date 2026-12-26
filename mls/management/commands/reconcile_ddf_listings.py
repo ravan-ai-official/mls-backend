@@ -102,10 +102,20 @@ class Command(BaseCommand):
         ]
         self.stdout.write(f"Expired rows still on DDF: {len(wrongly_off):,}.")
         if apply and wrongly_off:
-            restored = Property.objects.filter(id__in=[p.id for p in wrongly_off]).update(
-                standard_status="Active", status_change_timestamp=None
+            from mls.services.listing_events import EventBuffer, tracked_state
+
+            events = EventBuffer("reconcile")
+            rows = list(Property.objects.filter(id__in=[p.id for p in wrongly_off]))
+            for prop in rows:
+                before = tracked_state(prop)
+                prop.standard_status = "Active"
+                prop.status_change_timestamp = None
+                events.add(prop, before)
+            Property.objects.bulk_update(
+                rows, ["standard_status", "status_change_timestamp"], batch_size=1000
             )
-            self.stdout.write(f"  restored {restored:,} to Active.")
+            events.save()
+            self.stdout.write(f"  restored {len(rows):,} to Active.")
 
         candidates = [
             prop
@@ -291,17 +301,26 @@ class Command(BaseCommand):
         if not apply:
             return outcome
 
+        from mls.services.listing_events import EventBuffer, tracked_state
         from mls.services.listing_refresh import last_confirmed_on_ddf
 
+        events = EventBuffer("reconcile")
         for prop, values in plan:
+            before = tracked_state(prop)
             if values is not None:
                 values.pop("category_type", None)
+                from mls.services.listing_events import clear_reverted_sale
+
                 changed = apply_primary(prop, values)
+                changed += clear_reverted_sale(prop, values)
                 if changed:
                     prop.save(update_fields=changed)
+                    events.add(prop, before)
             else:
                 # DDF gives no expiry date: end it when it was last seen on DDF.
                 prop.standard_status = "Expired"
                 prop.status_change_timestamp = last_confirmed_on_ddf(prop)
                 prop.save(update_fields=["standard_status", "status_change_timestamp"])
+                events.add(prop, before)
+        events.save()
         return outcome

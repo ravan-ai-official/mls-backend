@@ -36,10 +36,12 @@ from mls.services.sync_filters import (
     EXCLUDED_PROPERTY_SUBTYPES,
     and_filters,
 )
-from mls.snapshot_utils import (
-    bulk_record_listing_first_seen,
-    bulk_record_property_snapshots,
+from mls.services.listing_events import (
+    EventBuffer,
+    status_update_allowed,
+    tracked_state,
 )
+from mls.snapshot_utils import bulk_record_listing_first_seen
 
 
 # The DDF mapper emits a few keys that are not fields on the Property
@@ -917,7 +919,9 @@ class Command(BaseCommand):
         properties_to_update = []
 
         first_seen_rows = []
-        snapshot_rows = []
+        # Listing events (status / price / sale changes) for this batch.
+        events = EventBuffer("ddf")
+        new_props = []
 
         # Store child payloads by listing key rather than constructing
         # Room/Media rows immediately. This ensures new Property rows
@@ -1036,6 +1040,25 @@ class Command(BaseCommand):
                 ):
                     continue
 
+                # Status precedence (mls/services/listing_events.py): DDF
+                # lags the board, so its "Active" never reopens a TRREB
+                # listing AMPRE reported sold / terminated, nor an
+                # off-market row whose status is newer than this record.
+                if not status_update_allowed(
+                    prop, new_status, new_modification_timestamp, source="ddf"
+                ):
+                    for field in (
+                        "standard_status",
+                        "status_change_timestamp",
+                        "list_price",
+                        "previous_list_price",
+                        "price_change_timestamp",
+                        "modification_timestamp",
+                    ):
+                        defaults.pop(field, None)
+                    new_status = old_status
+                    new_price = old_price
+
                 # Track list-price cuts so the UI Price Drop badge and
                 # HouseSigma-style history stay honest after sync.
                 if (
@@ -1049,11 +1072,7 @@ class Command(BaseCommand):
                         or timezone.now()
                     )
 
-                # History rows only on price/status change — not MT-only noise.
-                snapshot_changed = (
-                    old_price != new_price
-                    or old_status != new_status
-                )
+                before = tracked_state(prop)
 
                 # DDF wins wherever it sends a value; a blank DDF field keeps
                 # whatever AMPRE filled (kitchens, garage, brokerage, ...).
@@ -1064,15 +1083,9 @@ class Command(BaseCommand):
                     prop
                 )
 
-                if snapshot_changed:
-                    snapshot_rows.append(
-                        (
-                            row_key,
-                            new_price,
-                            new_status,
-                            new_modification_timestamp,
-                        )
-                    )
+                # An event only when status / price / sale / type changed,
+                # not on ModificationTimestamp-only noise.
+                events.add(prop, before)
 
             else:
                 prop = Property(
@@ -1084,22 +1097,7 @@ class Command(BaseCommand):
                 property_objs.append(
                     prop
                 )
-
-                snapshot_rows.append(
-                    (
-                        key,
-                        defaults.get(
-                            "list_price"
-                        ),
-                        defaults.get(
-                            "standard_status"
-                        )
-                        or "",
-                        defaults.get(
-                            "modification_timestamp"
-                        ),
-                    )
-                )
+                new_props.append(prop)
 
             # Replace child rows only when DDF actually sends some: a listing
             # with no DDF rooms/photos keeps the ones AMPRE supplied.
@@ -1328,10 +1326,9 @@ class Command(BaseCommand):
                 first_seen_rows
             )
 
-        if snapshot_rows:
-            bulk_record_property_snapshots(
-                snapshot_rows
-            )
+        for prop in new_props:
+            events.add(prop, None)
+        events.save()
 
         return written_listing_keys
 

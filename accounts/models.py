@@ -39,6 +39,14 @@ class User(AbstractBaseUser, PermissionsMixin):
     suspension_reason = models.CharField(max_length=255, blank=True)
     # "Sign out everywhere": tokens issued before this moment are refused.
     tokens_valid_after = models.DateTimeField(null=True, blank=True)
+    # Archived from Studio -> Users (accounts/archive.py): the account cannot
+    # sign in, its tokens are refused, its listings are hidden from the public
+    # site and no alerts or digests are sent. Nothing is erased; restoring
+    # clears these two fields and everything comes back.
+    archived_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    archived_by = models.ForeignKey(
+        'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['first_name']
@@ -55,6 +63,10 @@ class User(AbstractBaseUser, PermissionsMixin):
     @property
     def is_suspended(self) -> bool:
         return self.suspended_at is not None
+
+    @property
+    def is_archived(self) -> bool:
+        return self.archived_at is not None
 
     @property
     def can_use_studio(self) -> bool:

@@ -1,5 +1,6 @@
-"""Owner withdrawal is a request to staff, never an immediate takedown or delete."""
+"""Owner withdrawal archives the listing at once (nothing deleted); staff confirm or restore it."""
 
+from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth import get_user_model
@@ -56,24 +57,43 @@ class WithdrawalRequestTests(TestCase):
         self.client.force_authenticate(self.owner)
         return self.client.post(f"/api/mls/listing-submissions/{submission.pk}/withdraw/", body, format="json")
 
-    def test_live_listing_stays_live_and_staff_are_told(self, ghl):
-        submission = make_submission(self.owner)
+    def test_live_listing_is_archived_at_once_and_everyone_is_told(self, ghl):
+        published = timezone.now() - timedelta(days=30)
+        submission = make_submission(self.owner, reviewed_at=published)
         response = self.withdraw(submission, reason="Sold it privately")
         self.assertEqual(response.status_code, 200)
         submission.refresh_from_db()
-        # Not deleted, not unpublished: only the request is recorded.
-        self.assertEqual(submission.status, Status.APPROVED)
+        # Off the site straight away, nothing deleted, the old status kept.
+        self.assertEqual(submission.status, Status.ARCHIVED)
+        self.assertFalse(submission.is_public)
+        self.assertTrue(submission.archived_for_withdrawal)
+        self.assertEqual(submission.status_before_archive, Status.APPROVED)
+        self.assertEqual(submission.reviewed_at, published)
+        self.assertIsNotNone(submission.status_changed_at)
         self.assertIsNotNone(submission.withdrawal_requested_at)
         self.assertEqual(submission.withdrawal_reason, "Sold it privately")
-        self.assertIsNotNone(response.json()["withdrawal_requested_at"])
+        body = response.json()
+        self.assertIsNotNone(body["withdrawal_requested_at"])
+        self.assertTrue(body["archived_for_withdrawal"])
+        self.assertEqual(self.client.get(f"/api/mls/listing-submissions/public/{submission.pk}/").status_code, 404)
         # The team is told, and the owner gets a confirmation.
         self.assertEqual(len(mail.outbox), 2)
         self.assertEqual(mail.outbox[0].to, ["team@example.com"])
         self.assertEqual(mail.outbox[1].to, ["ana@example.com"])
         self.assertIn("received your withdrawal request", mail.outbox[1].subject)
+        self.assertIn("off our site right away", mail.outbox[1].body)
+        self.assertNotIn("24 hours", mail.outbox[1].body)
         self.assertIn("Sold it privately", mail.outbox[0].body)
+        self.assertIn("archived", mail.outbox[0].body)
         self.assertIn("/studio/assignments/", mail.outbox[0].body)
         self.assertTrue(ghl.called)
+
+    def test_under_review_listing_is_archived_too(self, ghl):
+        submission = make_submission(self.owner, status=Status.UNDER_REVIEW)
+        self.withdraw(submission)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, Status.ARCHIVED)
+        self.assertEqual(submission.status_before_archive, Status.UNDER_REVIEW)
 
     def test_asking_twice_sends_one_request(self, ghl):
         submission = make_submission(self.owner)
@@ -98,7 +118,7 @@ class WithdrawalRequestTests(TestCase):
         self.assertIsNone(submission.withdrawal_requested_at)
         self.assertEqual(len(mail.outbox), 0)
 
-    def test_staff_see_the_request_and_can_deactivate_or_dismiss(self, ghl):
+    def test_staff_confirm_or_restore_from_the_archived_and_withdrawals_queues(self, ghl):
         submission = make_submission(self.owner)
         other = make_submission(self.owner)
         self.withdraw(submission)
@@ -106,9 +126,14 @@ class WithdrawalRequestTests(TestCase):
 
         queue = self.client.get("/api/mls/studio/submissions/", {"queue": "withdrawals"}).json()
         self.assertEqual(queue["counts"]["withdrawals"], 1)
+        self.assertEqual(queue["counts"]["archived"], 1)
         self.assertEqual([row["id"] for row in queue["results"]], [submission.pk])
+        self.assertTrue(queue["results"][0]["archived_for_withdrawal"])
+        archived = self.client.get("/api/mls/studio/submissions/", {"queue": "archived"}).json()
+        self.assertEqual([row["id"] for row in archived["results"]], [submission.pk])
         detail = self.client.get(f"/api/mls/studio/submissions/{submission.pk}/").json()
-        self.assertIn(Status.WITHDRAWN, detail["allowed_decisions"])
+        # Confirm the withdrawal, or put back the status it had.
+        self.assertEqual(sorted(detail["allowed_decisions"]), [Status.APPROVED, Status.WITHDRAWN])
         # No request, no Withdraw decision.
         other_detail = self.client.get(f"/api/mls/studio/submissions/{other.pk}/").json()
         self.assertNotIn(Status.WITHDRAWN, other_detail["allowed_decisions"])
@@ -131,6 +156,36 @@ class WithdrawalRequestTests(TestCase):
         other.refresh_from_db()
         self.assertIsNone(other.withdrawal_requested_at)
         self.assertEqual(other.status, Status.APPROVED)
+        self.assertFalse(other.archived_for_withdrawal)
+        self.assertEqual(other.status_before_archive, "")
+
+    def test_staff_restore_keeps_the_original_publish_date(self, ghl):
+        published = timezone.now() - timedelta(days=30)
+        submission = make_submission(self.owner, reviewed_at=published)
+        self.withdraw(submission)
+        mail.outbox.clear()
+        response = self.decide(submission, status="approved", notify=False)
+        self.assertEqual(response.status_code, 200, response.content)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, Status.APPROVED)
+        self.assertEqual(submission.reviewed_at, published)
+        self.assertIsNone(submission.withdrawal_requested_at)
+        # The owner always hears what became of the request.
+        self.assertEqual(mail.outbox[0].to, ["ana@example.com"])
+        self.assertIn("restored", mail.outbox[0].subject)
+
+    def test_restore_goes_back_to_the_previous_status_only(self, ghl):
+        submission = make_submission(self.owner, status=Status.NEEDS_CHANGES, review_note="Add a photo.")
+        self.withdraw(submission)
+        self.client.force_authenticate(self.staff)
+        detail = self.client.get(f"/api/mls/studio/submissions/{submission.pk}/").json()
+        self.assertEqual(sorted(detail["allowed_decisions"]), [Status.NEEDS_CHANGES, Status.WITHDRAWN])
+        self.assertEqual(self.decide(submission, status="approved").status_code, 409)
+        # No new note needed: the seller's note is put back with the status.
+        self.assertEqual(self.decide(submission, status="needs_changes").status_code, 200)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, Status.NEEDS_CHANGES)
+        self.assertEqual(submission.review_note, "Add a photo.")
 
     # ---- gaps closed: approve/resubmit blocked, owner always told, cancel ----
 
@@ -138,9 +193,12 @@ class WithdrawalRequestTests(TestCase):
         self.client.force_authenticate(self.staff)
         return self.client.post(f"/api/mls/studio/submissions/{submission.pk}/decision/", body, format="json")
 
+    def legacy_request(self, status=Status.APPROVED, **extra):
+        """A request made before withdrawals archived at once: the listing is still up."""
+        return make_submission(self.owner, status=status, withdrawal_requested_at=timezone.now(), **extra)
+
     def test_pending_request_blocks_approval(self, ghl):
-        submission = make_submission(self.owner, status=Status.UNDER_REVIEW)
-        self.withdraw(submission)
+        submission = self.legacy_request(status=Status.UNDER_REVIEW)
         self.client.force_authenticate(self.staff)
         detail = self.client.get(f"/api/mls/studio/submissions/{submission.pk}/").json()
         self.assertNotIn(Status.APPROVED, detail["allowed_decisions"])
@@ -150,10 +208,10 @@ class WithdrawalRequestTests(TestCase):
         self.assertEqual(submission.status, Status.UNDER_REVIEW)
 
     def test_pending_request_blocks_resubmitting(self, ghl):
-        submission = make_submission(self.owner, status=Status.NEEDS_CHANGES, ownership_confirmed=True)
+        submission = self.legacy_request(status=Status.NEEDS_CHANGES, ownership_confirmed=True, consent_to_advertise=True)
         self.owner.phone_verified = True
         self.owner.save(update_fields=["phone_verified"])
-        self.withdraw(submission)
+        self.client.force_authenticate(self.owner)
         response = self.client.post(f"/api/mls/listing-submissions/{submission.pk}/submit/")
         self.assertEqual(response.status_code, 400)
         self.assertIn("withdraw", response.json()["detail"])
@@ -166,9 +224,7 @@ class WithdrawalRequestTests(TestCase):
         self.assertEqual([m.to for m in mail.outbox], [["ana@example.com"]])
 
     def test_archiving_a_pending_request_tells_the_owner_and_settles_it(self, ghl):
-        submission = make_submission(self.owner)
-        self.withdraw(submission)
-        mail.outbox.clear()
+        submission = self.legacy_request()
         response = self.decide(submission, status="archived")
         self.assertEqual(response.status_code, 200)
         submission.refresh_from_db()
@@ -177,17 +233,23 @@ class WithdrawalRequestTests(TestCase):
         self.assertEqual(mail.outbox[0].to, ["ana@example.com"])
         self.assertIn("taken off the site", mail.outbox[0].subject)
 
-    def test_dismissing_tells_the_owner(self, ghl):
-        submission = make_submission(self.owner)
+    def test_legacy_request_is_archived_when_asked_again(self, ghl):
+        submission = self.legacy_request()
         self.withdraw(submission)
-        mail.outbox.clear()
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, Status.ARCHIVED)
+        self.assertEqual(submission.status_before_archive, Status.APPROVED)
+
+    def test_dismissing_a_legacy_request_tells_the_owner(self, ghl):
+        submission = self.legacy_request()
         self.client.force_authenticate(self.staff)
         self.client.post(f"/api/mls/studio/submissions/{submission.pk}/withdrawal/dismiss/")
         self.assertEqual(mail.outbox[0].to, ["ana@example.com"])
         self.assertIn("staying up", mail.outbox[0].subject)
 
     def test_owner_can_cancel_a_pending_request(self, ghl):
-        submission = make_submission(self.owner)
+        published = timezone.now() - timedelta(days=30)
+        submission = make_submission(self.owner, reviewed_at=published)
         self.withdraw(submission, reason="Sold")
         mail.outbox.clear()
         response = self.client.post(f"/api/mls/listing-submissions/{submission.pk}/withdraw/cancel/")
@@ -196,9 +258,14 @@ class WithdrawalRequestTests(TestCase):
         submission.refresh_from_db()
         self.assertIsNone(submission.withdrawal_requested_at)
         self.assertEqual(submission.withdrawal_reason, "")
+        # Back as it was, and not "newly listed": the publish date is kept.
         self.assertEqual(submission.status, Status.APPROVED)
+        self.assertEqual(submission.reviewed_at, published)
+        self.assertFalse(submission.archived_for_withdrawal)
+        self.assertTrue(submission.is_public)
         # The team hears it, so nobody deactivates the listing anyway.
         self.assertEqual(mail.outbox[0].to, ["team@example.com"])
+        self.assertIn("back to approved", mail.outbox[0].body)
         # Nothing pending: cancelling again sends nothing.
         mail.outbox.clear()
         self.client.post(f"/api/mls/listing-submissions/{submission.pk}/withdraw/cancel/")

@@ -83,7 +83,7 @@ def resolve_role(role) -> Role:
 
 def active_owner_count(exclude=None) -> int:
     User = get_user_model()
-    qs = User.objects.filter(is_active=True, suspended_at__isnull=True).filter(
+    qs = User.objects.filter(is_active=True, suspended_at__isnull=True, archived_at__isnull=True).filter(
         Q(is_superuser=True) | Q(staff_access__role__is_owner=True)
     )
     if exclude is not None:

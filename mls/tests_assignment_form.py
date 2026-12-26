@@ -254,7 +254,7 @@ class AssignmentSubmitPhotoTests(TestCase):
         shutil.rmtree(_SUBMIT_MEDIA, ignore_errors=True)
 
     def draft(self):
-        sub = approved(status="draft", ownership_confirmed=True)
+        sub = approved(status="draft", ownership_confirmed=True, consent_to_advertise=True)
         sub.submitted_by.phone_verified = True
         sub.submitted_by.save(update_fields=["phone_verified"])
         client = APIClient()

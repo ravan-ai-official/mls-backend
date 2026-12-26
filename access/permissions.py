@@ -74,7 +74,8 @@ def staff_profile(user):
 
 
 def _is_suspended(user) -> bool:
-    return getattr(user, "suspended_at", None) is not None
+    """Suspended, or archived (accounts/archive.py): either way, no Studio access."""
+    return getattr(user, "suspended_at", None) is not None or getattr(user, "archived_at", None) is not None
 
 
 def _owner_role():

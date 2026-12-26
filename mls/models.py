@@ -976,13 +976,31 @@ class PropertyNote(models.Model):
 
 
 class PropertySnapshot(models.Model):
-    """Point-in-time list price / status from our catalog syncs (not sold history)."""
+    """One listing event: its status/price/sale state after a feed change.
+
+    Written by mls/services/listing_events.py for every DDF / AMPRE merge
+    that changes a tracked field, and by backfill_listing_history. The
+    Buy/Sell History table is built from these rows.
+    """
 
     listing_key = models.CharField(max_length=2000, db_index=True)
     list_price = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
     standard_status = models.CharField(max_length=80, blank=True)
     source_modification_timestamp = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    # When the event happened by the feed's own clock (status/price change
+    # timestamp, the sale date, else the record's modification time).
+    event_at = models.DateTimeField(null=True, blank=True)
+    mls_status = models.CharField(max_length=50, blank=True, default="")
+    close_price = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    close_date = models.DateField(null=True, blank=True)
+    txn_type = models.CharField(max_length=10, blank=True, default="")
+    lease_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    previous_status = models.CharField(max_length=80, blank=True, default="")
+    previous_list_price = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    changed_fields = models.CharField(max_length=200, blank=True, default="")
+    # ddf / ampre / reconcile / board / backfill / baseline / legacy
+    source = models.CharField(max_length=20, blank=True, default="")
 
     class Meta:
         ordering = ["-created_at"]
@@ -1733,7 +1751,12 @@ class ListingSubmission(models.Model):
         blank=True,
         on_delete=models.SET_NULL,
     )
+    # Doubles as the public "published" date (cards, newest-first sorting,
+    # saved-search alerts): archiving and restoring keep it as it was.
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    # The latest status change by anyone (staff decision, owner submit,
+    # withdrawal, restore). Use this, not reviewed_at, for "last changed".
+    status_changed_at = models.DateTimeField(null=True, blank=True)
     submitted_at = models.DateTimeField(null=True, blank=True)
     # Recorded when the owner submits for review (scope #18).
     submitted_ip = models.GenericIPAddressField(null=True, blank=True)
@@ -1742,12 +1765,18 @@ class ListingSubmission(models.Model):
     # (by featured_order, then newest), the newest approved fill the rest.
     is_featured = models.BooleanField(default=False)
     featured_order = models.PositiveIntegerField(null=True, blank=True)
-    # Owner asked to take the listing down. Nothing changes until staff act:
-    # the listing stays as it is (live if approved) and shows in the Studio's
-    # "Withdrawal requests" queue; staff deactivate it (status withdrawn) or
-    # contact the owner (and dismiss the request if it is settled another way).
+    # Owner asked to take the listing down. The listing is archived at once
+    # (off the public site; archived_for_withdrawal, status_before_archive)
+    # and shows in the Studio's Withdrawals queue, where staff confirm it
+    # (status withdrawn) or restore the previous status. The owner can cancel
+    # until then, which restores it too. (Requests made before this change
+    # left the listing up until staff acted; those are still honoured.)
     withdrawal_requested_at = models.DateTimeField(null=True, blank=True)
     withdrawal_reason = models.TextField(blank=True)
+    # The status before archiving, so a restore can put it back.
+    status_before_archive = models.CharField(max_length=20, choices=Status.choices, blank=True)
+    # Archived because of the owner's withdrawal request (not by staff).
+    archived_for_withdrawal = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

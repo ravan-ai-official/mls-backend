@@ -263,7 +263,12 @@ def public_payload() -> dict[str, str]:
     return {field["key"]: effective(field["key"]) for field in FIELDS if field["public"]}
 
 
-def staff_payload() -> dict:
+def staff_payload(*, reveal_secrets: bool = True) -> dict:
+    """Every field for the Connections screen.
+
+    ``reveal_secrets=False`` (a viewer without integrations.edit) blanks the
+    value of secret fields; their ``status`` still says whether one is set.
+    """
     apply_overlay()
     saved = stored_values()
     groups: list[str] = []
@@ -272,6 +277,8 @@ def staff_payload() -> dict:
         if field["group"] not in groups:
             groups.append(field["group"])
         value = effective(field["key"])
+        if field["secret"] and not reveal_secrets:
+            value = ""
         fields.append({
             "key": field["key"],
             "env": field["env"],

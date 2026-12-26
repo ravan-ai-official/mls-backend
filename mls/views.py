@@ -29,6 +29,7 @@ from django.db.models import Q, FloatField, Count, Value, F
 from django.db.models.functions import Cast, Substr, Lower, Replace, Upper
 from django.core.paginator import Paginator
 from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.utils import timezone
 
 # Local imports
@@ -826,6 +827,96 @@ class ListingSubmissionMediaUploadAPIView(APIView):
         return Response(ListingSubmissionMediaSerializer(media, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 
+class ListingSubmissionMediaDeleteAPIView(APIView):
+    """DELETE: the owner removes a file they uploaded (draft or needs changes only).
+
+    The stored file goes too. Submitting still needs at least one photo for an
+    assignment (ListingSubmissionSubmitAPIView), so removing the last one is
+    allowed here and caught there.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(tags=["Listing submissions"], summary="Delete an uploaded listing submission file")
+    def delete(self, request, pk, media_id):
+        submission = ListingSubmission.objects.filter(pk=pk, submitted_by=request.user).first()
+        if not submission:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        media = submission.media.filter(pk=media_id).first()
+        if not media:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        if submission.status not in {ListingSubmission.Status.DRAFT, ListingSubmission.Status.NEEDS_CHANGES}:
+            return Response({"detail": "Media cannot be changed after submission."}, status=status.HTTP_400_BAD_REQUEST)
+        if media.file:
+            try:
+                media.file.delete(save=False)
+            except Exception:  # noqa: BLE001 — the row goes even if storage is unreachable
+                logger.warning("Could not delete stored file for submission media %s", media.pk, exc_info=True)
+        media.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# Seller-entered fields a "copy to a new draft" carries over. Status, review,
+# audit, consents (asked again), withdrawal and Studio pin fields start fresh.
+SUBMISSION_COPY_FIELDS = (
+    "submitter_type", "purpose", "address_line_1", "address_line_2", "city", "province",
+    "postal_code", "country", "property_type", "ownership_title", "bedrooms", "bathrooms",
+    "storeys", "floors", "parking", "locker", "garage", "lot_size", "maintenance_fees",
+    "interior_area_sqft", "asking_price", "available_from", "description", "project_name",
+    "builder_name", "precon_property", "agreement_date", "occupancy_date",
+    "original_purchase_price", "deposit_paid", "assignment_fee", "signing_amount",
+    "incentives", "amenities", "key_features", "latitude", "longitude",
+    "contact_name", "contact_email", "contact_phone",
+)
+
+
+class ListingSubmissionCopyAPIView(APIView):
+    """POST: start a new draft from a rejected or withdrawn listing.
+
+    The owner gets a fresh draft with the same details and copies of the files
+    (new stored objects, so deleting either listing's files never touches the
+    other's). The declarations must be confirmed again before submitting.
+    """
+
+    permission_classes = [IsAuthenticated]
+    COPYABLE = {ListingSubmission.Status.REJECTED, ListingSubmission.Status.WITHDRAWN}
+
+    @extend_schema(tags=["Listing submissions"], summary="Copy a rejected or withdrawn listing to a new draft")
+    def post(self, request, pk):
+        source = ListingSubmission.objects.prefetch_related("media").filter(pk=pk, submitted_by=request.user).first()
+        if not source:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        if source.status not in self.COPYABLE:
+            return Response(
+                {"detail": "Only a rejected or withdrawn listing can be copied to a new draft."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        draft = ListingSubmission(
+            submitted_by=request.user,
+            status=ListingSubmission.Status.DRAFT,
+            **{field: getattr(source, field) for field in SUBMISSION_COPY_FIELDS},
+        )
+        draft.save()
+        skipped = 0
+        for item in source.media.all():
+            if not item.file:
+                continue
+            try:
+                with item.file.open("rb") as handle:
+                    content = handle.read()
+                copy = ListingSubmissionMedia(
+                    submission=draft, media_type=item.media_type, display_order=item.display_order
+                )
+                copy.file.save(item.file.name.rsplit("/", 1)[-1], ContentFile(content), save=True)
+            except Exception:  # noqa: BLE001 — one unreadable file shouldn't lose the draft
+                skipped += 1
+                logger.warning("Could not copy media %s to draft %s", item.pk, draft.pk, exc_info=True)
+        draft = ListingSubmission.objects.prefetch_related("media").get(pk=draft.pk)
+        data = ListingSubmissionSerializer(draft, context={"request": request}).data
+        data["media_skipped"] = skipped
+        return Response(data, status=status.HTTP_201_CREATED)
+
+
 class ListingSubmissionSubmitAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -840,6 +931,11 @@ class ListingSubmissionSubmitAPIView(APIView):
             return Response({"detail": "Verify your phone number before submitting a listing."}, status=status.HTTP_400_BAD_REQUEST)
         if not submission.ownership_confirmed or not submission.publication_consent:
             return Response({"detail": "Confirm ownership/authorization and publication consent before submitting."}, status=status.HTTP_400_BAD_REQUEST)
+        if submission.purpose == ListingSubmission.Purpose.ASSIGNMENT and not submission.consent_to_advertise:
+            message = "Confirm you have consent to advertise this assignment before submitting."
+            return Response(
+                {"detail": message, "consent_to_advertise": [message]}, status=status.HTTP_400_BAD_REQUEST
+            )
         if submission.withdrawal_requested_at is not None:
             return Response(
                 {"detail": "You asked us to withdraw this listing. Cancel that request before submitting it again."},
@@ -851,16 +947,25 @@ class ListingSubmissionSubmitAPIView(APIView):
         ):
             message = "Add at least one photo of the property."
             return Response({"detail": message, "photos": [message]}, status=status.HTTP_400_BAD_REQUEST)
+        resubmitted = submission.status == ListingSubmission.Status.NEEDS_CHANGES
+        now = timezone.now()
         submission.status = ListingSubmission.Status.SUBMITTED
-        submission.submitted_at = timezone.now()
+        submission.submitted_at = now
+        submission.status_changed_at = now
         submission.submitted_ip = client_ip(request)
         submission.submitted_user_agent = user_agent(request)
         submission.review_note = ""
         submission.save(
             update_fields=[
-                "status", "submitted_at", "submitted_ip", "submitted_user_agent", "review_note", "updated_at",
+                "status", "submitted_at", "status_changed_at", "submitted_ip", "submitted_user_agent",
+                "review_note", "updated_at",
             ]
         )
+        from mls.services.submission_notifications import notify_new_submission, send_submission_received_email
+
+        # Best-effort: a failed email is logged and never fails the submit.
+        notify_new_submission(submission, resubmitted=resubmitted)
+        send_submission_received_email(submission, resubmitted=resubmitted)
         if submission.purpose == ListingSubmission.Purpose.ASSIGNMENT:
             from mls.services.lead_ghl import push_lead_to_ghl
 
@@ -888,9 +993,10 @@ class ListingSubmissionWithdrawAPIView(APIView):
     """POST {reason?}: the owner asks to withdraw their listing.
 
     A draft (never sent to us) is withdrawn at once. Anything we have seen is
-    not changed or deleted: the request is recorded and emailed to the team,
-    the listing stays as it is (live if approved), and staff deactivate it
-    from the Studio within 24 hours or contact the owner.
+    archived at once (off the public site, nothing deleted) and the request is
+    recorded, with the status it had. The team and the owner are emailed;
+    staff then confirm the withdrawal or restore it from the Studio, and the
+    owner can cancel until then, which restores it.
     """
 
     permission_classes = [IsAuthenticated]
@@ -900,8 +1006,12 @@ class ListingSubmissionWithdrawAPIView(APIView):
         submission = ListingSubmission.objects.filter(pk=pk, submitted_by=request.user).first()
         if not submission:
             return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
-        # Archived listings are already off the site, and the Studio does not
-        # act on withdrawal requests for them (views_studio._pending_withdrawals).
+        from mls.services import submission_transitions as transitions
+
+        if transitions.archived_for_withdrawal(submission):
+            # Already done: asking twice changes nothing and sends nothing.
+            return Response(ListingSubmissionSerializer(submission, context={"request": request}).data)
+        # A listing staff archived is already off the site.
         if submission.status in {
             ListingSubmission.Status.REJECTED,
             ListingSubmission.Status.WITHDRAWN,
@@ -910,24 +1020,26 @@ class ListingSubmissionWithdrawAPIView(APIView):
             return Response({"detail": "This submission cannot be withdrawn."}, status=status.HTTP_400_BAD_REQUEST)
         if submission.status == ListingSubmission.Status.DRAFT:
             submission.status = ListingSubmission.Status.WITHDRAWN
-            submission.save(update_fields=["status", "updated_at"])
+            submission.status_changed_at = timezone.now()
+            submission.save(update_fields=["status", "status_changed_at", "updated_at"])
             return Response(ListingSubmissionSerializer(submission, context={"request": request}).data)
-        if submission.withdrawal_requested_at is None:
-            submission.withdrawal_requested_at = timezone.now()
-            submission.withdrawal_reason = str(request.data.get("reason") or "").strip()[:2000]
-            submission.save(update_fields=["withdrawal_requested_at", "withdrawal_reason", "updated_at"])
-            from mls.services.submission_notifications import (
-                notify_withdrawal_request,
-                send_owner_withdrawal_email,
-            )
+        transitions.archive_for_withdrawal(submission, str(request.data.get("reason") or "").strip()[:2000])
+        from mls.services.submission_notifications import (
+            notify_withdrawal_request,
+            send_owner_withdrawal_email,
+        )
 
-            notify_withdrawal_request(submission, user=request.user)
-            send_owner_withdrawal_email(submission, "received")
+        notify_withdrawal_request(submission, user=request.user)
+        send_owner_withdrawal_email(submission, "received")
         return Response(ListingSubmissionSerializer(submission, context={"request": request}).data)
 
 
 class ListingSubmissionWithdrawCancelAPIView(APIView):
-    """POST: the owner takes back a withdrawal request our team hasn't acted on yet."""
+    """POST: the owner takes back a withdrawal request our team hasn't acted on yet.
+
+    A listing archived for the request goes back to the status it had (its
+    original publish date is kept, so it doesn't look newly listed).
+    """
 
     permission_classes = [IsAuthenticated]
 
@@ -936,6 +1048,13 @@ class ListingSubmissionWithdrawCancelAPIView(APIView):
         submission = ListingSubmission.objects.filter(pk=pk, submitted_by=request.user).first()
         if not submission:
             return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        from mls.services import submission_transitions as transitions
+        from mls.services.submission_notifications import notify_withdrawal_cancelled
+
+        if transitions.archived_for_withdrawal(submission):
+            transitions.restore_from_withdrawal(submission)
+            notify_withdrawal_cancelled(submission, restored=True)
+            return Response(ListingSubmissionSerializer(submission, context={"request": request}).data)
         final = {
             ListingSubmission.Status.REJECTED,
             ListingSubmission.Status.WITHDRAWN,
@@ -945,8 +1064,6 @@ class ListingSubmissionWithdrawCancelAPIView(APIView):
             submission.withdrawal_requested_at = None
             submission.withdrawal_reason = ""
             submission.save(update_fields=["withdrawal_requested_at", "withdrawal_reason", "updated_at"])
-            from mls.services.submission_notifications import notify_withdrawal_cancelled
-
             notify_withdrawal_cancelled(submission)
         return Response(ListingSubmissionSerializer(submission, context={"request": request}).data)
 
@@ -957,6 +1074,8 @@ def _public_submissions():
         ListingSubmission.objects.filter(
             status=ListingSubmission.Status.APPROVED,
             publication_consent=True,
+            # Hidden while the seller's account is archived (accounts/archive.py).
+            submitted_by__archived_at__isnull=True,
         )
         .prefetch_related("media")
         .order_by("-reviewed_at", "-submitted_at", "-id")
@@ -1012,11 +1131,14 @@ class PublicListingSubmissionListAPIView(APIView):
     def get(self, request):
         queryset = _public_submissions()
         purpose = (request.query_params.get("purpose") or "").strip().lower()
-        if purpose in ListingSubmission.Purpose.values:
+        if purpose == ListingSubmission.Purpose.ASSIGNMENT:
+            # The same publish rules as /assignments (unified listings), so a
+            # count here (e.g. a pre-con page's "See all") matches that page.
+            from mls.services.unified_listings import public_assignments_queryset
+
+            queryset = public_assignments_queryset()
+        elif purpose in ListingSubmission.Purpose.values:
             queryset = queryset.filter(purpose=purpose)
-            # Assignments without a price cannot render a card honestly.
-            if purpose == ListingSubmission.Purpose.ASSIGNMENT:
-                queryset = queryset.filter(asking_price__isnull=False)
 
         # City chips should reflect inventory for the selected purpose, not the
         # active city/price filter (otherwise selecting Toronto hides every other city).

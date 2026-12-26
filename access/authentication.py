@@ -55,6 +55,10 @@ def account_state_error(user, iat):
     """(message, code) if the account or token must be refused, else None."""
     if getattr(user, "suspended_at", None) is not None:
         return SUSPENDED_MESSAGE, "account_suspended"
+    if getattr(user, "archived_at", None) is not None:
+        from accounts.archive import ARCHIVED_CODE, ARCHIVED_MESSAGE
+
+        return ARCHIVED_MESSAGE, ARCHIVED_CODE
     if not getattr(user, "is_active", False):
         return INACTIVE_MESSAGE, "user_inactive"
     if token_revoked(user, iat):

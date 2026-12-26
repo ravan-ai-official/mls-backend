@@ -4,7 +4,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from access.permissions import ModulePermission
+from access.permissions import ModulePermission, user_has
 
 from .runtime_config import public_payload, save_values, staff_payload
 
@@ -25,7 +25,8 @@ class StudioIntegrationsView(APIView):
     access_module = "integrations"
 
     def get(self, request):
-        return Response(staff_payload())
+        # integrations.view alone (e.g. Manager) sees which secrets are set, not their values.
+        return Response(staff_payload(reveal_secrets=user_has(request.user, "integrations.edit")))
 
     def put(self, request):
         body = request.data if isinstance(request.data, dict) else {}

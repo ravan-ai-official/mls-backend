@@ -1,18 +1,53 @@
 """
-Email a listing submitter when a reviewer decides on their submission (scope #2d).
+Listing submission emails (scope #2d): the submitter hears each review
+decision, gets a "we received it" note when they submit, and is told where a
+withdrawal stands; the team inbox (REALTOR_INBOX_EMAIL) hears about new
+submissions and withdrawal requests. Every send is best-effort: it logs and
+returns False rather than raise.
+
+An archived account (accounts.archive) gets no seller-facing email: the
+submitter's account, or an account owning the contact email, being archived
+skips the send (logged). Team emails still go out.
 """
 import logging
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.mail import send_mail
+from django.db.models import Q
 
-from backend.email_layout import button, details, greeting_for, paragraph, quote, render_email, small
+from backend.email_layout import button, details, greeting_for, money, paragraph, quote, render_email, small
 
 from mls.models import ListingSubmission
 
 logger = logging.getLogger(__name__)
 
 Status = ListingSubmission.Status
+
+
+def seller_is_archived(submission: ListingSubmission, recipient: str = "") -> bool:
+    """True when the submitter's account, or an account with ``recipient`` as its email, is archived."""
+    match = Q()
+    if submission.submitted_by_id:
+        match |= Q(pk=submission.submitted_by_id)
+    recipient = (recipient or "").strip()
+    if recipient:
+        match |= Q(email__iexact=recipient)
+    if not match:
+        return False
+    try:
+        return get_user_model().objects.filter(match, archived_at__isnull=False).exists()
+    except Exception:  # noqa: BLE001 — never block a send on this lookup
+        logger.exception("Archived-seller check failed for submission %s", submission.pk)
+        return False
+
+
+def _skip_archived_seller(submission: ListingSubmission, recipient: str, what: str) -> bool:
+    """Log and return True when a seller-facing ``what`` email must not go to an archived account."""
+    if not seller_is_archived(submission, recipient):
+        return False
+    logger.info("%s email skipped for submission %s: the seller's account is archived", what, submission.pk)
+    return True
 
 # Subject line and opening sentence per decision. Statuses missing here
 # (draft, submitted) are the submitter's own actions: no email. Withdrawn is
@@ -114,6 +149,8 @@ def send_submission_decision_email(submission: ListingSubmission) -> bool:
     recipient = (submission.contact_email or "").strip()
     if not message or not recipient:
         return False
+    if _skip_archived_seller(submission, recipient, "Decision"):
+        return False
     subject, body = message
     try:
         send_mail(
@@ -145,14 +182,24 @@ def build_withdrawal_request_email(submission: ListingSubmission) -> tuple[str, 
     reason = (submission.withdrawal_reason or "").strip()
     if reason:
         lines += ["", "Their reason:", reason]
-    lines += [
-        "",
-        "Nothing has changed yet: the listing stays as it is until you act.",
-        "Deactivate it within 24 hours (Withdraw in the Studio), or contact the owner if there are concerns.",
-    ]
+    lines += ["", _withdrawal_team_next_step(submission)]
     if base:
         lines += ["", f"Open it in the Studio: {base}/studio/assignments/{submission.pk}"]
     return f"Withdrawal request: {title}", "\n".join(lines)
+
+
+def _withdrawal_team_next_step(submission: ListingSubmission) -> str:
+    if submission.status == Status.ARCHIVED and submission.archived_for_withdrawal:
+        before = submission.status_before_archive
+        label = Status(before).label.lower() if before in Status.values else "its previous status"
+        return (
+            "It has been archived and is off the public site already. Review it in the Studio's "
+            f"Withdrawals queue: confirm the withdrawal, or restore it (it was {label})."
+        )
+    return (
+        "Nothing has changed yet: the listing stays as it is until you act. Deactivate it "
+        "(Withdraw in the Studio), or contact the owner if there are concerns."
+    )
 
 
 def build_withdrawal_request_email_html(submission: ListingSubmission) -> str:
@@ -175,10 +222,7 @@ def build_withdrawal_request_email_html(submission: ListingSubmission) -> str:
                 ("Phone", submission.contact_phone),
             ]),
             quote(reason, "Their reason") if reason else None,
-            paragraph(
-                "Nothing has changed yet: the listing stays as it is until you act. Deactivate it "
-                "within 24 hours (Withdraw in the Studio), or contact the owner if there are concerns."
-            ),
+            paragraph(_withdrawal_team_next_step(submission)),
             button("Open in the Studio", f"{base}/studio/assignments/{submission.pk}") if base else None,
         ],
     )
@@ -232,10 +276,18 @@ def notify_withdrawal_request(submission: ListingSubmission, *, user=None) -> bo
 WITHDRAWAL_OWNER_COPY = {
     "received": (
         "We received your withdrawal request",
-        "We received your withdrawal request",
-        "Thanks for letting us know. Our team will deactivate this listing within 24 hours, "
-        "or contact you first if there are any concerns. Until then it stays as it is.",
-        "We'll deactivate your listing within 24 hours.",
+        "Your listing is off the site",
+        "Thanks for letting us know. We've taken this listing off our site right away, so buyers "
+        "no longer see it. Our team will review your request and confirm the withdrawal, or "
+        "contact you if there are any questions.",
+        "Your listing is no longer shown on HomeAtlas.",
+    ),
+    "restored": (
+        "Your listing has been restored",
+        "Your listing has been restored",
+        "Our team reviewed your withdrawal request and put your listing back the way it was. If you "
+        "still want it taken down, reply to this email or request a withdrawal again from your account.",
+        "Your listing is back the way it was.",
     ),
     "dismissed": (
         "Your listing is staying up",
@@ -283,7 +335,8 @@ def build_owner_withdrawal_email(submission: ListingSubmission, kind: str) -> tu
             quote(reason, "Your reason") if reason else None,
             button("Open my listings", mine) if mine else None,
             small(
-                "Changed your mind? Cancel the request from your listings before we act on it."
+                "Changed your mind? Cancel the request from your listings before we review it, "
+                "and the listing goes back the way it was."
                 if kind == "received"
                 else "Questions? Just reply to this email."
             ),
@@ -296,6 +349,8 @@ def send_owner_withdrawal_email(submission: ListingSubmission, kind: str) -> boo
     """Best-effort email to the owner. Never raises; returns whether it sent."""
     recipient = (submission.contact_email or "").strip()
     if not recipient:
+        return False
+    if _skip_archived_seller(submission, recipient, f"Owner withdrawal ({kind})"):
         return False
     subject, body, html = build_owner_withdrawal_email(submission, kind)
     try:
@@ -313,8 +368,12 @@ def send_owner_withdrawal_email(submission: ListingSubmission, kind: str) -> boo
         return False
 
 
-def notify_withdrawal_cancelled(submission: ListingSubmission) -> bool:
-    """Tell the team inbox the owner took back their request, so nobody acts on it."""
+def notify_withdrawal_cancelled(submission: ListingSubmission, *, restored: bool = False) -> bool:
+    """Tell the team inbox the owner took back their request, so nobody acts on it.
+
+    ``restored``: the listing had been archived for the request and is now
+    back in its previous status.
+    """
     to = (getattr(settings, "REALTOR_INBOX_EMAIL", "") or "").strip()
     if not to:
         return False
@@ -322,9 +381,14 @@ def notify_withdrawal_cancelled(submission: ListingSubmission) -> bool:
     base = str(getattr(settings, "FRONTEND_URL", "") or "").rstrip("/")
     studio = f"{base}/studio/assignments/{submission.pk}" if base else ""
     owner = submission.contact_name or "The owner"
+    outcome = (
+        f"No action is needed: the listing is back to {submission.get_status_display().lower()}."
+        if restored
+        else "No action is needed: the listing stays as it is."
+    )
     body = "\n".join(
         [
-            f"{owner} cancelled their withdrawal request. No action is needed: the listing stays as it is.",
+            f"{owner} cancelled their withdrawal request. {outcome}",
             "",
             f"Listing: {title}, {submission.city}",
             f"Submission ID: {submission.pk}",
@@ -336,7 +400,7 @@ def notify_withdrawal_cancelled(submission: ListingSubmission) -> bool:
         heading="Withdrawal request cancelled",
         preheader=f"{owner} cancelled their withdrawal request for {title}.",
         blocks=[
-            paragraph(f"{owner} cancelled their withdrawal request. No action is needed: the listing stays as it is."),
+            paragraph(f"{owner} cancelled their withdrawal request. {outcome}"),
             details([("Listing", f"{title}, {submission.city}"), ("Submission ID", str(submission.pk))]),
             button("Open in the Studio", studio) if studio else None,
         ],
@@ -353,4 +417,135 @@ def notify_withdrawal_cancelled(submission: ListingSubmission) -> bool:
         return True
     except Exception:
         logger.exception("Withdrawal-cancelled email failed for submission %s", submission.pk)
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# New submissions: the team is told, the seller gets a receipt                #
+# --------------------------------------------------------------------------- #
+
+
+def _address(submission: ListingSubmission) -> str:
+    parts = [submission.address_line_1, submission.address_line_2, submission.city]
+    return ", ".join(part.strip() for part in parts if part and part.strip())
+
+
+def _studio_url(submission: ListingSubmission) -> str:
+    base = str(getattr(settings, "FRONTEND_URL", "") or "").rstrip("/")
+    return f"{base}/studio/assignments/{submission.pk}" if base else ""
+
+
+def build_new_submission_team_email(submission: ListingSubmission, *, resubmitted: bool = False) -> tuple[str, str, str]:
+    """(subject, text, html) telling the team inbox a listing is waiting for review."""
+    title = _listing_title(submission)
+    who = submission.contact_name or submission.contact_email or "A seller"
+    opening = (
+        f"{who} made the requested changes and resubmitted their listing for review."
+        if resubmitted
+        else f"{who} submitted a new listing for review."
+    )
+    rows = [
+        ("Project", submission.project_name or "—"),
+        ("Address", _address(submission)),
+        ("Type", submission.get_purpose_display()),
+        ("Asking price", money(submission.asking_price)),
+        ("Submitted by", submission.get_submitter_type_display()),
+        ("Submission ID", str(submission.pk)),
+        ("Email", submission.contact_email, f"mailto:{submission.contact_email}" if submission.contact_email else ""),
+        ("Phone", submission.contact_phone),
+    ]
+    studio = _studio_url(submission)
+    lines = [opening, ""] + [f"{row[0]}: {row[1]}" for row in rows]
+    if studio:
+        lines += ["", f"Review it in the Studio: {studio}"]
+    html = render_email(
+        eyebrow="Team notice",
+        heading="Listing resubmitted" if resubmitted else "New listing to review",
+        preheader=opening,
+        blocks=[
+            paragraph(opening),
+            details(rows),
+            button("Review in the Studio", studio) if studio else None,
+        ],
+    )
+    prefix = "Resubmitted listing" if resubmitted else "New listing"
+    return f"{prefix}: {title}", "\n".join(lines), html
+
+
+def build_submission_received_email(submission: ListingSubmission, *, resubmitted: bool = False) -> tuple[str, str, str]:
+    """(subject, text, html) confirming to the seller that their listing reached us."""
+    title = _listing_title(submission)
+    base = str(getattr(settings, "FRONTEND_URL", "") or "").rstrip("/")
+    mine = f"{base}/watched?tab=listings" if base else ""
+    opening = (
+        "Thanks for making the changes. We received your updated listing and it's back with our team for review."
+        if resubmitted
+        else "Thanks for submitting your listing. We received it and it's now with our team for review."
+    )
+    next_steps = (
+        "What happens next: our team checks the details and photos. We'll email you when it's "
+        "published, or if anything needs changing first. It isn't shown on the site until it's approved."
+    )
+    lines = [f"Hi {submission.contact_name or 'there'},", "", opening, "", next_steps, "", f"Listing: {title}, {submission.city}"]
+    if mine:
+        lines += ["", f"Your listings: {mine}"]
+    lines += ["", "If you have questions, just reply to this email."]
+    html = render_email(
+        eyebrow="Your listing",
+        heading="We received your listing",
+        greeting=greeting_for(submission.contact_name),
+        preheader=opening,
+        blocks=[
+            paragraph(opening),
+            details([("Listing", f"{title}, {submission.city}")]),
+            paragraph(next_steps),
+            button("Open my listings", mine) if mine else None,
+            small("Questions? Just reply to this email."),
+        ],
+    )
+    return f"We received your listing: {title}", "\n".join(lines), html
+
+
+def _send(subject: str, body: str, html: str, to: str, what: str, submission_id) -> bool:
+    try:
+        send_mail(
+            subject=subject,
+            message=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[to],
+            fail_silently=False,
+            html_message=html,
+        )
+        return True
+    except Exception:
+        logger.exception("%s email failed for submission %s", what, submission_id)
+        return False
+
+
+def notify_new_submission(submission: ListingSubmission, *, resubmitted: bool = False) -> bool:
+    """Best-effort email to the team inbox (REALTOR_INBOX_EMAIL). Never raises."""
+    try:
+        to = (getattr(settings, "REALTOR_INBOX_EMAIL", "") or "").strip()
+        if not to:
+            logger.info("New-submission email skipped: REALTOR_INBOX_EMAIL not set")
+            return False
+        subject, body, html = build_new_submission_team_email(submission, resubmitted=resubmitted)
+        return _send(subject, body, html, to, "New-submission team", submission.pk)
+    except Exception:
+        logger.exception("notify_new_submission failed for submission %s", submission.pk)
+        return False
+
+
+def send_submission_received_email(submission: ListingSubmission, *, resubmitted: bool = False) -> bool:
+    """Best-effort "we received your listing" email to the seller. Never raises."""
+    try:
+        to = (submission.contact_email or "").strip()
+        if not to:
+            return False
+        if _skip_archived_seller(submission, to, "Submission received"):
+            return False
+        subject, body, html = build_submission_received_email(submission, resubmitted=resubmitted)
+        return _send(subject, body, html, to, "Submission received", submission.pk)
+    except Exception:
+        logger.exception("send_submission_received_email failed for submission %s", submission.pk)
         return False

@@ -416,6 +416,8 @@ def site_context(question: str) -> dict:
                 publication_consent=True,
                 purpose=ListingSubmission.Purpose.ASSIGNMENT,
                 asking_price__isnull=False,
+                # Hidden while the seller's account is archived.
+                submitted_by__archived_at__isnull=True,
             )
             if intent["city"]:
                 assignments = assignments.filter(city__icontains=intent["city"])

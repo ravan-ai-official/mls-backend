@@ -10,6 +10,7 @@ from mls import views_studio
 from mls.models import ListingSubmission
 from mls.serializers_studio import StudioPreconWriteSerializer
 from mls.services import submission_notifications as notes
+from mls.services import submission_transitions as transitions
 
 Status = ListingSubmission.Status
 
@@ -94,6 +95,10 @@ class DecisionViewTests(SimpleTestCase):
         response = self.post(Status.REJECTED, {"status": "approved"})
         self.assertEqual(response.status_code, 409)
 
+    def test_needs_changes_cannot_be_approved_until_resubmitted(self):
+        self.assertEqual(self.post(Status.NEEDS_CHANGES, {"status": "approved"}).status_code, 409)
+        self.assertNotIn(Status.APPROVED, transitions.ALLOWED_DECISIONS[Status.NEEDS_CHANGES])
+
     def test_reject_requires_a_note(self):
         response = self.post(Status.SUBMITTED, {"status": "rejected", "review_note": "  "})
         self.assertEqual(response.status_code, 400)
@@ -108,8 +113,8 @@ class DecisionViewTests(SimpleTestCase):
         with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
             views_studio, "_submission_queryset"
         ), mock.patch.object(views_studio, "StudioSubmissionDetailSerializer") as serializer, mock.patch.object(
-            views_studio, "send_submission_decision_email", return_value=True
-        ) as send:
+            transitions, "send_submission_decision_email", return_value=True
+        ) as send, mock.patch.object(transitions, "ensure_assignment_coordinates"):
             serializer.return_value.data = {}
             response = views_studio.StudioSubmissionDecisionAPIView.as_view()(request, pk=7)
         self.assertEqual(response.status_code, 200)
@@ -134,9 +139,9 @@ class DecisionPermissionTests(SimpleTestCase):
         with mock.patch.object(views_studio, "get_object_or_404", return_value=subject), mock.patch.object(
             views_studio, "_submission_queryset"
         ), mock.patch.object(views_studio, "StudioSubmissionDetailSerializer") as serializer, mock.patch.object(
-            views_studio, "send_submission_decision_email", return_value=False
-        ), mock.patch.object(views_studio, "send_owner_withdrawal_email", return_value=False), mock.patch.object(
-            views_studio, "ensure_assignment_coordinates"
+            transitions, "send_submission_decision_email", return_value=False
+        ), mock.patch.object(transitions, "send_owner_withdrawal_email", return_value=False), mock.patch.object(
+            transitions, "ensure_assignment_coordinates"
         ), no_audit():
             serializer.return_value.data = {}
             response = views_studio.StudioSubmissionDecisionAPIView.as_view()(request, pk=7)

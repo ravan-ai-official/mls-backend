@@ -64,7 +64,7 @@ class StudioDeleteUserTests(TestCase):
         self.staff = grant_role(
             User.objects.create_user(email="staff@example.com", password="pw-123456789", is_active=True),
             "manager",
-            granted=["customers.delete"],
+            granted=["customers.delete", "customers.permanent_delete"],
         )
         self.admin = User.objects.create_user(
             email="admin@example.com", password="pw-123456789", is_active=True, is_staff=True, is_superuser=True

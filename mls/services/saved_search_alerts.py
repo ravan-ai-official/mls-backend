@@ -110,7 +110,8 @@ def _fresh_non_mls_ids(txn: str, ids: list[int], since: datetime) -> set[int]:
             ).values_list("id", flat=True)
         )
     if txn == "assignment":
-        # reviewed_at is set when staff approve a submission for publication.
+        # reviewed_at is set when staff approve a submission for publication;
+        # archiving and restoring keep it, so a restored listing isn't "new".
         return set(
             ListingSubmission.objects.filter(
                 id__in=ids,
@@ -260,6 +261,8 @@ def send_saved_search_alerts(*, dry_run: bool = False, now: datetime | None = No
     report = {"checked": 0, "sent": 0, "no_matches": 0, "failed": 0}
     searches = (
         SavedSearch.objects.exclude(alert_cadence=SavedSearch.ALERT_OFF)
+        # Archived accounts get no email (accounts/archive.py).
+        .filter(user__archived_at__isnull=True)
         .select_related("user")
         .order_by("id")
     )

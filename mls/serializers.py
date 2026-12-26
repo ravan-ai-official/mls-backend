@@ -792,11 +792,12 @@ class ListingSubmissionSerializer(serializers.ModelSerializer):
             "contact_phone", "ownership_confirmed", "publication_consent", "review_note",
             "incentives", "amenities", "key_features",
             "submitted_at", "reviewed_at", "created_at", "updated_at", "media",
-            "withdrawal_requested_at",
+            "withdrawal_requested_at", "archived_for_withdrawal", "status_before_archive",
         ]
         read_only_fields = [
             "id", "status", "review_note", "submitted_at", "reviewed_at", "created_at",
-            "updated_at", "media", "withdrawal_requested_at",
+            "updated_at", "media", "withdrawal_requested_at", "archived_for_withdrawal",
+            "status_before_archive",
         ]
 
     def validate_contact_phone(self, value):
