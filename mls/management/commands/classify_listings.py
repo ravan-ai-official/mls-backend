@@ -24,6 +24,7 @@ READ_FIELDS = (
     "lease_amount",
     "total_actual_rent",
     "standard_status",
+    "board_txn_type",
     *CLASSIFIED_FIELDS,
 )
 

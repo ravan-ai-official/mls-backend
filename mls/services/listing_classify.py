@@ -5,7 +5,8 @@ The listings page filters on four facts the feeds do not state plainly:
 * ``txn_type``: for sale or for rent. Neither feed has one clean field: DDF
   puts monthly rent in ``lease_amount`` / ``total_actual_rent`` (but income
   properties for sale also fill ``total_actual_rent``), AMPRE has
-  ``TransactionType``.
+  ``TransactionType``, kept in ``board_txn_type``. The board's answer always
+  wins; amounts are only a guess for listings TRREB does not carry.
 * ``home_type``: detached / semi / townhouse / condo / multiplex / land /
   commercial / other, from
   ``structure_type`` (DDF) or the TRREB sub-type.
@@ -93,7 +94,12 @@ def classify_transaction(
     total_actual_rent=None,
     standard_status=None,
     current=None,
+    board=None,
 ) -> str:
+    if board in (SALE, RENT):
+        # A rental can be listed at $1 (W14117710) or $15,000 a month: no
+        # rule on amounts gets those right, the board's own field does.
+        return board
     status = _text(standard_status)
     if status in {"leased", "rented"}:
         return RENT
@@ -327,6 +333,7 @@ def classify_values(values: dict, *, current_txn=None) -> dict:
             total_actual_rent=get("total_actual_rent"),
             standard_status=get("standard_status"),
             current=current_txn if current_txn is not None else get("txn_type"),
+            board=get("board_txn_type"),
         ),
         "home_type": home_type,
         "storeys": storeys,
@@ -354,6 +361,7 @@ def classify_property(prop) -> list[str]:
             "total_actual_rent",
             "standard_status",
             "txn_type",
+            "board_txn_type",
         )
     }
     changed = []
@@ -384,3 +392,16 @@ def classify_property(prop) -> list[str]:
         prop.lease_amount = None
         changed.append("lease_amount")
     return changed
+
+
+def sync_board_rent(prop, price) -> list[str]:
+    """Show TRREB's current rent on a rental: cards read ``lease_amount``, which
+    kept the old rent when only the board's price moved. Returns changes."""
+    price = _amount(price)
+    if price is None or getattr(prop, "txn_type", None) != RENT or getattr(prop, "board_txn_type", None) != RENT:
+        return []
+    shown = _amount(getattr(prop, "lease_amount", None)) or _amount(getattr(prop, "total_actual_rent", None))
+    if shown == price:
+        return []
+    prop.lease_amount = price
+    return ["lease_amount"]

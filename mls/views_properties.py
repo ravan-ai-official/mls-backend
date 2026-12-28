@@ -194,6 +194,11 @@ class PropertyFilterView(APIView):
         limit = min(int(request.GET.get("limit", 6)), 100)
         offset = int(request.GET.get("offset", 0))
 
+        if not is_non_mls_transaction(request.GET):
+            from mls.services.listing_refresh import import_searched_listing
+
+            import_searched_listing(request.GET.get("search"))
+
         # Preconstruction / assignments: dedicated inventory, same envelope.
         if is_non_mls_transaction(request.GET):
             txn = str(request.GET.get("transaction_type") or "").strip().lower()

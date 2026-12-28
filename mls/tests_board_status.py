@@ -42,7 +42,7 @@ class BoardStatusTests(TestCase):
 
     def test_incremental_pass_keeps_values_it_did_not_see(self):
         row = _row("30000004", listing_id="W1000004", mls_status="Extension")
-        with mock.patch("mls.services.board_status.fetch_board_statuses", return_value={}):
+        with mock.patch("mls.services.board_status.fetch_board_listings", return_value={}):
             sync_board_statuses(full=False)
         row.refresh_from_db()
         self.assertEqual(row.mls_status, "Extension")

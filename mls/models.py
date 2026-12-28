@@ -266,6 +266,9 @@ class Property(models.Model):
     # Search classification (mls/services/listing_classify.py), set whenever
     # a listing is written; indexed for the listings page filters.
     txn_type = models.CharField(max_length=10, null=True, blank=True)
+    # What TRREB itself says ("sale" / "rent", from AMPRE TransactionType).
+    # When set, txn_type always follows it instead of guessing from amounts.
+    board_txn_type = models.CharField(max_length=10, null=True, blank=True)
     home_type = models.CharField(max_length=20, null=True, blank=True)
     storeys = models.DecimalField(max_digits=3, decimal_places=1, null=True, blank=True)
     storeys_label = models.CharField(max_length=10, null=True, blank=True)

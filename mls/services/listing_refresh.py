@@ -151,6 +151,8 @@ SELECT_FIELDS_EXTENDED = [
     # Board attribution for the property-detail "Data source" row.
     "OriginatingSystemName",
     "ListAOR",
+    # False: the seller does not allow the listing on the internet.
+    "InternetEntireListingDisplayYN",
 ]
 
 # Local gaps that mean detail is still on a thin DDF snapshot.
@@ -588,6 +590,7 @@ def map_ampre_row(row: dict) -> dict:
     txn = transaction_from_ampre(row.get("TransactionType"))
     if txn:
         mapped["txn_type"] = txn
+        mapped["board_txn_type"] = txn
     washrooms = _map_washrooms_json(row) or map_trreb_washrooms(row)
     if washrooms is not None:
         mapped["washrooms_json"] = washrooms
@@ -722,15 +725,18 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
         changed = apply_primary(prop, {k: defaults.get(k) for k in status_fields})
         # Not sold any more (a sale that fell through): drop the old sale.
         changed += clear_reverted_sale(prop, defaults)
+        board_price = defaults.get("list_price")
     else:
         changed = []
+        board_price = None
     changed += apply_supplement(
         prop,
         {k: v for k, v in defaults.items() if k not in status_fields},
     )
-    from mls.services.listing_classify import classify_property
+    from mls.services.listing_classify import classify_property, sync_board_rent
 
     changed += classify_property(prop)
+    changed += sync_board_rent(prop, board_price)
     if changed:
         prop.save(update_fields=sorted(set(changed)))
         record_change(prop, before, source="ampre")
@@ -807,6 +813,30 @@ overlay_listing_from_ampre = refresh_listing_from_ampre
 TRREB_MLS_NUMBER = re.compile(r"^[A-Z]\d{6,9}$")
 
 
+def internet_display_allowed(row: dict) -> bool:
+    """False for a live listing whose seller opted out of internet display."""
+    status = str(row.get("StandardStatus") or "").strip().lower()
+    return status != "active" or row.get("InternetEntireListingDisplayYN") is not False
+
+
+MLS_LOOKUP_RETRY_SECONDS = 10 * 60
+
+
+def import_searched_listing(text) -> None:
+    """Someone searched an MLS number we may not have: fetch it from TRREB, so
+    the search finds it at once. Any other text is ignored. Never raises."""
+    from django.core.cache import cache
+
+    key = str(text or "").strip().upper()
+    if not TRREB_MLS_NUMBER.match(key):
+        return
+    try:
+        if cache.add(f"mls-number-lookup:{key}", 1, MLS_LOOKUP_RETRY_SECONDS):
+            import_listings_from_ampre([key])
+    except Exception:  # the search itself must still answer
+        logger.exception("MLS number lookup failed for %s", key)
+
+
 def import_listings_from_ampre(keys, *, with_media: bool = True) -> list[Property]:
     """Save TRREB listings we don't have yet, straight from AMPRE.
 
@@ -843,7 +873,7 @@ def import_listings_from_ampre(keys, *, with_media: bool = True) -> list[Propert
     created: list[Property] = []
     for key in missing:
         row = rows.get(key)
-        if not row:
+        if not row or not internet_display_allowed(row):
             continue
         values = map_ampre_row(row)
         values["standard_status"] = (values.get("standard_status") or "Closed")[:50]

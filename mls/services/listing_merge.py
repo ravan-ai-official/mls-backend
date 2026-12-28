@@ -53,6 +53,7 @@ AMPRE_PREFERRED = frozenset(
         "tax_year",
         # TRREB's own TransactionType beats our guess from DDF rent fields.
         "txn_type",
+        "board_txn_type",
     }
 )
 

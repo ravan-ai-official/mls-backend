@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
@@ -707,9 +708,16 @@ def warm_search_counts() -> dict:
     return report
 
 
+MLS_NUMBER_SEARCH = re.compile(r"^[A-Za-z]\d{6,9}$")
+
+
 def cached_count(params, *, allow_delisted: bool, qs=None) -> int:
     """How many homes match ``params``: cached, refreshed in the background."""
-    from mls.services.swr_cache import swr_get
+    from time import time as time_now
+
+    from django.core.cache import cache
+
+    from mls.services.swr_cache import store, swr_get
 
     p = as_params(params)
 
@@ -717,8 +725,18 @@ def cached_count(params, *, allow_delisted: bool, qs=None) -> int:
         query = qs if qs is not None else search_queryset(p, allow_delisted=allow_delisted)[0]
         return query.count()
 
+    # An MLS number: a count cached before the listing arrived would hide it
+    # (the page shows no more rows than the count). Indexed, so just count.
+    if MLS_NUMBER_SEARCH.match((p.get("search") or "").strip()):
+        return build()
     key = count_cache_key(p, allow_delisted)
     _remember_for_warming(key, p, allow_delisted)
+    entry = cache.get(key)
+    if isinstance(entry, dict) and entry.get("v") == 0 and time_now() - float(entry.get("at", 0)) > COUNT_FRESH_SECONDS:
+        # Same reason: never serve an old "0 homes" while it refreshes.
+        count = build()
+        store(key, count, COUNT_KEEP_SECONDS)
+        return count
     return swr_get(key, build, fresh=COUNT_FRESH_SECONDS, keep=COUNT_KEEP_SECONDS)
 
 

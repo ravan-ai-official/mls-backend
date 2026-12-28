@@ -2203,7 +2203,10 @@ class ListingAISummaryThrottle(UserRateThrottle):
 
 
 def _build_listing_summary_payload(prop):
-    is_rental = bool(prop.lease_amount or prop.total_actual_rent)
+    # txn_type first: income properties for sale state a rent roll too.
+    is_rental = (
+        prop.txn_type == "rent" if prop.txn_type else bool(prop.lease_amount or prop.total_actual_rent)
+    )
     return {
         "listing_key": prop.listing_key,
         "transaction_type": "rent" if is_rental else "sale",

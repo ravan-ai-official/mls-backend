@@ -32,8 +32,8 @@ from mls.services.listing_events import (
     tracked_state,
 )
 from mls.services.listing_merge import apply_primary, apply_supplement
-from mls.services.listing_classify import classify_property
-from mls.services.listing_refresh import SELECT_FIELDS_EXTENDED
+from mls.services.listing_classify import classify_property, sync_board_rent
+from mls.services.listing_refresh import SELECT_FIELDS_EXTENDED, internet_display_allowed
 from mls.services.listing_sync_status import clear_cache as clear_listing_sync_status_cache
 from mls.services.sync_filters import EXCLUDE_AG_INDUSTRY_CLAUSE
 from mls.services.query_helpers import CITIES_BY_COUNTY, TOWNS_WITHIN_CITIES
@@ -308,8 +308,9 @@ class Command(BaseCommand):
             queries = [
                 (
                     "Active",
-                    f"({city_filter}) and StandardStatus eq 'Active' "
-                    f"and TransactionType eq 'For Sale' {active_extra}",
+                    # Sales and leases: a lease DDF does not carry reaches
+                    # the site only from here (W14267872).
+                    f"({city_filter}) and StandardStatus eq 'Active' {active_extra}",
                     "ModificationTimestamp desc",
                 ),
                 (
@@ -444,6 +445,7 @@ class Command(BaseCommand):
                     k: v for k, v in defaults.items() if k != "category_type"
                 }
                 before = tracked_state(existing)
+                board_price = None
                 status = (values.get("standard_status") or "").strip().lower()
                 if status == "active":
                     # DDF owns active rows: AMPRE moves status/price/time
@@ -460,6 +462,7 @@ class Command(BaseCommand):
                         # Back on the market with no sale: the sale fell
                         # through, so its old price/date go.
                         changed += clear_reverted_sale(existing, values)
+                        board_price = values.get("list_price")
                     else:
                         changed = []
                     changed += apply_supplement(existing, values)
@@ -470,6 +473,7 @@ class Command(BaseCommand):
                     changed = apply_primary(existing, values)
                     changed += clear_reverted_sale(existing, values)
                 changed += classify_property(existing)
+                changed += sync_board_rent(existing, board_price)
                 if changed:
                     update_fields.update(changed)
                     to_update.append(existing)
@@ -478,6 +482,8 @@ class Command(BaseCommand):
                 else:
                     skipped += 1
                 media_candidates.append(existing)
+            elif not internet_display_allowed(row):
+                skipped += 1
             else:
                 new_prop = Property(listing_key=ampre_key, **defaults)
                 classify_property(new_prop)

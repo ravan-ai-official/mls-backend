@@ -200,6 +200,10 @@ def status_update_allowed(prop, incoming_status, incoming_ts, *, source: str) ->
             return False
         if current == "expired":
             return True  # our own "left DDF" guess; DDF still lists it
+    elif current == "expired":
+        # AMPRE is read live, so a listing that really expired comes back
+        # Expired. Active here means our own "left DDF" guess was wrong.
+        return True
     since = status_since(prop)
     incoming = _as_dt(incoming_ts)
     if since is None:

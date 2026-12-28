@@ -106,6 +106,9 @@ class SearchSuggestAPIView(APIView):
         if cached is not None:
             return Response(cached)
 
+        from mls.services.listing_refresh import import_searched_listing
+
+        import_searched_listing(raw_q)
         payload = self._build_payload(raw_q, q_norm, limit)
         cache.set(cache_key, payload, SUGGEST_CACHE_TTL_SECONDS)
         return Response(payload)
