@@ -836,7 +836,9 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         row["lease"] = bool(row.pop("_rent", rental))
         row["state"] = _state(row["event"])
         feed_id = str(row.get("_feed_id") or row.get("listing_id") or "").strip().upper()
-        row["event"] = source_event(row, live.get(feed_id))
+        # The feed's current row describes the latest period only.
+        current = row["source"] != "this_listing" or row is history[0]
+        row["event"] = source_event(row, live.get(feed_id) if current else None)
         for private in ("_list_price", "_mls", "_feed_id"):
             row.pop(private, None)
     combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)

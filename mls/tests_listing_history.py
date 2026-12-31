@@ -1,4 +1,4 @@
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
 from mls.services.listing_history import coalesce_snapshots, event_label
 
@@ -136,6 +136,31 @@ class SourceEventTests(SimpleTestCase):
         self.assertIsNone(self.word("Expired", "Expired", listing_id="40880046"))
         self.assertIsNone(self.word("Terminated", "Expired", listing_id="40880046"))
         self.assertIsNone(self.word("Expired", "Expired", "New"))
+
+
+class EarlierPeriodTests(TestCase):
+    def test_the_feeds_current_word_is_not_put_on_earlier_periods(self):
+        from datetime import datetime, timezone as tz
+        from unittest.mock import patch
+
+        from mls.models import Property, PropertySnapshot
+        from mls.services.listing_history import build_listing_history
+
+        Property.objects.create(
+            listing_key="X14277182", listing_id="X14277182", standard_status="Active", mls_status=None,
+            list_price=200000, category_type=Property.DDF,
+        )
+        for day, price in ((1, 250000), (9, 200000)):
+            PropertySnapshot.objects.create(
+                listing_key="X14277182", list_price=price, standard_status="Active",
+                event_at=datetime(2026, 12, day, tzinfo=tz.utc),
+            )
+        live = [{"listing_key": "X14277182", "standard_status": "Active", "mls_status": "Price Change"}]
+        with patch("mls.services.listing_history.ampre_address_rows", return_value=live), patch(
+            "mls.services.listing_history.address_history", return_value=[]
+        ):
+            rows = build_listing_history("X14277182")["history"]
+        self.assertEqual([r["event"] for r in rows], ["Price Change", "Active"])
 
 
 class FutureDateTests(SimpleTestCase):
