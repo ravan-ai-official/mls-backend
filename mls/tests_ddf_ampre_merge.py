@@ -215,6 +215,28 @@ class DdfSyncMergeTests(TestCase):
         # DDF sent no photos, so AMPRE's are kept.
         self.assertEqual(self.row.media.count(), 1)
 
+    def test_co_ownership_replaces_the_ddf_freehold_and_stays(self):
+        """C14122268: "Freehold" on DDF, a Co-Ownership Apartment on TRREB."""
+        Property.objects.filter(pk=self.row.pk).update(common_interest="Freehold")
+        co_owned = {"W14235618": {**AMPRE_ROW, "PropertySubType": "Co-Ownership Apartment"}}
+        with patch("mls.services.listing_merge.fetch_ampre_rows", return_value=co_owned):
+            enrich_from_ampre([Property.objects.get(pk=self.row.pk)])
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.common_interest, "Undivided Co-ownership")
+
+        DdfCommand().process_batch([{**DDF_ROW, "CommonInterest": "Freehold"}])
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.common_interest, "Undivided Co-ownership")
+
+        Property.objects.filter(pk=self.row.pk).update(common_interest="Leasehold")
+        with patch("mls.services.listing_merge.fetch_ampre_rows", return_value=co_owned):
+            enrich_from_ampre([Property.objects.get(pk=self.row.pk)])
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.common_interest, "Leasehold")
+
+    def test_other_homes_keep_the_ownership_ddf_gives(self):
+        self.assertNotIn("common_interest", map_ampre_row(AMPRE_ROW))
+
     @patch("mls.services.ampre_client.fetch_property_page", return_value=[AMPRE_ROW])
     def test_enrich_fills_trreb_facts_without_touching_status(self, _fetch):
         ddf_only = Property.objects.create(

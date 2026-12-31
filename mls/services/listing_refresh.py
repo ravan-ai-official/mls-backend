@@ -591,6 +591,12 @@ def map_ampre_row(row: dict) -> dict:
     if txn:
         mapped["txn_type"] = txn
         mapped["board_txn_type"] = txn
+    # TRREB files co-ownership as a sub-type ("Co-Ownership Apartment"). Set only
+    # then, so other rows keep the ownership DDF gave.
+    if "co-ownership" in (mapped["property_sub_type"] or "").lower():
+        from mls.services.listing_merge import CO_OWNERSHIP
+
+        mapped["common_interest"] = CO_OWNERSHIP
     washrooms = _map_washrooms_json(row) or map_trreb_washrooms(row)
     if washrooms is not None:
         mapped["washrooms_json"] = washrooms

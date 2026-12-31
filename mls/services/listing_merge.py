@@ -54,8 +54,13 @@ AMPRE_PREFERRED = frozenset(
         # TRREB's own TransactionType beats our guess from DDF rent fields.
         "txn_type",
         "board_txn_type",
+        # Only sent for co-ownership homes, which DDF calls "Freehold".
+        "common_interest",
     }
 )
+
+# The wording realtor.ca uses. DDF's CommonInterest has no such value.
+CO_OWNERSHIP = "Undivided Co-ownership"
 
 # Never touched when AMPRE enriches a row that DDF owns: these decide
 # whether and how the listing is advertised, and DDF is authoritative.
@@ -87,11 +92,23 @@ def is_empty(value) -> bool:
     return False
 
 
+def _keeps_ownership(field: str, current, value) -> bool:
+    """DDF's plain "Freehold" does not replace the board's co-ownership, and
+    co-ownership does not hide that the land is leased."""
+    if field != "common_interest":
+        return False
+    current, value = str(current or "").lower(), str(value or "").lower()
+    co_ownership = CO_OWNERSHIP.lower()
+    return (current == co_ownership and value == "freehold") or (
+        value == co_ownership and current.startswith("leasehold")
+    )
+
+
 def apply_primary(prop, values: dict) -> list[str]:
     """Write every non-empty value. Returns the fields that changed."""
     changed = []
     for field, value in values.items():
-        if is_empty(value):
+        if is_empty(value) or _keeps_ownership(field, getattr(prop, field, None), value):
             continue
         if getattr(prop, field, None) != value:
             setattr(prop, field, value)
@@ -115,6 +132,8 @@ def apply_supplement(
             continue
         current = getattr(prop, field, None)
         if not is_empty(current) and field not in preferred:
+            continue
+        if _keeps_ownership(field, current, value):
             continue
         if current != value:
             setattr(prop, field, value)
