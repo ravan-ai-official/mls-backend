@@ -20,6 +20,7 @@ READ_FIELDS = (
     "common_interest",
     "public_remarks",
     "bedrooms_total",
+    "bathrooms_total_integer",
     "stories",
     "unit_number",
     "unparsed_address",

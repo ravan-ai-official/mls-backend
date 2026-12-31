@@ -157,6 +157,16 @@ class HomeTypeTests(SimpleTestCase):
                 ),
                 "other",
             )
+        # A studio with no bedroom count is still a home.
+        for remarks, baths in [("Bright Studio suite, locker included", 0), ("Live above it all. Parking available", 1)]:
+            self.assertEqual(
+                classify_home_type(
+                    property_sub_type="Single Family", common_interest="Condo/Strata",
+                    unparsed_address="413-6 Flavelle Trail South", public_remarks=remarks,
+                    bedrooms_total=0, bathrooms_total=baths,
+                ),
+                "condo",
+            )
         # Freehold is unchanged.
         self.assertEqual(classify_home_type(property_sub_type="Single Family", common_interest="Freehold"), "detached")
 

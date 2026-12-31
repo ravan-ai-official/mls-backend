@@ -163,6 +163,8 @@ _DESCRIBED_AS = (
     ),
 )
 _STORAGE = re.compile(r"\blockers?\b|\bstorage\b|\bparking\b|\bboat slip|\bdock\b", re.I)
+# Studios often have no bedroom count and mention parking or a locker too.
+_LIVED_IN = re.compile(r"\bbed|\bbath|\bkitchen|\bbungalow|\bsuites?\b|\bstudio|\bapartments?\b", re.I)
 _LEADING_UNIT = re.compile(r"^\s*(?:(?:unit|suite|apt)\s*|#\s*)?(\w{1,6})\s*-\s*\d", re.I)
 
 
@@ -171,7 +173,7 @@ def _described_as(remarks) -> str | None:
     return min(hits)[1] if hits else None
 
 
-def _condo_owned_type(structure, remarks, address, unit, beds) -> str | None:
+def _condo_owned_type(structure, remarks, address, unit, beds, baths) -> str | None:
     """Home type of a condo-owned "Single Family" listing.
 
     DDF files apartments, townhouses, shared cottages and even lockers under
@@ -179,7 +181,9 @@ def _condo_owned_type(structure, remarks, address, unit, beds) -> str | None:
     detached here. None: the feed's "House" stands (a real detached condo).
     """
     if structure in {"", "other"}:
-        if re.search(r"\blocker\b", address or "", re.I) or (not beds and _STORAGE.search(remarks or "")):
+        text = remarks or ""
+        storage = not beds and not baths and _STORAGE.search(text) and not _LIVED_IN.search(text)
+        if storage or re.search(r"\blocker\b", address or "", re.I):
             return "other"
         return _described_as(remarks) or "condo"
     if structure == "house":
@@ -203,6 +207,7 @@ def classify_home_type(
     unparsed_address=None,
     unit_number=None,
     bedrooms_total=None,
+    bathrooms_total=None,
 ) -> str:
     """detached / semi / townhouse / condo / multiplex / land / commercial / other.
 
@@ -235,7 +240,9 @@ def classify_home_type(
     if "mobile" in structure or "mobile" in sub:
         return "other"
     if sub in {"single family", "single family residence"} and _text(common_interest).startswith("condo"):
-        owned = _condo_owned_type(structure, public_remarks, unparsed_address, unit_number, bedrooms_total)
+        owned = _condo_owned_type(
+            structure, public_remarks, unparsed_address, unit_number, bedrooms_total, bathrooms_total
+        )
         if owned:
             return owned
     if "house" in structure or "modular" in structure or sub in {"single family", "single family residence"}:
@@ -382,6 +389,7 @@ def classify_values(values: dict, *, current_txn=None) -> dict:
         unparsed_address=get("unparsed_address"),
         unit_number=get("unit_number"),
         bedrooms_total=get("bedrooms_total"),
+        bathrooms_total=get("bathrooms_total_integer"),
     )
     # ``storeys`` holds DDF's exact value (1.5) when the mapper set it;
     # ``stories`` is the older integer column.
@@ -422,6 +430,7 @@ def classify_property(prop) -> list[str]:
             "common_interest",
             "public_remarks",
             "bedrooms_total",
+            "bathrooms_total_integer",
             "stories",
             "storeys",
             "unit_number",
