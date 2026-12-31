@@ -276,7 +276,7 @@ class HistoryBuilderTests(TestCase):
         self.assertIsNone(prop.close_price)
         history = build_listing_history("W14214052")["history"]
         own = [r for r in history if r["source"] == "this_listing"]
-        self.assertEqual([r["event"] for r in own], ["New", "Sold", "For Sale"])
+        self.assertEqual([r["event"] for r in own], ["New", "Sold", "Active"])
         relisted, sold, listed = own
         self.assertEqual(sold["standard_status"], "Closed")
         self.assertEqual(sold["price"], 985000.0)
@@ -293,7 +293,7 @@ class HistoryBuilderTests(TestCase):
                        status_change_timestamp=utc(2026, 12, 18, 14), modification_timestamp=utc(2026, 12, 18, 14))
         call_command("backfill_listing_history", "--apply", stdout=io.StringIO())
         own = [r for r in build_listing_history("W14214052")["history"] if r["source"] == "this_listing"]
-        self.assertEqual([r["event"] for r in own], ["Sold", "For Sale"])
+        self.assertEqual([r["event"] for r in own], ["Sold", "Active"])
         self.assertEqual(own[0]["price"], 985000.0)
         self.assertEqual(str(own[0]["date_end"])[:10], "2026-12-17")
 
@@ -318,9 +318,10 @@ class HistoryBuilderTests(TestCase):
         call_command("backfill_listing_history", "--apply", stdout=io.StringIO())
         response = self.client.get("/api/mls/properties/W14214052/snapshots/")
         self.assertEqual(response.status_code, 200)
-        for row in response.json()["history"]:
-            if row["event"] in {"Sold", "Leased"}:
-                self.assertIsNone(row["price"])
+        sold = [r for r in response.json()["history"] if r["state"] in {"sold", "leased"}]
+        self.assertTrue(sold)
+        for row in sold:
+            self.assertIsNone(row["price"])
 
 
 class BackfillCommandTests(TestCase):

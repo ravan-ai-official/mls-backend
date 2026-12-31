@@ -2,6 +2,10 @@
 
 Raw snapshots fire on sync noise; the UI needs coalesced listing periods:
 Date Start / Date End / Price / Event / Listing ID.
+
+The labels below ("For Sale", "Sold", ...) are only used while building, to
+tell what a row is. The event sent out is the feed's own wording
+(``source_event``); ``state`` carries what the row is.
 """
 
 from __future__ import annotations
@@ -113,6 +117,7 @@ def coalesce_snapshots(
                 "_status": status,
                 "_board": board,
                 "_closed": closed,
+                "_mls": (_snap_get(snap, "mls_status") or "").strip(),
                 "date_start": _ts(start),
                 "date_end": None,
                 "price": float(price) if price is not None else None,
@@ -143,6 +148,7 @@ def coalesce_snapshots(
                 "standard_status": period["standard_status"],
                 "listing_id": period["listing_id"],
                 "listing_key": period["listing_key"],
+                "_mls": period["_mls"],
             }
         )
     return out
@@ -251,6 +257,8 @@ def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
         "listing_key": row.get("listing_key"),
         "_list_price": float(row["list_price"]) if row.get("list_price") is not None else None,
         "_rent": rent,
+        "_mls": (row.get("mls_status") or "").strip(),
+        "_feed_id": (row.get("listing_id") or row.get("listing_key") or "").strip(),
     }
 
 
@@ -408,13 +416,73 @@ def _open_own_row(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def apply_board_status(rows: list[dict[str, Any]], prop_row: dict[str, Any] | None) -> None:
-    """The open period reads the board's status ("Price Change", "Sold
-    Conditional", ...), not the generic "For Sale"."""
-    label = BOARD_STATUS_EVENTS.get(((prop_row or {}).get("mls_status") or "").strip().lower())
-    row = _open_own_row(rows)
-    if label and row and row.get("event") in {"For Sale", "For Lease"}:
-        row["event"] = label
+# The board's word (MlsStatus) for each StandardStatus of a listing that has
+# left the market. AMPRE always sends them in these pairs.
+_ENDED_WORDS = {
+    "cancelled": ("Terminated",),
+    "canceled": ("Terminated",),
+    "terminated": ("Terminated",),
+    "expired": ("Expired",),
+    "withdrawn": ("Suspended", "Deleted"),
+    "suspended": ("Suspended",),
+}
+
+
+def _state(event: str | None) -> str:
+    """What a row is, whatever the feed calls it: on_market, sold, leased or ended."""
+    if event in ON_MARKET_EVENTS:
+        return "on_market"
+    return {"Sold": "sold", "Leased": "leased"}.get(event or "", "ended")
+
+
+def source_event(row: dict[str, Any], live: dict[str, Any] | None = None) -> str | None:
+    """The event exactly as the feed words it: the board's status (MlsStatus),
+    else its StandardStatus. None when the feed sent nothing: a listing that
+    just left the feed, which we store as "Expired" ourselves.
+
+    ``row`` still carries our own label in "event", which says what kind of row
+    it is. A stored board status that contradicts it (still "New" on a sold
+    listing) is stale, and the feed's current row (``live``) is used instead.
+    """
+    state = _state(row.get("event"))
+    status = (row.get("standard_status") or "").strip()
+    stored = (row.get("_mls") or "").strip()
+    if state == "on_market":
+        if stored.lower() in BOARD_STATUS_EVENTS:
+            return stored
+    elif state == "ended":
+        if stored in _ENDED_WORDS.get(status.lower(), ()):
+            return stored
+    elif stored.lower() == state:
+        return stored
+
+    live = live or {}
+    live_word = (live.get("mls_status") or "").strip()
+    if live_word and (live.get("standard_status") or "").strip().lower() == status.lower():
+        return live_word
+
+    if state in {"sold", "leased"}:
+        return row["event"]  # the board's two words for a closed listing
+    if state == "ended":
+        feed_id = row.get("_feed_id") or row.get("listing_id") or row.get("listing_key") or ""
+        if status.lower() == "expired" and (stored or not feed_id[:1].isalpha()):
+            return None  # it left the feed; the feed never said "Expired"
+        if feed_id[:1].isalpha() and status.lower() in _ENDED_WORDS:
+            return _ENDED_WORDS[status.lower()][0]
+    return status or None
+
+
+def feed_rows(prop_row: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """MLS number -> AMPRE's current row, for the TRREB listings at this address."""
+    from mls.services.cross_listings import _area, address_of
+
+    if not prop_row:
+        return {}
+    try:
+        rows = ampre_address_rows(address_of(prop_row), _area(prop_row))
+    except Exception:
+        return {}
+    return {str(row.get("listing_key") or "").strip().upper(): row for row in rows}
 
 
 def add_board_price_change(rows: list[dict[str, Any]], prop_row: dict[str, Any] | None) -> None:
@@ -453,6 +521,7 @@ def add_board_price_change(rows: list[dict[str, Any]], prop_row: dict[str, Any] 
             "standard_status": row.get("standard_status"),
             "listing_id": row.get("listing_id"),
             "listing_key": row.get("listing_key"),
+            "_mls": "",
         },
     )
     row["date_start"] = changed_at
@@ -488,9 +557,19 @@ def order_own_rows(rows: list[dict[str, Any]], *, rental: bool, prop_row: dict[s
 
 def no_future_dates(rows: list[dict[str, Any]]) -> None:
     """A date after today is a closing or lease start, not when the listing
-    ended (or a typo in the feed). Never show one: leave it blank."""
+    ended (or a typo in the feed). Never show one: leave it blank. A change
+    dated today is real, though: board dates are pinned to noon, which may
+    still be ahead."""
+    from zoneinfo import ZoneInfo
+
     now = timezone.now()
+    toronto = ZoneInfo("America/Toronto")
+    today = now.astimezone(toronto).date()
     for row in rows:
+        for field in ("date_start", "date_end"):
+            value = _as_dt(row.get(field))
+            if value and value > now and value.astimezone(toronto).date() == today:
+                row[field] = now
         start = _as_dt(row.get("date_start"))
         if start and start > now:
             row["date_start"] = None
@@ -516,17 +595,9 @@ def contract_dates(prop_row: dict[str, Any] | None) -> dict[str, Any]:
     ListingContractDate), for the TRREB listings at this home's address. This
     is the start date the board and HouseSigma show; OriginalEntryTimestamp is
     when the agent typed it in, often the next day."""
-    from mls.services.cross_listings import _area, address_of
-
-    if not prop_row:
-        return {}
-    try:
-        rows = ampre_address_rows(address_of(prop_row), _area(prop_row))
-    except Exception:
-        return {}
     return {
-        str(row.get("listing_key") or "").strip().upper(): row["listing_contract_date"]
-        for row in rows
+        mls: row["listing_contract_date"]
+        for mls, row in feed_rows(prop_row).items()
         if row.get("listing_contract_date")
     }
 
@@ -706,6 +777,19 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
     if own_event:
         own_event.pop("_list_price", None)
         own_event.pop("_rent", None)
+    if (
+        own_event
+        and own_event["event"] in SOLD_EVENTS
+        and history
+        and history[0]["event"] in ON_MARKET_EVENTS
+    ):
+        # A late "Active" snapshot landed after the sale: the sale is the
+        # listing's current status, so it goes last.
+        history = [
+            row
+            for row in history
+            if not (row["event"] in SOLD_EVENTS and row["price"] in (None, own_event["price"]))
+        ]
     if own_event and (
         not history
         or (
@@ -720,7 +804,10 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
         history.insert(0, own_event)
     rental = _is_rental(prop_row)
     order_own_rows(history, rental=rental, prop_row=prop_row)
-    apply_board_status(history, prop_row)
+    if history and (prop_row or {}).get("mls_status") and (
+        _state(history[0]["event"]) == _state((own_event or {}).get("event"))
+    ):
+        history[0]["_mls"] = prop_row["mls_status"].strip()  # the latest word
     add_board_price_change(history, prop_row)
     if rental:
         rent = (prop_row or {}).get("lease_amount") or (prop_row or {}).get("total_actual_rent")
@@ -744,9 +831,14 @@ def build_listing_history(listing_key: str, *, limit: int = 100) -> dict[str, An
     start_at_contract_date(combined, contract_dates(prop_row))
     end_at_relist(combined)
     no_future_dates(combined)
+    live = feed_rows(prop_row)
     for row in combined:
-        row.pop("_list_price", None)
-        row.pop("_rent", None)
+        row["lease"] = bool(row.pop("_rent", rental))
+        row["state"] = _state(row["event"])
+        feed_id = str(row.get("_feed_id") or row.get("listing_id") or "").strip().upper()
+        row["event"] = source_event(row, live.get(feed_id))
+        for private in ("_list_price", "_mls", "_feed_id"):
+            row.pop(private, None)
     combined.sort(key=lambda e: str(e["date_start"] or e["date_end"] or ""), reverse=True)
     return {
         "listing_key": key,

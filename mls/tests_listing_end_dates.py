@@ -185,7 +185,8 @@ class RelistHistoryTests(TestCase):
         self.assertEqual(new["date_start"].astimezone(TORONTO).date(), date(2026, 11, 27))
         self.assertIsNone(new["date_end"])
         self.assertEqual(old["listing_id"], "40860552")
-        self.assertEqual(old["event"], "Terminated")
+        self.assertIsNone(old["event"])  # DDF sent no final status
+        self.assertEqual(old["state"], "ended")
         self.assertEqual(old["date_end"].astimezone(TORONTO).date(), date(2026, 11, 27))
 
     def test_trreb_listing_keeps_its_ampre_status_and_date(self):
@@ -441,11 +442,32 @@ class HistoryConsistencyTests(TestCase):
         )
         with patch("django.utils.timezone.now", return_value=datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))):
             leased, active = build_listing_history("30567728")["history"]
-        self.assertEqual(active["event"], "For Lease")
+        self.assertEqual(active["event"], "Active")
         self.assertEqual(leased["event"], "Leased")
         self.assertGreaterEqual(leased["date_start"], active["date_start"])
         self.assertEqual(active["date_end"], leased["date_start"])
         self.assertEqual(leased["date_end"], date(2026, 12, 7))
+
+    def test_a_late_active_snapshot_does_not_reopen_a_leased_listing(self):
+        """W14274678: "Active" arrived after the lease was already recorded."""
+        from mls.models import PropertySnapshot
+        from mls.services.listing_history import build_listing_history
+
+        _ddf_listing(
+            listing_key="30612970", listing_id="W14274678", standard_status="Closed", mls_status="Leased",
+            txn_type="rent", list_price=Decimal("2200"), close_price=Decimal("2200"), close_date=date(2026, 12, 6),
+            original_entry_timestamp=datetime(2026, 12, 6, 15, tzinfo=ZoneInfo("UTC")),
+        )
+        for hour, status in ((16, "Closed"), (17, "Active")):
+            PropertySnapshot.objects.create(
+                listing_key="30612970", list_price=Decimal("2200"), standard_status=status,
+                close_price=Decimal("2200") if status == "Closed" else None,
+                event_at=datetime(2026, 12, 6, hour, tzinfo=ZoneInfo("UTC")),
+            )
+        with patch("django.utils.timezone.now", return_value=datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))):
+            leased, active = build_listing_history("30612970")["history"]
+        self.assertEqual((leased["event"], active["event"]), ("Leased", "Active"))
+        self.assertIsNotNone(active["date_end"])
 
     def test_a_closing_date_still_ahead_is_never_shown(self):
         from mls.services.listing_history import build_listing_history
@@ -491,7 +513,7 @@ class HistoryConsistencyTests(TestCase):
             source_modification_timestamp=ended,
         )
         expired, active = build_listing_history("5")["history"]
-        self.assertEqual(expired["event"], "Expired")
+        self.assertEqual((expired["event"], expired["state"]), (None, "ended"))
         self.assertIsNotNone(expired["date_end"])
         self.assertEqual(active["date_end"], expired["date_start"])
 
@@ -514,7 +536,7 @@ class HistoryConsistencyTests(TestCase):
         with patch("django.utils.timezone.now", return_value=datetime(2026, 12, 8, 18, tzinfo=ZoneInfo("UTC"))):
             sold, active = build_listing_history("30467401")["history"]
         self.assertEqual((sold["event"], sold["price"], sold["date_end"]), ("Sold", 650000.0, date(2026, 11, 26)))
-        self.assertEqual(active["event"], "For Sale")
+        self.assertEqual(active["event"], "Active")
         self.assertIsNotNone(active["date_end"])  # closed by the sale, not left open
         self.assertLessEqual(active["date_start"], sold["date_start"])
 
@@ -601,7 +623,7 @@ class FinalStatusTests(TestCase):
             source_modification_timestamp=datetime(2026, 9, 1, tzinfo=ZoneInfo("UTC")),
         )
         expired, active = build_listing_history("7")["history"]
-        self.assertEqual((expired["event"], expired["date_end"]), ("Expired", ended))
+        self.assertEqual((expired["event"], expired["state"], expired["date_end"]), (None, "ended", ended))
         self.assertEqual(active["date_end"], expired["date_start"])
 
     def test_a_lease_shows_its_rent_and_never_ends_before_it_starts(self):
@@ -622,7 +644,7 @@ class FinalStatusTests(TestCase):
         with patch("mls.services.listing_history.contract_dates", return_value={
             "W14173120": datetime(2026, 11, 12, 12, tzinfo=TORONTO)}):
             (row,) = build_listing_history("30504981")["history"]
-        self.assertEqual(row["event"], "For Lease")
+        self.assertEqual((row["event"], row["lease"]), ("Active", True))
         self.assertEqual(row["price"], 3200.0)
         self.assertEqual(_as_dt(row["date_start"]), datetime(2026, 11, 12, 5, 27, tzinfo=ZoneInfo("UTC")))
 

@@ -72,19 +72,6 @@ class BoardStatusAndPriceChangeTests(SimpleTestCase):
         row.update(over)
         return row
 
-    def test_conditional_board_status_names_the_open_period(self):
-        from mls.services.listing_history import apply_board_status
-
-        rows = [self.open_row()]
-        apply_board_status(rows, {"mls_status": "Sold Conditional"})
-        self.assertEqual(rows[0]["event"], "Sold Conditional")
-        rows = [self.open_row()]
-        apply_board_status(rows, {"mls_status": "Price Change"})
-        self.assertEqual(rows[0]["event"], "Price Change")
-        rows = [self.open_row()]
-        apply_board_status(rows, {"mls_status": "not"})
-        self.assertEqual(rows[0]["event"], "For Sale")
-
     def test_board_price_change_splits_the_open_period(self):
         from mls.services.listing_history import add_board_price_change
 
@@ -108,3 +95,62 @@ class BoardStatusAndPriceChangeTests(SimpleTestCase):
         rows = [self.open_row()]
         add_board_price_change(rows, {**board, "previous_list_price": 749000})
         self.assertEqual(len(rows), 1)
+
+
+class SourceEventTests(SimpleTestCase):
+    """The event is the feed's own wording, never ours."""
+
+    def word(self, event, status, mls="", listing_id="W1", live=None):
+        from mls.services.listing_history import source_event
+
+        return source_event(
+            {"event": event, "standard_status": status, "_mls": mls, "listing_id": listing_id}, live
+        )
+
+    def test_board_status_is_shown_as_sent(self):
+        self.assertEqual(self.word("For Sale", "Active", "Price Change"), "Price Change")
+        self.assertEqual(self.word("For Sale", "Active", "Sold Conditional Escape"), "Sold Conditional Escape")
+        self.assertEqual(self.word("Withdrawn", "Withdrawn", "Suspended"), "Suspended")
+        self.assertEqual(self.word("Terminated", "Cancelled", "Terminated"), "Terminated")
+        self.assertEqual(self.word("Leased", "Closed", "Leased"), "Leased")
+
+    def test_standard_status_when_there_is_no_board_status(self):
+        self.assertEqual(self.word("For Sale", "Active", listing_id="40880046"), "Active")
+        self.assertEqual(self.word("For Lease", "Active"), "Active")
+
+    def test_a_missing_board_status_is_the_word_the_board_uses(self):
+        self.assertEqual(self.word("Withdrawn", "Withdrawn"), "Suspended")
+        self.assertEqual(self.word("Terminated", "Cancelled"), "Terminated")
+        self.assertEqual(self.word("Expired", "Expired"), "Expired")
+        self.assertEqual(self.word("Sold", "Closed"), "Sold")
+
+    def test_a_stale_board_status_gives_way_to_the_feeds_current_row(self):
+        live = {"standard_status": "Active", "mls_status": "Extension"}
+        self.assertEqual(self.word("For Sale", "Active", "Expired", live=live), "Extension")
+        self.assertEqual(self.word("For Sale", "Active", "not"), "Active")
+        self.assertEqual(self.word("Sold", "Closed", "New"), "Sold")
+        # A live row in another state says nothing about this one.
+        self.assertEqual(self.word("Sold", "Closed", "New", live=live), "Sold")
+
+    def test_no_event_when_the_listing_just_left_the_feed(self):
+        self.assertIsNone(self.word("Expired", "Expired", listing_id="40880046"))
+        self.assertIsNone(self.word("Terminated", "Expired", listing_id="40880046"))
+        self.assertIsNone(self.word("Expired", "Expired", "New"))
+
+
+class FutureDateTests(SimpleTestCase):
+    def test_a_change_dated_noon_today_is_kept_and_later_days_are_not(self):
+        from datetime import datetime, timezone as tz
+        from unittest.mock import patch
+
+        from mls.services.listing_history import no_future_dates
+
+        now = datetime(2026, 12, 31, 13, tzinfo=tz.utc)  # 8 AM in Toronto
+        rows = [
+            {"date_start": datetime(2026, 12, 31, 17, tzinfo=tz.utc), "date_end": None},
+            {"date_start": None, "date_end": datetime(2027, 1, 7, 17, tzinfo=tz.utc)},
+        ]
+        with patch("django.utils.timezone.now", return_value=now):
+            no_future_dates(rows)
+        self.assertEqual(rows[0]["date_start"], now)
+        self.assertIsNone(rows[1]["date_end"])

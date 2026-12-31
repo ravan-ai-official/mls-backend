@@ -4247,7 +4247,7 @@ class PropertySnapshotsAPIView(APIView):
             # Earlier sales of the same home (address history) are sold data:
             # their prices need a signed-in viewer, like any sold listing.
             for row in payload["history"]:
-                if row.get("event") in {"Sold", "Leased"}:
+                if row.get("state") in {"sold", "leased"}:
                     row["price"] = None
         return Response(payload)
 
