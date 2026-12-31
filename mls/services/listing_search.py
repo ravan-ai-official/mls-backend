@@ -38,6 +38,7 @@ from mls.services.query_helpers import (
     with_bed_split,
     basements_q,
     HOME_TYPE_Q,
+    OWNERSHIP_UNSPECIFIED,
     _apply_common_filters,
     _apply_open_house_event_filters,
     _split_csv,
@@ -51,7 +52,8 @@ from mls.services.query_helpers import (
 )
 
 HOUSE_TYPES = ("detached", "semi", "townhouse", "multiplex")
-SEARCH_HOME_TYPES = ("detached", "semi", "townhouse", "condo", "multiplex", "land", "commercial")
+# "other" is everything the classifier could not place, so no listing is unreachable.
+SEARCH_HOME_TYPES = ("detached", "semi", "townhouse", "condo", "multiplex", "land", "commercial", "other")
 
 # Multiplex units: TRREB names the building, DDF gives a unit count.
 UNIT_OPTIONS = ("2", "3", "4", "5+")
@@ -221,6 +223,12 @@ def home_type_in(types) -> Q:
     for t in types:
         if t in HOME_TYPE_Q:
             legacy |= HOME_TYPE_Q[t]
+    if "other" in types:
+        # Not classified yet, and no text rule places it either.
+        placed = Q()
+        for rule in HOME_TYPE_Q.values():
+            placed |= rule
+        legacy |= ~placed
     q = Q(home_type__in=types)
     if legacy:
         q |= Q(home_type__isnull=True) & legacy
@@ -568,7 +576,7 @@ def _cache_key(params: Params, allow_delisted: bool, can_view_sold: bool) -> str
     items = [(k, sorted(str(v) for v in params.getlist(k))) for k in params.keys()]
     raw = json.dumps([items, allow_delisted, can_view_sold], sort_keys=True)
     # "All" totals changed meaning (now the tabs' sum); a new key skips the old ones.
-    version = "v4" if (params.get("transaction_type") or "").strip().lower() == "all" else "v3"
+    version = "v5" if (params.get("transaction_type") or "").strip().lower() == "all" else "v4s"
     return f"listing-facets:{version}:" + hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -780,6 +788,24 @@ def _conditional_counts(qs, options: dict[str, Q]) -> list[dict]:
     return [{"value": key, "count": totals[f"o{i}"] or 0} for i, key in enumerate(options)]
 
 
+def _ownership_options(rows) -> list[dict]:
+    """Every ownership value these listings have, most common first; blanks last."""
+    counts: dict[str, int] = {}
+    names: dict[str, str] = {}
+    blank = 0
+    for row in sorted(rows, key=lambda r: -r["n"]):
+        value = row["common_interest"] or ""
+        if not value:
+            blank += row["n"]
+            continue
+        names.setdefault(value.lower(), value)
+        counts[value.lower()] = counts.get(value.lower(), 0) + row["n"]
+    out = [{"value": names[k], "count": n} for k, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+    if blank:
+        out.append({"value": OWNERSHIP_UNSPECIFIED, "count": blank})
+    return out
+
+
 def listing_facets(params, *, allow_delisted: bool, can_view_sold: bool) -> dict:
     """Tab counts, result total and option counts for the listings page.
 
@@ -854,6 +880,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "beds": lambda: grouped(with_bed_split(facet_qs("beds")), "beds_main"),
         "beds_plus": lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra"),
         "baths": lambda: grouped(facet_qs("baths"), "bathrooms_total_integer"),
+        "ownership": lambda: grouped(facet_qs("common_interest"), "common_interest"),
         "price": lambda: facet_qs("price").aggregate(min=Min(price_field), max=Max(price_field)),
         "tab:sold": lambda: _count(tab_params(p, "sold"), allow_delisted),
     }
@@ -868,6 +895,9 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done["tab:sold"]}
     total = done["total"]
     by_type = {row["home_type"]: row["n"] for row in done["by_type"]}
+    if by_type.get(None):
+        # Rows not classified yet: count them the way the filter finds them.
+        by_type = {t: base_qs.filter(home_type_in([t])).count() for t in SEARCH_HOME_TYPES}
     home_types = [
         {"value": t, "count": done[f"type:{t}"] if t in scoped_types else by_type.get(t, 0)}
         for t in SEARCH_HOME_TYPES
@@ -878,6 +908,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "beds_plus": {"options": _at_least_counts(done["beds_plus"], "beds_extra", BEDS_PLUS_OPTIONS)},
         "baths": {"options": _at_least_counts(done["baths"], "bathrooms_total_integer", BATH_OPTIONS)},
     }
+    fields["common_interest"] = {"options": _ownership_options(done["ownership"])}
     price_range = done["price"]
     fields["price"] = {
         "min": float(price_range["min"]) if price_range["min"] is not None and not locked_sold else None,

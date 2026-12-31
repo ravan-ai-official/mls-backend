@@ -16,7 +16,12 @@ from django.db.models import Count, F, Max, Min, Q
 from django.db.models.functions import ExtractYear
 
 from mls.models import Content, ListingSubmission, ListingSubmissionMedia, PreComProperty
-from mls.services.query_helpers import BASEMENT_APARTMENT_Q, BASEMENT_WALKOUT_Q, keyword_terms
+from mls.services.query_helpers import (
+    BASEMENT_APARTMENT_Q,
+    BASEMENT_WALKOUT_Q,
+    OWNERSHIP_UNSPECIFIED,
+    keyword_terms,
+)
 from mls.services.place_match import filter_by_places, place_counts, split_city_list
 from mls.serializers_precon import _featured_image_url
 
@@ -24,9 +29,9 @@ from mls.serializers_precon import _featured_image_url
 NON_MLS_TRANSACTION_TYPES = frozenset({"precon", "assignment"})
 SUPPORTED_HOME_TYPES = frozenset({"detached", "semi", "townhouse", "condo"})
 # Precon adds the client's townhouse refinements (see precon_search_index).
-PRECON_HOME_TYPES = SUPPORTED_HOME_TYPES | {"freehold_townhouse", "condo_townhouse", "stacked_townhouse"}
+PRECON_HOME_TYPES = SUPPORTED_HOME_TYPES | {"freehold_townhouse", "condo_townhouse", "stacked_townhouse", "other"}
 # The assignment form's property types (ASSIGNMENT_PROPERTY_TYPES), as keys.
-ASSIGNMENT_HOME_TYPES = SUPPORTED_HOME_TYPES | {"condo_townhouse", "multiplex", "land", "commercial"}
+ASSIGNMENT_HOME_TYPES = SUPPORTED_HOME_TYPES | {"condo_townhouse", "multiplex", "land", "commercial", "other"}
 PRECON_OWNERSHIP_VALUES = ("Freehold", "Condominium", "Leasehold", "POTL")
 
 
@@ -66,7 +71,10 @@ def _precon_home_type_q(home_types: list[str]) -> Q:
     """
     combined = Q()
     for ht in home_types:
-        if ht in PRECON_HOME_TYPES:
+        if ht == "other":
+            # Projects with none of the known home types.
+            combined |= ~_precon_home_type_q(sorted(PRECON_HOME_TYPES - {"other"}))
+        elif ht in PRECON_HOME_TYPES:
             combined |= Q(home_types__contains=f",{ht},")
     return combined if combined else Q(pk__in=[])
 
@@ -80,7 +88,9 @@ def _ownership_q(field: str, raw: str) -> Q:
     combined = Q()
     for item in [part.strip() for part in (raw or "").split(",") if part.strip()]:
         compact = re.sub(r"[\s/_-]+", "", item.lower())
-        if compact.startswith("condo"):
+        if compact == OWNERSHIP_UNSPECIFIED:
+            combined |= Q(**{f"{field}__isnull": True}) | Q(**{field: ""})
+        elif compact.startswith("condo"):
             combined |= Q(**{f"{field}__icontains": "condo"})
         elif compact.startswith("free"):
             combined |= Q(**{f"{field}__icontains": "freehold"})
@@ -89,6 +99,28 @@ def _ownership_q(field: str, raw: str) -> Q:
         else:
             combined |= Q(**{f"{field}__icontains": item})
     return combined
+
+
+def _ownership_facets(qs, field: str, values) -> list[dict]:
+    """Ownership options counted with the filter itself, so each count is what
+    picking it returns. Adds stored values outside ``values`` and blanks."""
+    out, seen = [], set()
+    stored = qs.order_by().exclude(**{field: ""}).values_list(field, flat=True).distinct()
+    for value in [*values, *sorted(v.strip() for v in stored if v and v.strip())]:
+        q = _ownership_q(field, value)
+        # Two spellings of one title build the same filter.
+        if not q or str(q) in seen:
+            continue
+        if any(v.lower() in value.lower() for v in values) and value not in values:
+            continue  # "Freehold, POTL" is already counted under each
+        seen.add(str(q))
+        count = qs.order_by().filter(q).count()
+        if count:
+            out.append({"value": value, "count": count})
+    blank = qs.order_by().filter(_ownership_q(field, OWNERSHIP_UNSPECIFIED)).count()
+    if out and blank:
+        out.append({"value": OWNERSHIP_UNSPECIFIED, "count": blank})
+    return out
 
 
 _LISTING_ID_RE = re.compile(r"^\s*(?:(precon|assignment)[-\s#]*|#)?(\d{1,9})\s*$", re.IGNORECASE)
@@ -175,6 +207,8 @@ def _assignment_home_type_q(home_types: list[str]) -> Q | None:
             q = Q(property_type__icontains="land")
         elif ht == "commercial":
             q = Q(property_type__icontains="commercial")
+        elif ht == "other":
+            q = ~_assignment_home_type_q(sorted(ASSIGNMENT_HOME_TYPES - {"other"}))
         else:
             continue
         combined = q if combined is None else (combined | q)
@@ -747,7 +781,7 @@ def _merge_range(*ranges: dict | None) -> dict | None:
 
 def _precon_facets(qs) -> dict:
     types = qs.order_by().aggregate(
-        **{ht: Count("id", filter=Q(home_types__contains=f",{ht},")) for ht in sorted(PRECON_HOME_TYPES)}
+        **{ht: Count("id", filter=_precon_home_type_q([ht])) for ht in sorted(PRECON_HOME_TYPES)}
     )
     ranges = {
         "price": _range(qs, "price"),
@@ -766,13 +800,9 @@ def _precon_facets(qs) -> dict:
     stages = _value_counts(qs, "sales_stage")
     # Per municipality, as the city picker offers and the city filter matches.
     cities = place_counts(qs.order_by().values_list("city", flat=True))
-    # One bucket per value of the form's vocabulary; a project with Freehold
-    # and POTL home types counts in both.
-    ownership = [
-        {"value": value, "count": count}
-        for value in PRECON_OWNERSHIP_VALUES
-        if (count := qs.order_by().filter(ownership_type__icontains=value).count())
-    ]
+    # The form's vocabulary first; a project with Freehold and POTL home types
+    # counts in both.
+    ownership = _ownership_facets(qs, "ownership_type", PRECON_OWNERSHIP_VALUES)
     developers = _value_counts(qs, "developer_name")
 
     available = {"keywords"}
@@ -839,7 +869,7 @@ def _assignment_facets(qs) -> dict:
     ]
     cities = place_counts(qs.order_by().values_list("city", flat=True))
     builders = _value_counts(qs, "builder_name")
-    ownership = _value_counts(qs, "ownership_title")
+    ownership = _ownership_facets(qs, "ownership_title", ())
 
     available = {"keywords"}
     if cities:

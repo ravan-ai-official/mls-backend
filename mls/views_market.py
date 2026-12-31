@@ -189,7 +189,7 @@ class PropertyFacetsAPIView(APIView):
             # one short-lived cache entry per transaction type is enough.
             return Response(
                 cache.get_or_set(
-                    f"non_mls_facets:v1:{txn}",
+                    f"non_mls_facets:v2:{txn}",
                     lambda: non_mls_facets(inventory_kind=txn),
                     300,
                 )

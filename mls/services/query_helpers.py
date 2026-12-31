@@ -216,6 +216,21 @@ def _split_csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+# ``common_interest`` value for listings whose feed gives no ownership.
+OWNERSHIP_UNSPECIFIED = "unspecified"
+
+
+def common_interest_q(values) -> Q:
+    """Any of the picked ownership values, including "unspecified" (blank)."""
+    q = Q()
+    for value in values:
+        if value.lower() == OWNERSHIP_UNSPECIFIED:
+            q |= Q(common_interest__isnull=True) | Q(common_interest="")
+        else:
+            q |= Q(common_interest__iexact=value)
+    return q
+
+
 # One-character keywords match too broadly in ILIKE. No count cap: every
 # remaining term is applied, including past 30.
 MIN_KEYWORD_LENGTH = 2
@@ -702,12 +717,7 @@ def _apply_common_filters(
     if params.get("common_interest"):
         common_interests = _split_csv(params.get("common_interest", ""))
         if common_interests:
-            common_interest_q = Q()
-
-            for common_interest in common_interests:
-                common_interest_q |= Q(common_interest__iexact=common_interest)
-
-            qs = qs.filter(common_interest_q)
+            qs = qs.filter(common_interest_q(common_interests))
 
     if params.get("property_attached_yn") is not None:
         attached_value = str(params.get("property_attached_yn")).strip().lower()

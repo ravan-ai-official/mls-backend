@@ -76,6 +76,7 @@ from mls.services.map_aggregates import get_resolution_for_zoom
 from mls.services.nearby_amenities import nearby_amenities_payload
 from mls.services.overpass import OverpassUnavailable, run_query as run_overpass_query
 from mls.services.query_helpers import (
+    common_interest_q,
     bbox_q,
     HOME_TYPE_Q,
     apply_structure_filters,
@@ -366,12 +367,7 @@ def _apply_common_filters(
     if params.get("common_interest"):
         common_interests = _split_csv(params.get("common_interest", ""))
         if common_interests:
-            common_interest_q = Q()
-
-            for common_interest in common_interests:
-                common_interest_q |= Q(common_interest__iexact=common_interest)
-
-            qs = qs.filter(common_interest_q)
+            qs = qs.filter(common_interest_q(common_interests))
 
     if params.get("property_attached_yn") is not None:
         attached_value = str(params.get("property_attached_yn")).strip().lower()
