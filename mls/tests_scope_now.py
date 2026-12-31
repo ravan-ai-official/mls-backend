@@ -218,8 +218,8 @@ class PushAndCrmTests(TestCase):
         showing.pk = 94
         note = _format_inquiry_note(showing)
         self.assertIn("Preferred locations: 26 Millcliff Circle", note)
-        self.assertIn("Page URL: https://homeatlas.test/property/29692917", note)
-        self.assertIn("Inquiry ID (DB): 94", note)
+        self.assertIn("Page: https://homeatlas.test/property/29692917", note)
+        self.assertIn("Reference: Enquiry #94", note)
         self.assertNotIn("Property types", note)
         self.assertNotIn("Budget", note)
         self.assertNotIn("—", note)
@@ -238,7 +238,7 @@ class PushAndCrmTests(TestCase):
         )
         filled = _format_inquiry_note(buyer)
         self.assertIn("Property types: Condo", filled)
-        self.assertIn("Budget: 500000 – 800000", filled)
+        self.assertIn("Budget: $500,000 – $800,000", filled)
         self.assertIn("Min beds / baths: 2 / 1", filled)
         self.assertIn("Timeline: 3-6 months", filled)
 

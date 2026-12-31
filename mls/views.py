@@ -974,11 +974,10 @@ class ListingSubmissionSubmitAPIView(APIView):
                 source="assignment-submission",
                 tags=["assignment-submission"],
                 note=(
-                    "Assignment submission\n"
                     f"Address: {submission.address_line_1}, {submission.city}\n"
-                    f"Project: {submission.project_name or '—'}\n"
-                    f"Asking: {submission.asking_price or '—'}\n"
-                    f"Submission ID: {submission.pk}"
+                    f"Project: {submission.project_name or 'Not given'}\n"
+                    + (f"Asking price: ${submission.asking_price:,.0f}\n" if submission.asking_price else "")
+                    + f"Reference: Assignment HAA{100 + submission.pk}"
                 ),
                 user=request.user,
             )

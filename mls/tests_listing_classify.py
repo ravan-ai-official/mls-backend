@@ -123,6 +123,43 @@ class HomeTypeTests(SimpleTestCase):
             classify_home_type(property_sub_type="Single Family", property_attached_yn=True), "semi"
         )
 
+    def test_condo_owned_single_family_is_not_assumed_detached(self):
+        """DDF files apartments, townhouses and lockers as "Single Family"."""
+        cases = [
+            ("", "409-4006 Kilmer Drive", "Beautifully maintained 2-bedroom condo with a detached garage", "condo"),
+            ("Other", "31-515 Skyline Avenue", "Exceptional home with a finished basement", "condo"),
+            (None, "17 New Port Way", "Refurbished 2-storey semi-detached home", "semi"),
+            (None, "2195 Stonehenge Crescent", "Updated end-unit townhome near detached homes", "townhouse"),
+            (None, "20-10 Greenbrook Drive", "This detached bungalow in a peaceful court", "detached"),
+            ("House", "704-515 Riverside Drive", "Views from this beautiful condo", "condo"),
+            ("House", "233-2025 Meadowgate Boulevard", "This detached corner condo offers space", "detached"),
+            ("House", "23 North Pointe Drive", "This 2+1 bedroom brick bungalow", "detached"),
+            ("House", "26-383 Daventry Way", "Welcome to Kilworth Heights", "detached"),
+        ]
+        for structure, address, remarks, expected in cases:
+            with self.subTest(address=address):
+                self.assertEqual(
+                    classify_home_type(
+                        structure_type=structure, property_sub_type="Single Family",
+                        common_interest="Condo/Strata", unparsed_address=address,
+                        public_remarks=remarks, bedrooms_total=2,
+                    ),
+                    expected,
+                )
+        for address, remarks in [
+            ("Locker 148-15 Fort York Boulevard", "Short of storage space"),
+            ("C-68-2221 Yonge Street", "Bicycle/Storage unit for sale"),
+        ]:
+            self.assertEqual(
+                classify_home_type(
+                    property_sub_type="Single Family", common_interest="Condo/Strata",
+                    unparsed_address=address, public_remarks=remarks,
+                ),
+                "other",
+            )
+        # Freehold is unchanged.
+        self.assertEqual(classify_home_type(property_sub_type="Single Family", common_interest="Freehold"), "detached")
+
     def test_condo_and_townhouse_win(self):
         self.assertEqual(classify_home_type(structure_type="Apartment", property_sub_type="Multi-family"), "condo")
         self.assertEqual(classify_home_type(structure_type="Row / Townhouse", property_sub_type="Retail"), "townhouse")

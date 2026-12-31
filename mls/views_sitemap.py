@@ -2,7 +2,7 @@
 
 The only other way to enumerate listings is paging `properties/filter/`, which
 serializes full rows with per-row extra queries (~57s per 100 rows on the dev
-DB). A sitemap needs two columns, so this reads exactly those with
+DB). A sitemap needs four columns, so this reads exactly those with
 `values_list` and pages by primary key order so page N is stable between the
 count request and the page request.
 """
@@ -19,7 +19,7 @@ SITEMAP_PAGE_SIZE = 10000
 class SitemapListingKeysView(APIView):
     """GET /api/mls/properties/sitemap-keys/?page=N
 
-    Returns ``{count, page, page_size, results: [{listing_key, modified}]}`` for
+    Returns ``{count, page, page_size, results: [{listing_key, modified, address, city}]}`` for
     Active listings only; sold/expired pages should drop out of the index.
     ``?count_only=1`` skips the rows — the frontend needs the count alone to
     decide how many child sitemaps to advertise.
@@ -46,7 +46,7 @@ class SitemapListingKeysView(APIView):
                 {"count": count, "page": page, "page_size": SITEMAP_PAGE_SIZE, "results": []}
             )
         start = (page - 1) * SITEMAP_PAGE_SIZE
-        rows = qs.values_list("listing_key", "modification_timestamp")[
+        rows = qs.values_list("listing_key", "modification_timestamp", "unparsed_address", "city")[
             start : start + SITEMAP_PAGE_SIZE
         ]
 
@@ -59,8 +59,11 @@ class SitemapListingKeysView(APIView):
                     {
                         "listing_key": key,
                         "modified": modified.isoformat() if modified else None,
+                        # The site builds the listing URL from the address.
+                        "address": address or "",
+                        "city": city or "",
                     }
-                    for key, modified in rows
+                    for key, modified, address, city in rows
                 ],
             }
         )

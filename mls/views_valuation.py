@@ -473,10 +473,9 @@ class ValuationEstimateAPIView(APIView):
                     source="home-valuation",
                     tags=["home-valuation"],
                     note=(
-                        "Home valuation requested\n"
-                        f"Address: {address or '—'}\n"
-                        f"City: {city or '—'}\n"
-                        f"Estimate: {round(point, 2)}"
+                        f"Address: {address or 'Not given'}\n"
+                        + (f"City: {city}\n" if city else "")
+                        + (f"Estimate: ${point:,.0f}" if point > 0 else "Estimate: not enough recent sales nearby")
                     ),
                     user=user,
                 )

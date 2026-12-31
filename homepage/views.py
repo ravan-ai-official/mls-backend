@@ -382,7 +382,6 @@ class NearbyAlertListCreateView(APIView):
             source="neighbour-alert",
             tags=["neighbour-alert"],
             note=(
-                "Neighbour alert sign-up\n"
                 f"Location: {alert.label}\n"
                 f"Radius: {alert.radius_km} km"
             ),

@@ -2,11 +2,14 @@
 Sync property inquiries to GoHighLevel (contact + note).
 """
 import logging
+import re
+
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 
 from accounts.services import create_ghl_contact, describe_ghl_lead
-from mls.models import PropertyInquiry
+from mls.models import Property, PropertyInquiry
+from mls.services.lead_format import clean_message, format_lead_note
 
 logger = logging.getLogger(__name__)
 
@@ -29,18 +32,60 @@ def _inquiry_tags(inquiry: PropertyInquiry) -> list[str]:
     return tags
 
 
+_INTENT_HEADINGS = {
+    "buy": "Buyer enquiry",
+    "sell": "Seller enquiry",
+    "sell_assignment": "Sell an assignment enquiry",
+    "rent": "Rental enquiry",
+    "explore": "General enquiry",
+    "showing": "Schedule viewing",
+}
+
+
 def _lead_heading(inquiry: PropertyInquiry) -> str:
+    """Which form the lead came from. The intent alone cannot say: contact,
+    pre-construction, assignment and buyer forms all send "buy"."""
+    meta = inquiry.metadata_json if isinstance(inquiry.metadata_json, dict) else {}
+    key = (inquiry.listing_key or "").upper()
     if inquiry.is_vip_list:
         return "VIP preconstruction access"
-    if inquiry.intent == "showing":
-        return "Schedule viewing"
-    return inquiry.get_intent_display() or "Property inquiry"
+    if meta.get("source") == "contact_page":
+        return "Contact form enquiry"
+    if inquiry.intent == "sell_valuation":
+        listing_type = str(meta.get("listing_type") or "").lower()
+        if "rent" in listing_type or "lease" in listing_type:
+            return "Rental market analysis request"
+        return "Market analysis request" if listing_type else "Home valuation request"
+    if inquiry.intent in {"buy", "explore"}:
+        if key.startswith("ASSIGNMENT-"):
+            return "Assignment enquiry"
+        if key.startswith("PRECON-"):
+            return "Pre-construction interest"
+    return _INTENT_HEADINGS.get(inquiry.intent, "Property enquiry")
+
+
+def _listing_label(inquiry: PropertyInquiry) -> str:
+    """The listing as the team knows it: HA number, or address and MLS® number."""
+    key = (inquiry.listing_key or "").strip()
+    own = re.fullmatch(r"(precon|assignment)-(\d+)", key, re.IGNORECASE)
+    if own:
+        number = 100 + int(own.group(2))
+        if own.group(1).lower() == "precon":
+            return f"Pre-construction project HA{number}"
+        return f"Assignment HAA{number}"
+    if not key:
+        return ""
+    row = Property.objects.filter(listing_key=key).values("unparsed_address", "listing_id").first()
+    if not row or not row["listing_id"]:
+        return key
+    number = f"MLS® {row['listing_id']}"
+    return f"{row['unparsed_address']} ({number})" if row["unparsed_address"] else number
 
 
 def _lead_source(inquiry: PropertyInquiry) -> str:
     """One line an agent can read on the contact without opening a note."""
     heading = _lead_heading(inquiry)
-    message = " ".join((inquiry.message or "").split())
+    message = " ".join(clean_message(inquiry.message).split())
     if message:
         return f"{heading}: {message}"[:180]
     return heading
@@ -74,17 +119,18 @@ def inquiry_detail_lines(inquiry: PropertyInquiry) -> list[str]:
         if line:
             lines.append(line)
 
+    add(_detail_line("Listing", _listing_label(inquiry)))
     add(_detail_line("Preferred locations", inquiry.preferred_locations))
     add(_detail_line("Property types", inquiry.property_types))
 
     budget_min = inquiry.budget_min
     budget_max = inquiry.budget_max
     if budget_min is not None and budget_max is not None:
-        add(f"Budget: {budget_min} – {budget_max}")
+        add(f"Budget: ${budget_min:,} – ${budget_max:,}")
     elif budget_min is not None:
-        add(f"Budget min: {budget_min}")
+        add(f"Budget: from ${budget_min:,}")
     elif budget_max is not None:
-        add(f"Budget max: {budget_max}")
+        add(f"Budget: up to ${budget_max:,}")
 
     beds = inquiry.bedrooms_min
     baths = inquiry.bathrooms_min
@@ -101,23 +147,20 @@ def inquiry_detail_lines(inquiry: PropertyInquiry) -> list[str]:
             add(f"Attached file: {inquiry.attachment.url}")
         except Exception:  # storage misconfigured; the admin still has the file
             add(f"Attached file: {inquiry.attachment.name}")
-    add(_detail_line("Page URL", inquiry.page_url))
+    add(_detail_line("Page", inquiry.page_url))
     if inquiry.pk:
-        add(f"Inquiry ID (DB): {inquiry.pk}")
+        add(f"Reference: Enquiry #{inquiry.pk}")
     return lines
 
 
 def _format_inquiry_note(inquiry: PropertyInquiry) -> str:
-    lines = [
-        _lead_heading(inquiry),
-        "",
-        f"Intent: {inquiry.get_intent_display()}",
-        f"Message:\n{inquiry.message}",
-    ]
-    details = inquiry_detail_lines(inquiry)
-    if details:
-        lines.extend(["", *details])
-    return "\n".join(lines)
+    return format_lead_note(
+        name=f"{inquiry.first_name} {inquiry.last_name or ''}".strip(),
+        email=inquiry.email,
+        phone=inquiry.phone,
+        message=clean_message(inquiry.message),
+        details=inquiry_detail_lines(inquiry),
+    )
 
 
 def sync_inquiry_to_ghl(inquiry: PropertyInquiry) -> None:

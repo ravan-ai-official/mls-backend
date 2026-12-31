@@ -123,11 +123,22 @@ def _ownership_facets(qs, field: str, values) -> list[dict]:
     return out
 
 
+# Public display ids on our own listings: project 1 is HA101, assignment 1 is HAA101.
+_PUBLIC_ID_RE = re.compile(r"^\s*#?\s*(HAA?)[\s-]*(\d{3,9})\s*$", re.IGNORECASE)
+_PUBLIC_ID_KIND = {"HA": "precon", "HAA": "assignment"}
 _LISTING_ID_RE = re.compile(r"^\s*(?:(precon|assignment)[-\s#]*|#)?(\d{1,9})\s*$", re.IGNORECASE)
 
 
 def listing_id_from_search(term: str, kind: str) -> int | None:
-    """'14', '#14' or 'precon-14' (the card's listing key) -> 14 for that kind."""
+    """'14', '#14' or 'precon-14' (the card's listing key) -> 14 for that kind.
+
+    The number shown on the card works too: 'HA114' (project) or 'HAA114'
+    (assignment) -> 14.
+    """
+    public = _PUBLIC_ID_RE.match(term or "")
+    if public:
+        number = int(public.group(2)) - 100
+        return number if number > 0 and _PUBLIC_ID_KIND[public.group(1).upper()] == kind else None
     match = _LISTING_ID_RE.match(term or "")
     if not match:
         return None

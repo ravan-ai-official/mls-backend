@@ -12,6 +12,7 @@ import logging
 from django.contrib.auth import get_user_model
 
 from accounts.services import create_ghl_contact, describe_ghl_lead
+from mls.services.lead_format import format_lead_note
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ _TITLES = {
     "newsletter": "Newsletter sign-up",
     "neighbour-alert": "Neighbour alert",
     "assignment-submission": "Assignment submission",
+    "assignment-withdrawal-request": "Assignment withdrawal request",
     "home-valuation": "Home valuation",
 }
 
@@ -83,6 +85,9 @@ def push_lead_to_ghl(
                 user.save(update_fields=["ghl_contact_id"])
 
         if contact_id and note:
-            describe_ghl_lead(contact_id, title=heading, body=note, source=visible, tags=lead_tags)
+            body = format_lead_note(
+                name=f"{first_name or ''} {last_name or ''}".strip(), email=email, phone=phone, message=note
+            )
+            describe_ghl_lead(contact_id, title=heading, body=body, source=visible, tags=lead_tags)
     except Exception:
         logger.exception("push_lead_to_ghl failed for source=%s", source)

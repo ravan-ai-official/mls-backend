@@ -139,12 +139,70 @@ _MULTIPLEX_WORDS = ("duplex", "triplex", "fourplex", "multiplex", "multi-family"
 _LAND_SUBTYPES = ("vacant land", "agricultur", "farm", "land")
 
 
+# What a description calls the home; the earliest match wins. "Detached" skips
+# "semi-detached" and "detached double garage".
+_DESCRIBED_AS = (
+    ("semi", re.compile(r"semi[\s-]*detached", re.I)),
+    ("townhouse", re.compile(r"\btown[\s-]?(?:house|home)s?\b|\brow (?:house|unit)", re.I)),
+    (
+        "detached",
+        re.compile(
+            r"(?<!semi)(?<!semi-)(?<!semi )\bdetached\b"
+            r"(?!\s+(?:\w+[\s-]+){0,3}?(?:garage|workshop|shop\b|garden|studio|shed))",
+            re.I,
+        ),
+    ),
+    (
+        "condo",
+        re.compile(
+            r"\bapartments?\b|\bpenthouse\b|\bcondo(?:minium)? building|\b(?:low|mid|high)[\s-]rise"
+            r"|(?:first|second|third|fourth|main|ground|top|\d+(?:st|nd|rd|th))[\s-]floor "
+            r"(?:\d[\s-]bed\w*[\s-]+)?(?:unit|condo|suite)",
+            re.I,
+        ),
+    ),
+)
+_STORAGE = re.compile(r"\blockers?\b|\bstorage\b|\bparking\b|\bboat slip|\bdock\b", re.I)
+_LEADING_UNIT = re.compile(r"^\s*(?:(?:unit|suite|apt)\s*|#\s*)?(\w{1,6})\s*-\s*\d", re.I)
+
+
+def _described_as(remarks) -> str | None:
+    hits = [(m.start(), kind) for kind, rule in _DESCRIBED_AS if (m := rule.search(remarks or ""))]
+    return min(hits)[1] if hits else None
+
+
+def _condo_owned_type(structure, remarks, address, unit, beds) -> str | None:
+    """Home type of a condo-owned "Single Family" listing.
+
+    DDF files apartments, townhouses, shared cottages and even lockers under
+    "Single Family", often with no building type, so that alone never means
+    detached here. None: the feed's "House" stands (a real detached condo).
+    """
+    if structure in {"", "other"}:
+        if re.search(r"\blocker\b", address or "", re.I) or (not beds and _STORAGE.search(remarks or "")):
+            return "other"
+        return _described_as(remarks) or "condo"
+    if structure == "house":
+        unit = str(unit or "").strip()
+        if not unit and (match := _LEADING_UNIT.match(address or "")):
+            unit = match.group(1)
+        # An apartment number (704) on a "House" nobody calls a house.
+        if re.fullmatch(r"\d{3,4}[a-z]?", unit, re.I):
+            return _described_as(remarks) or "condo"
+    return None
+
+
 def classify_home_type(
     *,
     structure_type=None,
     property_sub_type=None,
     architectural_style=None,
     property_attached_yn=None,
+    common_interest=None,
+    public_remarks=None,
+    unparsed_address=None,
+    unit_number=None,
+    bedrooms_total=None,
 ) -> str:
     """detached / semi / townhouse / condo / multiplex / land / commercial / other.
 
@@ -176,6 +234,10 @@ def classify_home_type(
         return "multiplex"
     if "mobile" in structure or "mobile" in sub:
         return "other"
+    if sub in {"single family", "single family residence"} and _text(common_interest).startswith("condo"):
+        owned = _condo_owned_type(structure, public_remarks, unparsed_address, unit_number, bedrooms_total)
+        if owned:
+            return owned
     if "house" in structure or "modular" in structure or sub in {"single family", "single family residence"}:
         return "semi" if property_attached_yn else "detached"
     if sub in {"detached", "single family residence"} or sub.startswith("detached"):
@@ -315,6 +377,11 @@ def classify_values(values: dict, *, current_txn=None) -> dict:
         property_sub_type=get("property_sub_type"),
         architectural_style=get("architectural_style"),
         property_attached_yn=get("property_attached_yn"),
+        common_interest=get("common_interest"),
+        public_remarks=get("public_remarks"),
+        unparsed_address=get("unparsed_address"),
+        unit_number=get("unit_number"),
+        bedrooms_total=get("bedrooms_total"),
     )
     # ``storeys`` holds DDF's exact value (1.5) when the mapper set it;
     # ``stories`` is the older integer column.
@@ -352,6 +419,9 @@ def classify_property(prop) -> list[str]:
             "property_sub_type",
             "architectural_style",
             "property_attached_yn",
+            "common_interest",
+            "public_remarks",
+            "bedrooms_total",
             "stories",
             "storeys",
             "unit_number",

@@ -10,7 +10,8 @@ from backend.email_layout import button, details, paragraph, quote, render_email
 from django.utils import timezone
 
 from mls.models import PropertyInquiry
-from mls.services.inquiry_ghl import inquiry_detail_lines
+from mls.services.inquiry_ghl import _lead_heading, inquiry_detail_lines
+from mls.services.lead_format import clean_message
 
 logger = logging.getLogger(__name__)
 
@@ -31,18 +32,19 @@ def send_inquiry_email_to_realtor(inquiry: PropertyInquiry) -> None:
             return
 
         name = f"{inquiry.first_name} {inquiry.last_name}".strip()
-        subject = f"New property inquiry from {name or inquiry.email}"
+        lead_heading = _lead_heading(inquiry)
+        message = clean_message(inquiry.message)
+        subject = f"{lead_heading} from {name or inquiry.email}"
 
         body_lines = [
-            "A visitor submitted a Find My Home / property inquiry.",
+            f"New website lead: {lead_heading}",
             "",
             f"Name: {name}",
             f"Email: {inquiry.email}",
             f"Phone: {inquiry.phone or '—'}",
-            f"Intent: {inquiry.get_intent_display()}",
             "",
             "Message:",
-            inquiry.message,
+            message,
             "",
             *inquiry_detail_lines(inquiry),
             "",
@@ -51,17 +53,16 @@ def send_inquiry_email_to_realtor(inquiry: PropertyInquiry) -> None:
         body = "\n".join(body_lines)
         html = render_email(
             eyebrow="New lead",
-            heading=f"Inquiry from {name or inquiry.email}",
-            preheader=(inquiry.message or "")[:120],
+            heading=lead_heading,
+            preheader=message[:120],
             blocks=[
-                paragraph("A visitor submitted a Find My Home / property inquiry."),
+                paragraph("A visitor sent this from the website."),
                 details([
                     ("Name", name),
                     ("Email", inquiry.email, f"mailto:{inquiry.email}"),
                     ("Phone", inquiry.phone or "—", f"tel:{inquiry.phone}" if inquiry.phone else ""),
-                    ("Intent", inquiry.get_intent_display()),
                 ]),
-                quote(inquiry.message, "Message") if (inquiry.message or "").strip() else None,
+                quote(message, "Message") if message else None,
                 details(
                     [
                         (label, value, value if value.startswith("http") else "")

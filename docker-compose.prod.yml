@@ -73,7 +73,7 @@ services:
       WEB_THREADS: ${WEB_THREADS:-3}
     depends_on:
       cloudsql-proxy:
-        condition: service_healthy
+        condition: service_started
       redis:
         condition: service_healthy
     expose:
@@ -96,7 +96,7 @@ services:
     env_file: .env.prod
     depends_on:
       cloudsql-proxy:
-        condition: service_healthy
+        condition: service_started
       redis:
         condition: service_healthy
     command: ["celery", "-A", "backend", "worker", "-l", "info", "--concurrency=${CELERY_CONCURRENCY:-2}"]
@@ -111,7 +111,7 @@ services:
     env_file: .env.prod
     depends_on:
       cloudsql-proxy:
-        condition: service_healthy
+        condition: service_started
       redis:
         condition: service_healthy
     command: ["celery", "-A", "backend", "beat", "-l", "info"]

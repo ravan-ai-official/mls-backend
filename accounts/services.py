@@ -1,6 +1,9 @@
-import requests
 import logging
+from datetime import timedelta, timezone as dt_timezone
+
+import requests
 from django.conf import settings
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +26,12 @@ _lead_details_field_checked = False
 
 def _ghl_ready():
     return bool(getattr(settings, "GHL_API_KEY", None) and getattr(settings, "GHL_LOCATION_ID", None))
+
+
+def _notify_user_ids():
+    """GoHighLevel users alerted about each lead (GHL_USER_ID, comma-separated)."""
+    raw = getattr(settings, "GHL_USER_ID", "") or ""
+    return list(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
 
 
 def _contact_id_from_payload(data):
@@ -168,12 +177,13 @@ def add_ghl_contact_note(contact_id, note_text, title=None):
     if title:
         rich["title"] = str(title).strip()[:80]
         rich["pinned"] = True
-    user_id = getattr(settings, "GHL_USER_ID", "") or ""
+    user_ids = _notify_user_ids()
     attempts = []
-    if user_id:
-        attempts.append({**rich, "userId": user_id})
+    if user_ids:
+        attempts.append({**rich, "userId": user_ids[0]})
     attempts.append(dict(rich))
-    attempts.append({"body": text})
+    # No title field here, so the heading goes into the text.
+    attempts.append({"body": f"{rich['title']}\n\n{text}" if title else text})
     sent = []
     for payload in attempts:
         key = tuple(sorted(payload.items()))
@@ -186,19 +196,25 @@ def add_ghl_contact_note(contact_id, note_text, title=None):
 
 
 def add_ghl_internal_comment(contact_id, message):
-    """Puts the lead reason in the contact's conversation, where agents read messages."""
+    """Puts the lead reason in the contact's conversation, where agents read messages.
+
+    Everyone in GHL_USER_ID is mentioned: a mention is what makes GoHighLevel
+    notify them (notes and unmentioned comments are silent).
+    """
     text = (message or "").strip()
     if not contact_id or not text or not getattr(settings, "GHL_API_KEY", None):
         return False
+    user_ids = _notify_user_ids()
+    tags = " ".join(f"@Team<userId>{user_id}</userId>" for user_id in user_ids)
+    # No "status": the API accepts it from OAuth apps only, not private tokens.
     payload = {
         "type": "InternalComment",
         "contactId": contact_id,
-        "message": text[:4000],
-        "status": "delivered",
+        "message": f"{tags}\n{text[:4000]}" if tags else text[:4000],
+        "mentions": user_ids,
     }
-    user_id = getattr(settings, "GHL_USER_ID", "") or ""
-    if user_id:
-        payload["userId"] = user_id
+    if user_ids:
+        payload["userId"] = user_ids[0]
     try:
         response = requests.post(
             f"{GHL_API_BASE}/conversations/messages",
@@ -214,6 +230,43 @@ def add_ghl_internal_comment(contact_id, message):
         return True
     logger.error("GHL internal comment failed: %s - %s", response.status_code, response.text)
     return False
+
+
+def add_ghl_follow_up_task(contact_id, title, body):
+    """Assign a follow-up task to each GHL_USER_ID. True when one was created."""
+    created = False
+    due = (timezone.now() + timedelta(hours=1)).astimezone(dt_timezone.utc)
+    for user_id in _notify_user_ids():
+        try:
+            response = requests.post(
+                f"{GHL_API_BASE}/contacts/{contact_id}/tasks",
+                json={
+                    "title": f"Follow up: {title}"[:120],
+                    "body": (body or "")[:4000],
+                    "dueDate": due.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "completed": False,
+                    "assignedTo": user_id,
+                },
+                headers=_headers(),
+                timeout=12,
+            )
+        except requests.exceptions.RequestException as exc:
+            logger.error("GHL follow-up task request error: %s", exc)
+            continue
+        if response.status_code in (200, 201):
+            created = True
+        else:
+            logger.error("GHL follow-up task failed: %s - %s", response.status_code, response.text)
+    return created
+
+
+def notify_ghl_team(contact_id, heading, text):
+    """Alert the team in GoHighLevel: a mention, or an assigned task if that fails."""
+    if not _notify_user_ids():
+        logger.warning("GHL_USER_ID is not set: leads are saved in GoHighLevel but nobody is notified")
+    if add_ghl_internal_comment(contact_id, f"{heading}\n\n{text}" if text != heading else heading):
+        return True
+    return add_ghl_follow_up_task(contact_id, heading, text)
 
 
 def add_ghl_tags(contact_id, tags):
@@ -279,8 +332,8 @@ def describe_ghl_lead(contact_id, *, title, body, source=None, tags=None):
     Make a lead's purpose visible on the contact, not only inside a note.
 
     Writes the reason into the contact source (the column on the contacts
-    list), a pinned note, an internal conversation comment, and a Lead details
-    field on the contact card. Returns True when at least one of those landed.
+    list), a pinned note, a conversation comment that notifies the team, and a
+    Lead details field on the contact card. Returns True when at least one of those landed.
     Never raises.
     """
     if not contact_id or not getattr(settings, "GHL_API_KEY", None):
@@ -292,7 +345,7 @@ def describe_ghl_lead(contact_id, *, title, body, source=None, tags=None):
     try:
         if add_ghl_contact_note(contact_id, text, title=heading):
             ok = True
-        if add_ghl_internal_comment(contact_id, f"{heading}\n\n{text}" if text != heading else heading):
+        if notify_ghl_team(contact_id, heading, text):
             ok = True
         if add_ghl_tags(contact_id, tags):
             ok = True

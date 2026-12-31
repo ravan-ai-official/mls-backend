@@ -12,6 +12,11 @@ class ProjectSearchTests(TestCase):
         self.assertEqual(listing_id_from_search("precon-14", "precon"), 14)
         self.assertEqual(listing_id_from_search("Assignment-13", "assignment"), 13)
         self.assertIsNone(listing_id_from_search("assignment-13", "precon"))
+        self.assertEqual(listing_id_from_search("HA142", "precon"), 42)
+        self.assertEqual(listing_id_from_search(" haa145 ", "assignment"), 45)
+        self.assertIsNone(listing_id_from_search("HA142", "assignment"))
+        self.assertIsNone(listing_id_from_search("HAA145", "precon"))
+        self.assertIsNone(listing_id_from_search("HA100", "precon"))
         self.assertIsNone(listing_id_from_search("123 main street", "assignment"))
 
     def test_pasted_card_address_splits_on_commas(self):
