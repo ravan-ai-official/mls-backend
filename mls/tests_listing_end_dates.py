@@ -15,7 +15,7 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from mls.models import ListingSyncStatus, Property
-from mls.services import listing_refresh
+from mls.services import listing_merge, listing_refresh
 from mls.services.listing_refresh import _ampre_status_date, last_confirmed_on_ddf
 
 TORONTO = ZoneInfo("America/Toronto")
@@ -60,6 +60,10 @@ def _ddf_listing(**fields):
     )
     values.update(fields)
     return Property.objects.create(**values)
+
+
+# The real function, before the tests below replace it.
+_real_fetch_ampre_rows = listing_merge.fetch_ampre_rows
 
 
 class PageViewNeverExpiresTests(TestCase):
@@ -114,6 +118,34 @@ class ReconcileEndDateTests(TestCase):
         still.refresh_from_db()
         self.assertEqual((leased.standard_status, leased.mls_status), ("Closed", "Leased"))
         self.assertEqual(still.standard_status, "Active Under Contract")
+
+    def test_a_failed_board_lookup_never_retires_a_home(self, *_mocks):
+        from mls.services.ampre_client import AmpreClientError
+        from mls.services.listing_merge import fetch_ampre_rows
+
+        failed = set()
+        with patch("mls.services.ampre_client.fetch_property_page", side_effect=AmpreClientError("down")):
+            self.assertEqual(_real_fetch_ampre_rows(["X1"], failed=failed), {})
+        self.assertEqual(failed, {"X1"})
+
+        home = _ddf_listing()
+        fetch_ampre_rows.side_effect = lambda ids, failed: failed.update(ids) or {}
+        self.addCleanup(setattr, fetch_ampre_rows, "side_effect", None)
+        self._run({"3"}, {"3"})
+        home.refresh_from_db()
+        self.assertEqual(home.standard_status, "Active")
+
+    def test_rows_are_compared_in_batches(self, fetch, _token):
+        homes = [_ddf_listing(listing_key=str(n), listing_id=f"X{n}") for n in range(10, 15)]
+        fetch.side_effect = lambda ids, failed: {
+            i: {"ListingKey": i, "StandardStatus": "Active" if i == "X12" else "Closed"} for i in ids
+        }
+        with patch("mls.management.commands.reconcile_ddf_listings.RESOLVE_CHUNK", 2):
+            self._run({"3"}, {"3"})
+        self.assertEqual(fetch.call_count, 3)
+        for home in homes:
+            home.refresh_from_db()
+        self.assertEqual([h.standard_status for h in homes], ["Closed", "Closed", "Active", "Closed", "Closed"])
 
     def test_expired_listing_still_on_ddf_is_restored(self, *_mocks):
         wrongly = _ddf_listing(standard_status="Expired", status_change_timestamp=timezone.now())

@@ -33,6 +33,9 @@ MAX_RETIRE_SHARE = 0.10
 MIN_SCAN_SHARE = 0.97
 
 
+# Rows compared with AMPRE at a time (full AMPRE payloads are large).
+RESOLVE_CHUNK = 200
+
 ON_MARKET_STATUSES = ("Active", "Active Under Contract", "Pending")
 _KEEP = {status.lower() for status in ON_MARKET_STATUSES}
 
@@ -272,34 +275,48 @@ class Command(BaseCommand):
         from mls.services.listing_merge import fetch_ampre_rows, apply_primary
         from mls.services.listing_refresh import map_ampre_row
 
-        outcome = {"ampre_active": 0, "ampre_status": 0, "expired": 0}
-        if not gone:
-            return outcome
-        mls_ids = sorted({(p.listing_id or p.listing_key).strip() for p in gone})
-        try:
-            ampre = fetch_ampre_rows(mls_ids)
-        except Exception as exc:
-            self.stderr.write(self.style.WARNING(f"AMPRE lookup failed: {exc}"))
-            ampre = {}
+        outcome = {"ampre_active": 0, "ampre_status": 0, "expired": 0, "unchecked": 0}
 
         # Decide every row first, so the safety limit is checked before
-        # anything is written.
-        plan = []  # (prop, AMPRE values, or None for Expired)
-        ids = [p.id for p in gone]
-        for prop in Property.objects.filter(id__in=ids):
-            row = ampre.get((prop.listing_id or prop.listing_key).strip())
-            if row:
-                values = map_ampre_row(row)
-                status = (values.get("standard_status") or "").strip()
-                if status.lower() in _KEEP and status == (prop.standard_status or ""):
-                    # Not syndicated to DDF any more but still live on TRREB.
-                    outcome["ampre_active"] += 1
+        # anything is written. In small batches: about 20,000 rows get here and
+        # the worker has 400 MB, so only the rows that change are remembered.
+        plan = []  # (row id, AMPRE values, or None for Expired)
+        for start in range(0, len(gone), RESOLVE_CHUNK):
+            batch = gone[start:start + RESOLVE_CHUNK]
+            mls_ids = sorted({(p.listing_id or p.listing_key).strip() for p in batch})
+            failed: set[str] = set()
+            try:
+                ampre = fetch_ampre_rows(mls_ids, failed=failed)
+            except Exception as exc:
+                self.stderr.write(self.style.WARNING(f"AMPRE lookup failed: {exc}"))
+                ampre, failed = {}, set(mls_ids)
+            statuses = dict(
+                Property.objects.filter(id__in=[p.id for p in batch]).values_list("id", "standard_status")
+            )
+            for prop in batch:
+                if prop.id not in statuses:
                     continue
-                outcome["ampre_status"] += 1
-                plan.append((prop, values))
-            else:
-                outcome["expired"] += 1
-                plan.append((prop, None))
+                mls_id = (prop.listing_id or prop.listing_key).strip()
+                row = ampre.get(mls_id)
+                if row:
+                    values = map_ampre_row(row)
+                    status = (values.get("standard_status") or "").strip()
+                    if status.lower() in _KEEP and status == (statuses[prop.id] or ""):
+                        # Not syndicated to DDF any more but still live on TRREB.
+                        outcome["ampre_active"] += 1
+                        continue
+                    outcome["ampre_status"] += 1
+                elif mls_id in failed:
+                    # AMPRE could not be asked: never retire a home on that.
+                    outcome["unchecked"] += 1
+                    continue
+                else:
+                    outcome["expired"] += 1
+                    values = None
+                if max_changes is None or len(plan) <= max_changes:
+                    plan.append((prop.id, values))
+        if outcome["unchecked"]:
+            self.stdout.write(f"  {outcome['unchecked']:,} rows kept because AMPRE could not be asked.")
 
         if max_changes is not None and len(plan) > max_changes:
             outcome["refused"] = True
@@ -311,7 +328,10 @@ class Command(BaseCommand):
         from mls.services.listing_refresh import last_confirmed_on_ddf
 
         events = EventBuffer("reconcile")
-        for prop, values in plan:
+        for prop_id, values in plan:
+            prop = Property.objects.filter(id=prop_id).first()
+            if prop is None:
+                continue
             before = tracked_state(prop)
             if values is not None:
                 values.pop("category_type", None)

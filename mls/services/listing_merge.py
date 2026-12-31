@@ -122,7 +122,12 @@ def apply_supplement(
     return changed
 
 
-def fetch_ampre_rows(listing_ids: list[str]) -> dict[str, dict]:
+def fetch_ampre_rows(listing_ids: list[str], *, failed: set[str] | None = None) -> dict[str, dict]:
+    """AMPRE rows by MLS number.
+
+    Numbers whose lookup errored are added to ``failed``: they are missing from
+    the result because AMPRE could not be asked, not because it lacks them.
+    """
     from mls.services.ampre_client import AmpreClientError, fetch_property_page
     from mls.services.listing_refresh import SELECT_FIELDS_CORE, SELECT_FIELDS_EXTENDED
 
@@ -144,6 +149,8 @@ def fetch_ampre_rows(listing_ids: list[str]) -> dict[str, dict]:
                 break
             except AmpreClientError as exc:
                 logger.warning("AMPRE enrich chunk failed (%s fields): %s", len(select), exc)
+        if rows is None and failed is not None:
+            failed.update(chunk)
         for row in rows or []:
             key = str(row.get("ListingKey") or row.get("ListingId") or "").strip()
             if key:
