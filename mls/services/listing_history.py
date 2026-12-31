@@ -54,7 +54,7 @@ def _ts(value: Any):
 
 
 _CLOSED_STATUSES = {"closed", "sold", "leased", "rented"}
-_HIDDEN_STATUSES = {"duplicate", "delete", "deleted"}
+_HIDDEN_STATUSES = {"duplicate", "delete", "deleted", "withheld"}
 
 
 def _snap_get(snap: Any, field: str):
@@ -224,7 +224,7 @@ def _past_listing_event(row: dict[str, Any]) -> dict[str, Any] | None:
     from mls.services.cross_listings import DUPLICATE_STATUS
 
     status = (row.get("standard_status") or "").strip()
-    if not status or status == DUPLICATE_STATUS or status.lower() in {"delete", "deleted"}:
+    if not status or status == DUPLICATE_STATUS or status.lower() in _HIDDEN_STATUSES:
         return None  # a copy we hid, or an entry the board deleted
     rent = _is_rental(row)
     closed = _row_is_sold(row)

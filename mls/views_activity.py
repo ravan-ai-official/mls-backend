@@ -167,7 +167,7 @@ def _props_by_key(keys: list[str]) -> dict[str, Property]:
         return {}
     return {
         row.listing_key: row
-        for row in Property.objects.filter(listing_key__in=clean).only(
+        for row in Property.objects.filter(listing_key__in=clean).exclude(standard_status="Withheld").only(
             "listing_key",
             "listing_id",
             "unparsed_address",

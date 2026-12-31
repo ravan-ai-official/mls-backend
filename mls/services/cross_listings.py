@@ -181,6 +181,7 @@ FIELDS = (
     "listing_key",
     "listing_id",
     "standard_status",
+    "private_location",
     "unparsed_address",
     "street_number",
     "street_name",
@@ -209,8 +210,11 @@ def find_cross_listings():
 
     stats = {"rows": 0, "no_address": 0, "no_area": 0, "price_mismatch": 0}
     buckets: dict[tuple, list[dict]] = defaultdict(list)
+    from mls.services.display_rules import with_private
+
     for row in rows:
         stats["rows"] += 1
+        row = with_private(row)
         addr = address_of(row)
         if not addr or not addr.number or not addr.street:
             stats["no_address"] += 1

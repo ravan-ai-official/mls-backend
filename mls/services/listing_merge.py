@@ -54,6 +54,9 @@ AMPRE_PREFERRED = frozenset(
         # TRREB's own TransactionType beats our guess from DDF rent fields.
         "txn_type",
         "board_txn_type",
+        "board_hide_address",
+        "board_hide_listing",
+        "board_property_type",
     }
 )
 
@@ -145,6 +148,7 @@ def fetch_ampre_rows(listing_ids: list[str], *, failed: set[str] | None = None) 
                     select_fields=select,
                     top=len(chunk),
                     max_rows=len(chunk),
+                    raw=True,
                 )
                 break
             except AmpreClientError as exc:

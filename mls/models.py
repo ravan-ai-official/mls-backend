@@ -140,6 +140,14 @@ class Property(models.Model):
     listing_id = models.CharField(max_length=2000, null=True, blank=True)
     internet_entire_listing_display_yn = models.BooleanField(default=False,null=True, blank=True)
     internet_address_display_yn = models.BooleanField(default=False, null=True, blank=True)
+    # TRREB's own permissions, and the real address of a home whose seller
+    # hides it (mls/services/display_rules.py). Never put private_location in
+    # an API response.
+    board_hide_address = models.BooleanField(default=False, db_default=False)
+    board_hide_listing = models.BooleanField(default=False, db_default=False)
+    private_location = models.JSONField(null=True, blank=True, editable=False)
+    # TRREB's own PropertySubType ("Common Element Condo"); DDF says "Single Family".
+    board_property_type = models.CharField(max_length=100, null=True, blank=True)
     standard_status = models.CharField(max_length=50, null=True, blank=True)
     # TRREB's own status (AMPRE MlsStatus): "New", "Price Change", "Extension",
     # "Sold Conditional"... Set on DDF rows too, by MLS number

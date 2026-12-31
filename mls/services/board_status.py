@@ -64,6 +64,7 @@ def _fetch_window(lo, hi, max_rows: int) -> list[dict]:
             "TransactionType",
             "ListPrice",
             "PropertySubType",
+            "InternetAddressDisplayYN",
             "InternetEntireListingDisplayYN",
         ],
         orderby="ListingKey",
@@ -88,6 +89,9 @@ class BoardListing(NamedTuple):
     txn: str | None  # "sale" / "rent"
     price: Decimal | None
     importable: bool  # may be shown on the site when we lack it
+    hide_address: bool = False
+    hide_listing: bool = False
+    subtype: str = ""  # PropertySubType, as the board writes it
 
 
 def _board_listing(row: dict) -> BoardListing:
@@ -108,6 +112,9 @@ def _board_listing(row: dict) -> BoardListing:
             and str(row.get("PropertySubType") or "").strip().lower() not in EXCLUDED_PROPERTY_SUBTYPES
             and internet_display_allowed(row)
         ),
+        hide_address=row.get("InternetAddressDisplayYN") is False,
+        hide_listing=row.get("InternetEntireListingDisplayYN") is False,
+        subtype=str(row.get("PropertySubType") or "").strip()[:100],
     )
 
 
@@ -308,6 +315,23 @@ def _correct_rows(fix: dict[int, BoardListing]) -> None:
             PropertySnapshot.objects.filter(listing_key__in=keys).update(**values)
 
 
+def _apply_board_types(board: dict[str, BoardListing]) -> int:
+    """TRREB's own property type on every row it lists, DDF rows included."""
+    updated = 0
+    for keys in _chunks(list(board), _KEY_CHUNK):
+        by_type: dict[str, list[int]] = defaultdict(list)
+        for pk, mls, current in Property.objects.filter(listing_id__in=keys).values_list(
+            "pk", "listing_id", "board_property_type"
+        ):
+            subtype = board[mls].subtype
+            if subtype and subtype != current:
+                by_type[subtype].append(pk)
+        for subtype, pks in by_type.items():
+            for chunk in _chunks(pks, _UPDATE_CHUNK):
+                updated += Property.objects.filter(pk__in=chunk).update(board_property_type=subtype)
+    return updated
+
+
 def _fetch_and_save(keys: list[str]) -> tuple[int, int, int]:
     """Full AMPRE records for ``keys``, saved by the AMPRE sync's upsert."""
     from mls.management.commands.sync_ampre_closed import SELECT_FIELDS, Command
@@ -325,6 +349,7 @@ def _fetch_and_save(keys: list[str]) -> tuple[int, int, int]:
                     top=len(chunk),
                     max_rows=len(chunk),
                     timeout=60,
+                    raw=True,
                 )
             except AmpreClientError as exc:
                 logger.warning("board import chunk failed, retried next run: %s", exc)
@@ -348,5 +373,12 @@ def sync_board_statuses(
     # After the import, so new rows get their board status too.
     statuses = {key: entry.status for key, entry in board.items() if entry.status}
     result = {**facts, **apply_board_statuses(statuses, clear_missing=full)}
+    from mls.services.display_rules import apply_board_flags, enforce_all
+
+    result["display_changed"] = apply_board_flags(
+        {key: (entry.hide_address, entry.hide_listing) for key, entry in board.items()}
+    )
+    result["display_enforced"] = enforce_all()
+    result["types_updated"] = _apply_board_types(board)
     logger.info("board statuses synced (full=%s): %s", full, result)
     return {"full": full, **result}

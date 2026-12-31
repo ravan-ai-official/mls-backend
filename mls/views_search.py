@@ -302,7 +302,7 @@ class SearchSuggestAPIView(APIView):
             | Q(listing_key__istartswith=raw_q)
             | Q(listing_id__iexact=raw_q)
             | Q(listing_id__istartswith=raw_q)
-        ).values("listing_key", "listing_id", "unparsed_address")[:limit]
+        ).exclude(standard_status="Withheld").values("listing_key", "listing_id", "unparsed_address")[:limit]
         results: list[dict] = []
         for row in rows:
             listing_key = row.get("listing_key") or ""

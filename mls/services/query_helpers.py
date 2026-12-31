@@ -508,7 +508,8 @@ def _apply_status_filters(qs, params, *, allow_delisted: bool = False):
     """Apply ``status`` / ``standard_status`` / ``status_group`` with delisted gating."""
     # Copies of a home listed on another board (see services/cross_listings)
     # are never shown; the kept row stands for the home.
-    qs = qs.exclude(standard_status="Duplicate")
+    # Withheld: the seller does not allow the listing online.
+    qs = qs.exclude(standard_status__in=("Duplicate", "Withheld"))
     exact_status = (params.get("status") or params.get("standard_status") or "").strip()
     if exact_status:
         if not allow_delisted and is_delisted_status(exact_status):

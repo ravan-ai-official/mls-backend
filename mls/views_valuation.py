@@ -127,7 +127,7 @@ class ValuationAutocompleteAPIView(APIView):
         if looks_like_mls_number(q):
             # An MLS number: exact, indexed lookup.
             qs = list(
-                Property.objects.filter(Q(listing_id__iexact=q) | Q(listing_key__iexact=q))
+                Property.objects.filter(Q(listing_id__iexact=q) | Q(listing_key__iexact=q)).exclude(standard_status="Withheld")
                 .order_by("-modification_timestamp")[:1]
             )
         else:
@@ -160,7 +160,7 @@ class ValuationLookupAPIView(APIView):
 
         p = None
         if listing_key:
-            p = Property.objects.filter(listing_key=listing_key).first()
+            p = Property.objects.filter(listing_key=listing_key).exclude(standard_status="Withheld").first()
         elif address and len(address) >= 3:
             p = Property.objects.filter(unparsed_address__icontains=address).first()
 
@@ -196,7 +196,7 @@ class ValuationEstimateAPIView(APIView):
     def _estimate(self, request, body: Dict[str, Any]):
         listing_key = str(body.get("listing_key") or "").strip() or None
         prop = (
-            Property.objects.filter(listing_key=listing_key).prefetch_related("rooms").first()
+            Property.objects.filter(listing_key=listing_key).exclude(standard_status="Withheld").prefetch_related("rooms").first()
             if listing_key
             else None
         )

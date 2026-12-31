@@ -443,6 +443,10 @@ def classify_property(prop) -> list[str]:
             "board_txn_type",
         )
     }
+    # A hidden address or listing is still classified by what it really is.
+    for name, real in (getattr(prop, "private_location", None) or {}).items():
+        if name in values and values[name] in (None, "", "Withheld"):
+            values[name] = real
     changed = []
     for name, value in classify_values(values).items():
         if getattr(prop, name, None) != value:
@@ -470,7 +474,11 @@ def classify_property(prop) -> list[str]:
     ):
         prop.lease_amount = None
         changed.append("lease_amount")
-    return changed
+    # Every sync save passes here, so what the seller hides is never saved to
+    # the columns the site reads.
+    from mls.services.display_rules import enforce_display_rules
+
+    return [*changed, *enforce_display_rules(prop)]
 
 
 def sync_board_rent(prop, price) -> list[str]:

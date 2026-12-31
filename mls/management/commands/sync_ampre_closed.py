@@ -338,6 +338,7 @@ class Command(BaseCommand):
                         top=min(1000, max_rows),
                         max_rows=max_rows,
                         progress_callback=self.stdout.write,
+                        raw=True,
                     )
                 except AmpreClientError as exc:
                     self.stderr.write(self.style.WARNING(f"  skipped: {exc}"))

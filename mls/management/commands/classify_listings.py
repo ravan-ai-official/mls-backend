@@ -9,6 +9,7 @@ after the 0073 migration, and again whenever the rules change:
 from django.core.management.base import BaseCommand
 
 from mls.models import Property
+from mls.services.display_rules import DISPLAY_FIELDS, FLAG_FIELDS
 from mls.services.listing_classify import CLASSIFIED_FIELDS, classify_property
 
 READ_FIELDS = (
@@ -29,13 +30,16 @@ READ_FIELDS = (
     "total_actual_rent",
     "standard_status",
     "board_txn_type",
+    "is_manual",
+    *DISPLAY_FIELDS,
+    *FLAG_FIELDS,
     *CLASSIFIED_FIELDS,
 )
 
 
 # classify_property also fixes lease_amount (rent copied from the price, or a
 # $1 placeholder cleared on a sale).
-WRITE_FIELDS = (*CLASSIFIED_FIELDS, "lease_amount")
+WRITE_FIELDS = (*CLASSIFIED_FIELDS, *DISPLAY_FIELDS, "lease_amount")
 
 
 class Command(BaseCommand):

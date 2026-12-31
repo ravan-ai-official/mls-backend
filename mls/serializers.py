@@ -348,7 +348,8 @@ class PropertyDetailSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Property
-        fields = '__all__'
+        # The real address of a home whose seller hides it.
+        exclude = ('private_location',)
 
     # Reuse the exact implementation from PropertySerializer so list + detail
     # return an identical shape (GAP-23: fields='__all__' skips method fields).

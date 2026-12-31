@@ -1623,7 +1623,7 @@ class PropertyRecommendationsAPIView(APIView):
         if not listing_key:
             return Response({"error": "listing_key is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        prop = Property.objects.filter(listing_key=listing_key).first()
+        prop = Property.objects.filter(listing_key=listing_key).exclude(standard_status="Withheld").first()
         if not prop:
             return Response({"error": "Property not found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1697,7 +1697,7 @@ class PropertyComparablesAPIView(APIView):
         if not listing_key:
             return Response({"error": "listing_key is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        prop = Property.objects.filter(listing_key=listing_key).first()
+        prop = Property.objects.filter(listing_key=listing_key).exclude(standard_status="Withheld").first()
         if not prop:
             return Response({"error": "Property not found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -2250,7 +2250,7 @@ class ListingAISummaryAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        prop = Property.objects.filter(listing_key=listing_key).first()
+        prop = Property.objects.filter(listing_key=listing_key).exclude(standard_status="Withheld").first()
         if not prop:
             return Response(
                 {"error": "Property not found for listing_key"},
@@ -2461,11 +2461,11 @@ class PropertyDetailView(APIView):
 
         # Photos and rooms are loaded only when the cached payload below
         # can't be used.
-        property_obj = Property.objects.filter(listing_key=PropertyKey).first()
+        property_obj = Property.objects.filter(listing_key=PropertyKey).exclude(standard_status="Withheld").first()
         # Also accept the board MLS number (listing_id). Share links and
         # client reports often use W12914842 rather than the DDF listing_key.
         if property_obj is None:
-            property_obj = Property.objects.filter(listing_id=PropertyKey).first()
+            property_obj = Property.objects.filter(listing_id=PropertyKey).exclude(standard_status="Withheld").first()
         # Sold TRREB homes on the Sold-below / Profitable rails come from
         # AMPRE and may never have been saved: fetch and save them once.
         if property_obj is None:
@@ -4208,6 +4208,9 @@ class PropertySnapshotsAPIView(APIView):
             viewer_can_view_sold,
         )
 
+        if Property.objects.filter(listing_key=listing_key, standard_status="Withheld").exists():
+            return Response({"error": "Property not found"}, status=status.HTTP_404_NOT_FOUND)
+
         qs = list(
             PropertySnapshot.objects.filter(listing_key=listing_key)
             .order_by("-created_at")[:50]
@@ -4230,7 +4233,7 @@ class PropertySnapshotsAPIView(APIView):
             "history": history_payload.get("history") or [],
         }
         prop = (
-            Property.objects.filter(listing_key=listing_key)
+            Property.objects.filter(listing_key=listing_key).exclude(standard_status="Withheld")
             .only("standard_status", "close_price", "close_date")
             .first()
         )

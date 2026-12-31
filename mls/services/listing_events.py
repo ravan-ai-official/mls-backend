@@ -77,7 +77,7 @@ OFF_MARKET = frozenset(
     {*CLOSED, "expired", "withdrawn", "cancelled", "canceled", "terminated", "suspended", "hold"}
 )
 # Internal statuses that are not listing events.
-HIDDEN = frozenset({"duplicate", "delete", "deleted"})
+HIDDEN = frozenset({"duplicate", "delete", "deleted", "withheld"})
 STATUS_FIELDS = (
     "standard_status",
     "status_change_timestamp",

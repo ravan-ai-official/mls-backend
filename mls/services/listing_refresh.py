@@ -95,6 +95,9 @@ SELECT_FIELDS_CORE = [
     "Sewer",
     "FireplaceYN",
     "LotSizeDimensions",
+    # What the seller allows us to show (mls/services/display_rules.py).
+    "InternetAddressDisplayYN",
+    "InternetEntireListingDisplayYN",
 ]
 
 # Optional enrichment; on 400 we retry SELECT_FIELDS_CORE.
@@ -151,8 +154,6 @@ SELECT_FIELDS_EXTENDED = [
     # Board attribution for the property-detail "Data source" row.
     "OriginatingSystemName",
     "ListAOR",
-    # False: the seller does not allow the listing on the internet.
-    "InternetEntireListingDisplayYN",
 ]
 
 # Local gaps that mean detail is still on a thin DDF snapshot.
@@ -585,6 +586,12 @@ def map_ampre_row(row: dict) -> dict:
         "modification_timestamp": _dt(row.get("ModificationTimestamp")),
         "status_change_timestamp": _ampre_status_date(row),
     }
+    mapped["board_property_type"] = mapped["property_sub_type"]
+    # Only when the row carries them: a missing permission is not a "yes".
+    if row.get("InternetAddressDisplayYN") is not None:
+        mapped["board_hide_address"] = row["InternetAddressDisplayYN"] is False
+    if row.get("InternetEntireListingDisplayYN") is not None:
+        mapped["board_hide_listing"] = row["InternetEntireListingDisplayYN"] is False
     from mls.services.listing_classify import transaction_from_ampre
 
     txn = transaction_from_ampre(row.get("TransactionType"))
@@ -650,6 +657,7 @@ def refresh_listing_from_ampre(prop: Property) -> Property | None:
         filter_expression=filter_expression,
         top=5,
         max_rows=5,
+        raw=True,
     )
     try:
         try:

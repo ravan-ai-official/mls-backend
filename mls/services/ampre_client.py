@@ -61,14 +61,25 @@ def fetch_property_page(
     timeout: float | None = None,
     progress_callback=None,
     skip: int | None = None,
+    raw: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch AMPRE Property rows and return the combined ``value`` arrays.
+
+    Rows with an address come back with the sellers' display permissions
+    applied (mls/services/display_rules.py). ``raw`` skips that, for callers
+    that save the rows: the rules are then applied to the saved listing.
 
     ``top`` is the page size, capped at 1000 by AMPRE. ``max_rows`` is the
     total the caller wants across pages; it defaults to ``top``, so a plain
     ``top=5`` probe costs exactly one request. Pagination follows
     ``@odata.nextLink`` until the budget is met or ``MAX_PAGES_SAFETY`` pages.
     """
+    select_fields = list(select_fields or [])
+    redact = not raw and (not select_fields or "UnparsedAddress" in select_fields)
+    if redact and select_fields:
+        select_fields = list(dict.fromkeys(
+            [*select_fields, "InternetAddressDisplayYN", "InternetEntireListingDisplayYN"]
+        ))
     requested_top = min(int(top or 500), 1000)
     row_budget = max(int(max_rows), 1) if max_rows else requested_top
     request_timeout = DEFAULT_TIMEOUT_SECONDS if timeout is None else float(timeout)
@@ -133,6 +144,10 @@ def fetch_property_page(
             del all_rows[row_budget:]
             break
 
+    if redact:
+        from mls.services.display_rules import redact_feed_rows
+
+        return redact_feed_rows(all_rows)
     return all_rows
 
 

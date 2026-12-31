@@ -141,7 +141,7 @@ def _passes(
 
 
 def _base_qs(subject: Property, kind: str):
-    qs = Property.objects.exclude(listing_key=subject.listing_key).exclude(listing_key__isnull=True)
+    qs = Property.objects.exclude(standard_status="Withheld").exclude(listing_key=subject.listing_key).exclude(listing_key__isnull=True)
     if kind == "sold":
         return qs.filter(
             Q(standard_status__iexact="Closed") | Q(standard_status__iexact="Sold"),
