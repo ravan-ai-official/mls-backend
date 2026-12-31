@@ -91,6 +91,24 @@ class RecordingTests(TestCase):
         # The sync stamps the price change with the feed's modification time.
         self.assertEqual(last.event_at, utc(2026, 11, 10, 15))
 
+    def test_a_new_rent_becomes_the_price_of_a_rental(self):
+        def sync(rent, day):
+            DdfCommand().process_batch([ddf_row(
+                ListPrice=None, TotalActualRent=rent, LeaseAmountFrequency="Monthly",
+                ModificationTimestamp=f"2026-11-{day}T15:00:00Z",
+            )])
+            return Property.objects.get(listing_key="30000001")
+
+        prop = sync(1850, "01")
+        Property.objects.filter(pk=prop.pk).update(list_price=1850)  # as the board fills it
+        prop = sync(1799, "05")
+        self.assertEqual((prop.list_price, prop.total_actual_rent, prop.previous_list_price), (1799, 1799, 1850))
+
+        # A price that is not the monthly rent (per sq ft here) stays.
+        Property.objects.filter(pk=prop.pk).update(list_price=20)
+        prop = sync(1700, "09")
+        self.assertEqual((prop.list_price, prop.total_actual_rent), (20, 1700))
+
     def test_status_change_uses_the_feed_status_timestamp(self):
         DdfCommand().process_batch([ddf_row()])
         DdfCommand().process_batch([

@@ -1008,6 +1008,19 @@ class Command(BaseCommand):
                     "list_price"
                 )
 
+                # DDF sends a rental's price as TotalActualRent and leaves
+                # ListPrice blank. When our price is that rent, a new rent is
+                # the new price; a price in other terms (per sq ft, or a newer
+                # one from the board) is left alone.
+                new_rent = defaults.get("total_actual_rent")
+                if (
+                    new_price is None
+                    and new_rent
+                    and old_price is not None
+                    and old_price == prop.total_actual_rent
+                ):
+                    new_price = defaults["list_price"] = new_rent
+
                 new_status = (
                     defaults.get(
                         "standard_status"
