@@ -166,6 +166,13 @@ AMPRE_SUBTYPES = {
 }
 
 
+# Listings the home model has no business pricing.
+NOT_A_HOME = (
+    "vacant", "land", "farm", "agricultur", "parking", "locker", "commercial", "business",
+    "retail", "office", "industrial", "investment", "store", "institution", "hospitality",
+)
+
+
 def home_type_class(
     sub_type: Any = None,
     structure_type: Any = None,
@@ -195,6 +202,9 @@ def home_type_class(
         return "multiplex"
     if "rural" in text:
         return "rural"
+    # The listing's type only: styles say "2-Storey", which is no store.
+    if any(word in str(sub_type or "").lower() for word in NOT_A_HOME) or "mobile" in structure:
+        return "other"
     if "detached" in text:
         return "detached"
     if structure:
@@ -206,10 +216,10 @@ def home_type_class(
             return "multiplex"
         if "house" in structure:
             return "semi" if attached is True else "detached"
+    if "multi-family" in text or "multi family" in text or "multi-family" in structure:
+        return "multiplex"
     if "condo" in text or "apartment" in text:
         return "condo_apt"
-    if any(word in text for word in ("vacant", "land", "farm", "parking", "locker", "commercial")):
-        return "other"
     return None
 
 

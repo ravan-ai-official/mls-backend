@@ -33,6 +33,10 @@ MAX_RETIRE_SHARE = 0.10
 MIN_SCAN_SHARE = 0.97
 
 
+ON_MARKET_STATUSES = ("Active", "Active Under Contract", "Pending")
+_KEEP = {status.lower() for status in ON_MARKET_STATUSES}
+
+
 class Command(BaseCommand):
     help = "Mark local Active listings that left the DDF feed (dry run unless --apply)."
 
@@ -82,7 +86,9 @@ class Command(BaseCommand):
         active = Property.objects.filter(
             category_type=Property.DDF,
             is_manual=False,
-            standard_status__iexact="Active",
+            # A home under a conditional deal is still advertised; it has to be
+            # retired when the deal closes like any other.
+            standard_status__in=ON_MARKET_STATUSES,
         ).only("id", "listing_key", "listing_id")
         active_count = active.count()
 
@@ -285,7 +291,7 @@ class Command(BaseCommand):
             if row:
                 values = map_ampre_row(row)
                 status = (values.get("standard_status") or "").strip()
-                if status.lower() == "active":
+                if status.lower() in _KEEP and status == (prop.standard_status or ""):
                     # Not syndicated to DDF any more but still live on TRREB.
                     outcome["ampre_active"] += 1
                     continue

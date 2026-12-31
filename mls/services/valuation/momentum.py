@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from django.utils import timezone
 
 from mls.models import Property, PropertySnapshot, PropertySoldProxy
+from mls.services.query_helpers import city_base_name
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,16 @@ def _proxy_trend(fsa: Optional[str], days: int = 30) -> Dict[str, Any]:
     }
 
 
+MIN_TREND_MONTHS = 6
+MIN_MONTHLY_SALES = 8
+
+
+def _enough_sales(series: List[Dict[str, Any]]) -> bool:
+    """A monthly median of a handful of mixed homes is noise, not a trend."""
+    units = [point.get("units_sold") or 0 for point in series]
+    return len(units) >= MIN_TREND_MONTHS and median(units) >= MIN_MONTHLY_SALES
+
+
 def compute_trend(
     fsa: Optional[str] = None,
     days: int = 30,
@@ -168,27 +179,30 @@ def compute_trend(
     percent-number shape for ``pct_30d`` only.
     """
     del days  # signature compatibility
-    city_name = (city or "").strip()
+    # DDF writes "Toronto (Annex)" and TRREB "Toronto C01"; sales are filed
+    # under the municipality, so the full label finds none.
+    city_name = city_base_name(city)
     if city_name:
-        try:
-            from mls.views_market import get_sold_trends
+        community_name = (community or "").strip() or None
+        # The community first, then the whole city when it has too few sales
+        # for a monthly median to mean anything.
+        for area in ([community_name, None] if community_name else [None]):
+            try:
+                from mls.views_market import get_sold_trends
 
-            payload = get_sold_trends(
-                [city_name],
-                window_months=12,
-                scope="",
-                property_sub_types=None,
-                community=(community or "").strip() or None,
-            )
+                payload = get_sold_trends(
+                    [city_name],
+                    window_months=12,
+                    scope="",
+                    property_sub_types=None,
+                    community=area,
+                )
+            except Exception as exc:  # noqa: BLE001 - never fail valuation on trends
+                logger.warning("sold-trend momentum unavailable for %s: %s", city_name, exc)
+                break
             trend = _sold_trend_from_payload(payload)
-            # Normalize sold path pct_30d to fractional for a consistent frontend
-            # mapper: frontend currently does Number(pct_30d) * 100. Proxy path
-            # historically returned percent numbers — sold path now returns
-            # fractions so * 100 yields the display percent.
-            if trend.get("series"):
+            if trend["series"] and (area is None or _enough_sales(trend["series"])):
                 return trend
-        except Exception as exc:  # noqa: BLE001 - never fail valuation on trends
-            logger.warning("sold-trend momentum unavailable for %s: %s", city_name, exc)
 
     return _proxy_trend(fsa)
 
@@ -246,15 +260,15 @@ def blend_with_prior_anchor(cma_point: float, anchor: Optional[float], weight: f
 def _median_latest_prices(listing_keys: List[str], start, end) -> Optional[float]:
     if not listing_keys:
         return None
-    prices: List[float] = []
-    for lk in listing_keys:
-        snap = (
-            PropertySnapshot.objects.filter(listing_key=lk, created_at__gte=start, created_at__lt=end)
-            .order_by("-created_at")
-            .first()
-        )
-        if snap and snap.list_price and snap.list_price > 0:
-            prices.append(float(snap.list_price))
+    # One query, oldest first, so the last price seen per listing wins. This
+    # used to be a query per listing: thousands for one downtown estimate.
+    latest = {
+        key: price
+        for key, price in PropertySnapshot.objects.filter(
+            listing_key__in=listing_keys, created_at__gte=start, created_at__lt=end
+        ).order_by("created_at").values_list("listing_key", "list_price")
+    }
+    prices = [float(price) for price in latest.values() if price and price > 0]
     if len(prices) < 2:
         return None
     return median(prices)

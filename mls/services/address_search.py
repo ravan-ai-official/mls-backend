@@ -34,6 +34,7 @@ _IGNORED = {
     "N", "S", "E", "W", "NORTH", "SOUTH", "EAST", "WEST", "ON", "ONT", "ONTARIO", "CANADA",
     "UNIT", "APT", "SUITE", "STE", "#",
 }
+_DIRECTIONS = {"N", "S", "E", "W", "NORTH", "SOUTH", "EAST", "WEST"}
 _POSTAL = re.compile(r"\b([A-Z]\d[A-Z])\s?(\d[A-Z]\d)?\b")
 _NUMBER = re.compile(r"^\d+[A-Z]?$")
 _WORD = re.compile(r"[A-Z0-9]+(?:'[A-Z]+)?")
@@ -46,6 +47,7 @@ class AddressQuery:
     number: str | None = None
     street_words: list[str] = field(default_factory=list)
     locality_words: list[str] = field(default_factory=list)
+    directions: set[str] = field(default_factory=set)
     postal: str | None = None
 
     @property
@@ -61,6 +63,7 @@ def parse_address(text: str) -> AddressQuery:
         query.postal = postal.group(1) + postal.group(2)
         raw = raw[: postal.start()] + " " + raw[postal.end():]
     street_part, _, locality = raw.partition(",")
+    query.directions = {w[0] for w in _WORD.findall(street_part) if w in _DIRECTIONS}
     words = [w for w in _WORD.findall(street_part) if w not in _IGNORED]
     # "5 - 84 Dorset Dr": the house number is the last number before the street words.
     numbers = [i for i, w in enumerate(words) if _NUMBER.match(w)]
@@ -94,7 +97,10 @@ def _conditions(query: AddressQuery, *, street_words: list[str]) -> Q | None:
     words = list(street_words)
     if query.number and words:
         # "84 DORSET": number and first street word together (precise, indexable).
-        q &= Q(unparsed_address__icontains=f"{query.number} {words[0]}")
+        # The number must stand alone: "1 YONGE" is not 501 Yonge.
+        phrase = f"{query.number} {words[0]}"
+        q &= Q(unparsed_address__icontains=phrase)
+        q &= Q(unparsed_address__iregex=rf"(^|[^0-9A-Z]){re.escape(phrase)}")
         words = words[1:]
         used = True
     elif query.number:
@@ -150,9 +156,15 @@ def _rank(rows: list, query: AddressQuery, limit: int) -> list:
     def score(row) -> tuple:
         postal = _norm(row.postal_code).replace(" ", "")
         city_words = set(_norm(row.city).split())
+        words = _norm((row.unparsed_address or "").split(",")[0]).split()
+        sides = {w[0] for w in words if w in _DIRECTIONS}
         return (
             bool(query.postal) and postal == query.postal,
             bool(city_words & locality),
+            # "10 King": King Street before Kingston Road, and the side of the
+            # street asked for before the other one.
+            not query.street_words or query.street_words[0] in words,
+            not query.directions or (sides == query.directions),
             row.latitude is not None and row.longitude is not None,
         )
 

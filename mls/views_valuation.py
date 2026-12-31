@@ -1,4 +1,5 @@
 import json
+import math
 from decimal import Decimal
 from typing import Any, Dict, Optional
 
@@ -10,6 +11,7 @@ from rest_framework.views import APIView
 from rest_framework import status
 
 from mls.models import Property
+from mls.services.query_helpers import city_base_name
 from mls.services.valuation import (
     compute_trend,
     match_agent,
@@ -39,27 +41,41 @@ def _decimal_or_none(v: Any) -> Optional[Decimal]:
     if v is None or v == "":
         return None
     try:
-        return Decimal(str(v))
+        number = Decimal(str(v))
     except Exception:
         return None
+    return number if number.is_finite() else None
 
 
 def _int_or_none(v: Any) -> Optional[int]:
     if v is None or v == "":
         return None
-    try:
-        return int(v)
-    except Exception:
-        return None
+    number = _float_or_none(v)
+    return int(number) if number is not None and 0 <= number <= 1000 else None
 
 
 def _float_or_none(v: Any) -> Optional[float]:
     if v is None or v == "":
         return None
     try:
-        return float(v)
+        number = float(v)
     except Exception:
         return None
+    return number if math.isfinite(number) else None
+
+
+def _coordinate(v: Any, limit: float) -> Optional[float]:
+    number = _float_or_none(v)
+    return number if number is not None and abs(number) <= limit else None
+
+
+def _suggestion_label(p: Property) -> str:
+    """"84 Dorset Dr, Brampton": the city only when the address lacks it."""
+    label = (p.unparsed_address or "").strip()
+    city = city_base_name(p.city)
+    if city and city.lower() not in label.lower():
+        label = f"{label}, {city}" if label else city
+    return label
 
 
 def _property_to_lookup_payload(p: Property) -> Dict[str, Any]:
@@ -122,9 +138,7 @@ class ValuationAutocompleteAPIView(APIView):
         results = []
         for p in qs:
             fsa = _fsa_from_postal(p.postal_code)
-            label = (p.unparsed_address or "").strip()
-            if p.city:
-                label = f"{label}, {p.city}" if label else str(p.city)
+            label = _suggestion_label(p)
             results.append(
                 {
                     "label": label or p.listing_key,
@@ -165,6 +179,9 @@ class ValuationEstimateAPIView(APIView):
         except Exception:
             return Response({"detail": "Invalid JSON"}, status=status.HTTP_400_BAD_REQUEST)
 
+        if not isinstance(body, dict):
+            return Response({"detail": "Invalid JSON"}, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             return self._estimate(request, body)
         except Exception:
@@ -177,7 +194,7 @@ class ValuationEstimateAPIView(APIView):
             )
 
     def _estimate(self, request, body: Dict[str, Any]):
-        listing_key = (body.get("listing_key") or "").strip() or None
+        listing_key = str(body.get("listing_key") or "").strip() or None
         prop = (
             Property.objects.filter(listing_key=listing_key).prefetch_related("rooms").first()
             if listing_key
@@ -188,8 +205,8 @@ class ValuationEstimateAPIView(APIView):
         city = body.get("city") or (prop.city if prop else "") or ""
         city_region = body.get("city_region") or (prop.city_region if prop else "") or ""
 
-        lat = _float_or_none(body.get("latitude"))
-        lng = _float_or_none(body.get("longitude"))
+        lat = _coordinate(body.get("latitude"), 90)
+        lng = _coordinate(body.get("longitude"), 180)
         if lat is None and prop and prop.latitude is not None:
             lat = float(prop.latitude)
         if lng is None and prop and prop.longitude is not None:
@@ -257,6 +274,8 @@ class ValuationEstimateAPIView(APIView):
             )
 
         living = _decimal_or_none(body.get("living_area"))
+        if living is not None and living <= 0:
+            living = None
         if living is None and prop and prop.living_area:
             living = prop.living_area
         if living is None and prop and prop.above_grade_finished_area:
@@ -331,7 +350,9 @@ class ValuationEstimateAPIView(APIView):
 
         fsa = _fsa_from_postal(postal)
         trend = compute_trend(fsa, city=city, community=city_region or None)
-        candidates = gather_sold_candidates(subject)
+        # Land, shops and offices are not homes: no price beats a wrong one.
+        valuable = subject["type_class"] != "other"
+        candidates = gather_sold_candidates(subject) if valuable else []
         model = value_home(subject, candidates, trend)
         active_comps = select_active_comps(subject)
 
@@ -481,7 +502,12 @@ class ValuationEstimateAPIView(APIView):
                 )
 
         detail = None
-        if point <= 0:
+        if not valuable:
+            detail = (
+                "Our online estimate covers homes only, not land, commercial space or mobile homes. "
+                "Ask an agent for a market analysis of this property."
+            )
+        elif point <= 0:
             detail = (
                 "There are not enough recent completed sales of similar homes nearby to value this "
                 "home reliably. Ask an agent for a manual market analysis."

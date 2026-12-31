@@ -101,6 +101,20 @@ class ReconcileEndDateTests(TestCase):
         self.assertEqual(gone.standard_status, "Expired")
         self.assertEqual(gone.status_change_timestamp, last_check)
 
+    def test_a_home_under_contract_is_retired_when_its_deal_closes(self, fetch, _token):
+        leased = _ddf_listing(listing_key="1", listing_id="X14149450", standard_status="Active Under Contract")
+        still = _ddf_listing(listing_key="2", listing_id="X14149451", standard_status="Active Under Contract")
+        fetch.return_value = {
+            "X14149450": {"ListingKey": "X14149450", "StandardStatus": "Closed", "MlsStatus": "Leased"},
+            "X14149451": {"ListingKey": "X14149451", "StandardStatus": "Active Under Contract"},
+        }
+        self._run({"3"}, {"3"})
+        fetch.return_value = {}
+        leased.refresh_from_db()
+        still.refresh_from_db()
+        self.assertEqual((leased.standard_status, leased.mls_status), ("Closed", "Leased"))
+        self.assertEqual(still.standard_status, "Active Under Contract")
+
     def test_expired_listing_still_on_ddf_is_restored(self, *_mocks):
         wrongly = _ddf_listing(standard_status="Expired", status_change_timestamp=timezone.now())
         self._run({"30244931"}, {"40860552"})
