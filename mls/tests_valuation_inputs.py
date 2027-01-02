@@ -102,6 +102,40 @@ class EstimateInputTests(TestCase):
             self.post({"latitude": 999, "longitude": -79.4, "address": "1 Main St", "city": "Toronto"})
         geocode.assert_called_once()
 
+    def place(self, key, postal, street, lat, lng):
+        Property.objects.create(
+            listing_key=key, postal_code=postal, street_name=street, latitude=lat, longitude=lng, city="Toronto",
+            unparsed_address=f"{key} {street}",
+        )
+
+    def test_a_home_on_no_map_is_placed_by_our_own_listings(self):
+        Property.objects.create(
+            listing_key="C1", unparsed_address="85 Elsa Vine Way 168", postal_code="M2J 4H8", street_name="Elsa Vine",
+            city="Toronto C15", property_sub_type="Condo Townhouse",
+        )
+        self.place("far", "M5V 1A1", "Elsa Vine", 43.64, -79.39)
+        with patch("mls.services.valuation.geocode.geocode_address", return_value=(None, None)) as geocode:
+            self.assertEqual(self.post({"listing_key": "C1"}).json()["estimate"]["market"], 0)
+            self.gather.assert_not_called()  # nothing of ours in that postal area
+            for key, postal, street, lat, how in (
+                ("a", "M2J 1A1", "Other", 43.70, "area"),
+                ("b", "M2J 1B1", "Elsa Vine", 43.72, "street"),
+                ("c", "M2J 4H8", "Other", 43.74, "postal_code"),
+            ):
+                self.place(key, postal, street, lat, -79.36)
+                geocode.reset_mock()
+                self.assertEqual(self.post({"listing_key": "C1"}).json()["location"], how)
+                self.assertEqual(self.gather.call_args[0][0]["latitude"], lat)
+                self.assertEqual(geocode.called, how == "area")
+        # A guess is for finding sales; it never becomes the home's own place.
+        self.assertIsNone(Property.objects.get(listing_key="C1").latitude)
+
+    def test_a_rough_place_means_low_confidence(self):
+        result = cma.widen_to_low_confidence(
+            {"uncertainty_margin": 0.12, "final_value": 800_000, "confidence": "high", "low": 1, "high": 2}
+        )
+        self.assertEqual((result["confidence"], result["low"], result["high"]), ("low", 600_000, 1_000_000))
+
     def test_land_is_not_priced_as_a_home(self):
         Property.objects.create(
             listing_key="L1", unparsed_address="Lot 1", city="Ottawa", latitude=45.4, longitude=-75.7,

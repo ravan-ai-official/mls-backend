@@ -25,6 +25,7 @@ from mls.services.valuation.client_cma import (
     listing_type_class,
     lot_sqft,
     value_home,
+    widen_to_low_confidence,
 )
 from mls.services.valuation.client_cma_data import gather_sold_candidates
 from mls.services.valuation.momentum import annual_price_change
@@ -238,8 +239,17 @@ class ValuationEstimateAPIView(APIView):
         if lng is None and prop and prop.longitude is not None:
             lng = float(prop.longitude)
 
-        # Many DDF rows ship without coordinates. Geocode the address so the
-        # CMA can still find nearby comps instead of failing the funnel.
+        # Many rows ship without coordinates: take them from our own listings in
+        # the same postal code or street, else ask the map service, else settle
+        # for the middle of the postal area, so there are still sales to compare.
+        located = "listing"
+        nearby = (None, None, None)
+        if lat is None or lng is None:
+            from mls.services.valuation.geocode import approximate_location
+
+            nearby = approximate_location(postal, prop.street_name if prop and not hidden else None)
+            if nearby[2] in ("postal_code", "street"):
+                lat, lng, located = nearby
         if lat is None or lng is None:
             from mls.services.valuation.geocode import geocode_address
 
@@ -259,13 +269,15 @@ class ValuationEstimateAPIView(APIView):
                         longitude=geo_lng,
                     )
 
+        if (lat is None or lng is None) and nearby[2]:
+            lat, lng, located = nearby
+
         if lat is None or lng is None:
             return Response(
                 {
                     "detail": (
-                        "Latitude/longitude aren't available for this property yet, "
-                        "and we couldn't locate the address on the map. "
-                        "Try another nearby listing, or ask an agent for a manual CMA."
+                        "We couldn't place this address, so we can't tell which sales are nearby. "
+                        "Ask an agent for a market analysis of this home."
                     ),
                     "estimate": {
                         "low": 0,
@@ -390,6 +402,9 @@ class ValuationEstimateAPIView(APIView):
             row for row in (gather_sold_candidates(subject) if valuable else []) if row.get("listing_key") not in own
         ]
         model = value_home(subject, candidates, trend)
+        if located == "area" and model["confidence"] in ("high", "medium"):
+            # Right postal area, unknown street: wider range, and say so.
+            model = widen_to_low_confidence(model)
         rent = estimate_rent(subject) if valuable else None
         active_comps = select_active_comps(subject)
 
@@ -505,7 +520,9 @@ class ValuationEstimateAPIView(APIView):
             }
             valuation["historical"] = {**valuation["historical"], "purchase_price": None}
 
-        if hidden:  # distances to known homes would give its place away
+        # Distances to known homes would give a hidden home's place away, and
+        # from a guessed place they would be wrong.
+        if hidden or located != "listing":
             for row in (*comps_out, *active_out):
                 row["distance_km"] = None
                 if isinstance(row.get("analysis"), dict):
@@ -596,6 +613,7 @@ class ValuationEstimateAPIView(APIView):
                 "beta": True,
                 "sparse": sparse,
                 "confidence": model["confidence"],
+                "location": located,
                 "confidence_stars": confidence_stars(model["confidence"], sold_count),
                 "valuation_date": timezone.localdate().isoformat(),
                 "subject_details": subject_details(prop, {**subject, "postal_code": None} if hidden else subject),

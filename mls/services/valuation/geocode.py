@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from statistics import median
 from typing import TYPE_CHECKING, Optional
 
 import requests
@@ -103,6 +105,45 @@ def geocode_address(
         if lat is not None and lng is not None:
             return lat, lng
     return None, None
+
+
+# How many of our records to take the middle of; plenty for one postal area.
+AREA_SAMPLE = 1500
+
+
+def approximate_location(
+    postal_code: str | None, street_name: str | None = None
+) -> tuple[Optional[float], Optional[float], Optional[str]]:
+    """(lat, lng, how) of a home no map knows, from our other listings.
+
+    New streets are on no map for months, but homes around them are in our
+    records: the same postal code ("postal_code"), the same street ("street"),
+    or the same postal area ("area", good to a few kilometres). Only for
+    finding comparables; never store it or show it as the home's own place.
+    """
+    from mls.models import Property
+
+    code = re.sub(r"[^A-Z0-9]", "", str(postal_code or "").upper())
+    fsa = code[:3]
+    if not re.fullmatch(r"[A-Z][0-9][A-Z]", fsa):
+        return None, None, None
+    placed = Property.objects.filter(latitude__isnull=False, longitude__isnull=False)
+    steps = []
+    if len(code) == 6:
+        steps.append(("postal_code", placed.filter(postal_code__in=[f"{fsa} {code[3:]}", code])))
+    street = (street_name or "").strip()
+    if street:
+        steps.append(("street", placed.filter(postal_code__startswith=fsa, street_name__iexact=street)))
+    if len(code) == 6:
+        # One character short: a handful of neighbouring blocks.
+        steps.append(("area", placed.filter(postal_code__startswith=f"{fsa} {code[3:5]}")))
+    steps.append(("area", placed.filter(postal_code__startswith=fsa)))
+    for how, rows in steps:
+        points = list(rows.values_list("latitude", "longitude")[:AREA_SAMPLE])
+        if points:
+            # The median: one wrongly placed listing cannot move it.
+            return float(median(p[0] for p in points)), float(median(p[1] for p in points)), how
+    return None, None, None
 
 
 GEOCODE_MISS_SECONDS = 24 * 60 * 60

@@ -971,6 +971,19 @@ def value_home(
     }
 
 
+def widen_to_low_confidence(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The same value, for a home whose place is only roughly known."""
+    margin = max(result["uncertainty_margin"], CONFIDENCE_MARGIN["low"])
+    value = result["final_value"]
+    return {
+        **result,
+        "confidence": "low",
+        "uncertainty_margin": margin,
+        "low": _round(value * (1 - margin)) if value else None,
+        "high": _round(value * (1 + margin)) if value else None,
+    }
+
+
 def breakdown_rows(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Similarity-weighted average adjustment per feature, for the report list."""
     rows = result.get("comparables") or []
