@@ -477,7 +477,7 @@ def _multiline(value, path: str, errors: dict, max_len: int, max_lines: int = 2)
     return "\n".join(lines)
 
 
-def _link_value(value, path: str, errors: dict, *, allow_empty: bool = False) -> str:
+def _link_value(value, path: str, errors: dict, *, allow_empty: bool = False, limit: int | None = 300) -> str:
     if not isinstance(value, str):
         _err(errors, path, "Enter a link.")
         return ""
@@ -487,7 +487,7 @@ def _link_value(value, path: str, errors: dict, *, allow_empty: bool = False) ->
     if not href:
         _err(errors, path, "Enter a link.")
         return ""
-    if len(href) > 300:
+    if limit is not None and len(href) > limit:
         _err(errors, path, "This link is too long.")
         return href
     if href.startswith("/") and not href.startswith("//") and "\\" not in href and " " not in href:
@@ -668,7 +668,8 @@ def _section_content(section_id: str, content: dict, path: str, errors: dict) ->
                 {
                     "icon": _icon(_obj(item).get("icon"), f"{path}.items.{i}.icon", errors, TYPE_ICONS),
                     "label": _text(_obj(item).get("label"), f"{path}.items.{i}.label", errors, 24),
-                    "href": _link_value(_obj(item).get("href"), f"{path}.items.{i}.href", errors),
+                    # A search with many filters or a drawn area makes a long link.
+                    "href": _link_value(_obj(item).get("href"), f"{path}.items.{i}.href", errors, limit=None),
                 }
                 for i, item in enumerate(items[:6])
             ],

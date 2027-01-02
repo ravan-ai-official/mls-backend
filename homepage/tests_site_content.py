@@ -135,6 +135,17 @@ class SiteContentValidationTests(SimpleTestCase):
         with self.assertRaises(SiteValidationError):
             validate_document("chrome", document)
 
+    def test_property_type_cards_take_links_of_any_length(self):
+        document = default_documents()["homepage"]
+        tiles = next(s for s in document["sections"] if s["id"] == "propertyTypes")["content"]["items"]
+        tiles[0]["href"] = "/listings?poly=" + "43.65,-79.38;" * 400
+        saved = validate_document("homepage", document)
+        cards = next(s for s in saved["sections"] if s["id"] == "propertyTypes")["content"]["items"]
+        self.assertEqual(cards[0]["href"], tiles[0]["href"])
+        tiles[0]["href"] = "javascript:" + "a" * 400
+        with self.assertRaises(SiteValidationError):
+            validate_document("homepage", document)
+
     def test_javascript_links_are_rejected(self):
         document = default_documents()["chrome"]
         document["nav"]["links"][0]["href"] = "javascript:alert(1)"
