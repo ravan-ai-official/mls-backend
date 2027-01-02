@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from math import cos, hypot, radians
 from statistics import median
 from typing import TYPE_CHECKING, Optional
 
@@ -107,6 +108,22 @@ def geocode_address(
     return None, None
 
 
+# A listing this far outside where its postal area's homes are is misplaced.
+MIN_AREA_KM = 5.0
+AREA_SPREAD = 4
+
+
+def _middle(points) -> tuple[float, float]:
+    """The median: one wrongly placed listing cannot move it."""
+    return float(median(p[0] for p in points)), float(median(p[1] for p in points))
+
+
+def _km_between(a, b) -> float:
+    north = (float(a[0]) - float(b[0])) * 111.2
+    east = (float(a[1]) - float(b[1])) * 111.2 * cos(radians(float(b[0])))
+    return hypot(north, east)
+
+
 # How many of our records to take the middle of; plenty for one postal area.
 AREA_SAMPLE = 1500
 
@@ -137,13 +154,22 @@ def approximate_location(
     if len(code) == 6:
         # One character short: a handful of neighbouring blocks.
         steps.append(("area", placed.filter(postal_code__startswith=f"{fsa} {code[3:5]}")))
-    steps.append(("area", placed.filter(postal_code__startswith=fsa)))
+    area = list(placed.filter(postal_code__startswith=fsa).values_list("latitude", "longitude")[:AREA_SAMPLE])
+    if not area:
+        return None, None, None
+    # A closer step may rest on one listing, and that one can be pinned in the
+    # wrong part of the city: only points the postal area agrees with count.
+    centre = _middle(area)
+    reach = max(MIN_AREA_KM, AREA_SPREAD * median(_km_between(point, centre) for point in area))
     for how, rows in steps:
-        points = list(rows.values_list("latitude", "longitude")[:AREA_SAMPLE])
+        points = [
+            point
+            for point in rows.values_list("latitude", "longitude")[:AREA_SAMPLE]
+            if _km_between(point, centre) <= reach
+        ]
         if points:
-            # The median: one wrongly placed listing cannot move it.
-            return float(median(p[0] for p in points)), float(median(p[1] for p in points)), how
-    return None, None, None
+            return (*_middle(points), how)
+    return (*centre, "area")
 
 
 GEOCODE_MISS_SECONDS = 24 * 60 * 60

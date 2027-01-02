@@ -5,6 +5,7 @@ after the 0073 migration, and again whenever the rules change:
 
     python manage.py classify_listings            # every row
     python manage.py classify_listings --missing  # only rows never classified
+    python manage.py classify_listings --structure modular  # one building type
 """
 from django.core.management.base import BaseCommand
 
@@ -47,6 +48,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--missing", action="store_true", help="Only rows with no home_type yet.")
+        parser.add_argument("--structure", help="Only rows whose building type contains this.")
         parser.add_argument("--batch-size", type=int, default=2000)
 
     def handle(self, *args, **options):
@@ -54,6 +56,8 @@ class Command(BaseCommand):
         qs = Property.objects.only(*READ_FIELDS).order_by("id")
         if options["missing"]:
             qs = qs.filter(home_type__isnull=True)
+        if options["structure"]:
+            qs = qs.filter(structure_type__icontains=options["structure"])
         total = qs.count()
         self.stdout.write(f"Rows to classify: {total:,}")
 

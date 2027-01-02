@@ -118,7 +118,7 @@ class PropertyFilterView(APIView):
             OpenApiParameter("beds_min", OpenApiTypes.INT, OpenApiParameter.QUERY, required=False, description="Minimum bedrooms_total."),
             OpenApiParameter("baths_min", OpenApiTypes.INT, OpenApiParameter.QUERY, required=False, description="Minimum bathrooms_total_integer."),
             OpenApiParameter("property_sub_type", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Repeatable. Comma-separated or repeated param values (e.g. 'Detached,Condo Apartment')."),
-            OpenApiParameter("home_type", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Repeatable or CSV. Values: detached|semi|townhouse|condo. Multiple values are OR'd."),
+            OpenApiParameter("home_type", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False, description="Repeatable or CSV, OR'd. A group (detached|semi|townhouse|condo|multiplex|land|commercial|other) or a value from facets ?v=2 property_types, e.g. other.Modular Home."),
             OpenApiParameter(
                 "sqft_min",
                 OpenApiTypes.INT,

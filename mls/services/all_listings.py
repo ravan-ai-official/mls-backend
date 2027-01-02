@@ -91,7 +91,8 @@ def _requested_home_types(params) -> set[str]:
     values = params.getlist("home_type") if hasattr(params, "getlist") else [params.get("home_type")]
     out = set()
     for raw in values:
-        out.update(item.strip().lower() for item in str(raw or "").split(",") if item.strip())
+        # "condo.Condo Apartment" is a board type of the group "condo".
+        out.update(item.strip().lower().partition(".")[0] for item in str(raw or "").split(",") if item.strip())
     return out
 
 

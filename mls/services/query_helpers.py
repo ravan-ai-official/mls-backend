@@ -1269,17 +1269,7 @@ def home_type_q(params):
     Uses the classified ``home_type`` column, with the text rules above for
     rows not classified yet.
     """
-    from mls.services.listing_classify import HOME_TYPES
+    from mls.services.listing_search import as_params, home_type_in, selected_home_types
 
-    raw_values = params.getlist("home_type") if hasattr(params, "getlist") else [params.get("home_type", "")]
-    types: list[str] = []
-    for raw in raw_values:
-        for value in str(raw or "").split(","):
-            value = value.strip().lower()
-            if value in HOME_TYPES and value != "other" and value not in types:
-                types.append(value)
-    if not types:
-        return None
-    from mls.services.listing_search import home_type_in
-
-    return home_type_in(types)
+    types = [t for t in selected_home_types(as_params(params)) if t != "other"]
+    return home_type_in(types) if types else None

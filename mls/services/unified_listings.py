@@ -55,7 +55,8 @@ def _parse_home_types(
     seen: set[str] = set()
     for raw in raw_values:
         for item in str(raw or "").split(","):
-            key = item.strip().lower()
+            # "condo.Condo Apartment" is a board type of the group "condo".
+            key = item.strip().lower().partition(".")[0]
             if key in allowed and key not in seen:
                 seen.add(key)
                 out.append(key)

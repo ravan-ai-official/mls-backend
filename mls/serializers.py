@@ -206,7 +206,8 @@ class PropertySerializer(serializers.ModelSerializer):
             'original_entry_timestamp',
             # Home type: property_sub_type is "Single Family" for most rows.
             # home_type is what the filter matches, so cards say the same.
-            'structure_type', 'property_attached_yn', 'home_type',
+            # board_property_type is the exact type behind a picked property type.
+            'structure_type', 'property_attached_yn', 'home_type', 'board_property_type',
             'virtual_tour_url',
             # Admin pin → Featured badge on cards (map, list, rails).
             'is_featured',

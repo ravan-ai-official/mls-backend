@@ -133,7 +133,7 @@ class SearchQuerysetTests(SimpleTestCase):
         excluded = 'NOT ("mls_property"."home_type" IN (commercial)'
         self.assertIn(excluded, sql("transaction_type=sale"))
         self.assertNotIn(excluded, sql("home_type=commercial"))
-        self.assertIn('"home_type" IN (commercial)', sql("home_type=commercial"))
+        self.assertIn('"home_type" = commercial', sql("home_type=commercial"))
         self.assertNotIn(excluded, sql("search=W1234567"))  # MLS number search finds it
         self.assertNotIn(excluded, sql("transaction_type=sale", skip=["home_type"]))
 

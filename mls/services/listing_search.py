@@ -34,6 +34,15 @@ from django.utils.dateparse import parse_date
 
 from mls.models import Property
 from mls.services.listing_classify import FLOOR_BUCKETS, HOME_TYPES, NON_HOME_TYPES, STOREY_LABELS
+from mls.services.property_types import (
+    group_of,
+    group_of_row,
+    group_q,
+    label_expression,
+    labels_q,
+    parse_home_type,
+    type_options,
+)
 from mls.services.query_helpers import (
     with_bed_split,
     basements_q,
@@ -218,7 +227,12 @@ def group_is_set(params: Params, key: str) -> bool:
 
 
 def home_type_in(types) -> Q:
+    """Listings of any of these groups ("detached") or property types
+    ("other.Modular Home", see property_types.py)."""
+    picked = labels_q(types)
     types = [t for t in types if t in HOME_TYPES]
+    if not types:
+        return picked
     legacy = Q()
     for t in types:
         if t in HOME_TYPE_Q:
@@ -229,7 +243,9 @@ def home_type_in(types) -> Q:
         for rule in HOME_TYPE_Q.values():
             placed |= rule
         legacy |= ~placed
-    q = Q(home_type__in=types)
+    q = picked
+    for t in types:
+        q |= group_q(t)
     if legacy:
         q |= Q(home_type__isnull=True) & legacy
     return q
@@ -297,7 +313,14 @@ def lot_acres_q(values) -> Q | None:
 
 
 def selected_home_types(params: Params) -> list[str]:
-    return [t for t in params.values_csv("home_type") if t in SEARCH_HOME_TYPES]
+    """Picked groups and property types, in order (see property_types.py)."""
+    out: list[str] = []
+    for raw in params.getlist("home_type"):
+        for item in str(raw or "").split(","):
+            value = parse_home_type(item)
+            if value and value not in out:
+                out.append(value)
+    return out
 
 
 def scoped(q: Q, group: str, selected: list[str]) -> Q | None:
@@ -305,10 +328,10 @@ def scoped(q: Q, group: str, selected: list[str]) -> Q | None:
     applies_to = FILTER_GROUPS[group].applies_to
     if not applies_to or not selected:
         return q
-    own = [t for t in selected if t in applies_to]
+    own = [t for t in selected if group_of(t) in applies_to]
     if not own:
         return None
-    others = [t for t in selected if t not in applies_to]
+    others = [t for t in selected if group_of(t) not in applies_to]
     if not others:
         return q
     return (home_type_in(own) & q) | home_type_in(others)
@@ -576,7 +599,7 @@ def _cache_key(params: Params, allow_delisted: bool, can_view_sold: bool) -> str
     items = [(k, sorted(str(v) for v in params.getlist(k))) for k in params.keys()]
     raw = json.dumps([items, allow_delisted, can_view_sold], sort_keys=True)
     # "All" totals changed meaning (now the tabs' sum); a new key skips the old ones.
-    version = "v5" if (params.get("transaction_type") or "").strip().lower() == "all" else "v4s"
+    version = "v6" if (params.get("transaction_type") or "").strip().lower() == "all" else "v6s"
     return f"listing-facets:{version}:" + hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -592,7 +615,7 @@ def visible_groups(selected: list[str]) -> list[str]:
     """Rule 2: home-type filters show once a matching type is selected."""
     out = []
     for key, group in FILTER_GROUPS.items():
-        if group.applies_to is None or any(t in group.applies_to for t in selected):
+        if group.applies_to is None or any(group_of(t) in group.applies_to for t in selected):
             out.append(key)
     return out
 
@@ -847,12 +870,20 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         qs, _ = search_queryset(p, allow_delisted=allow_delisted, skip=[group])
         applies_to = FILTER_GROUPS[group].applies_to
         if applies_to and selected:
-            own = [t for t in selected if t in applies_to]
+            own = [t for t in selected if group_of(t) in applies_to]
             qs = qs.filter(home_type_in(own)) if own else qs.none()
         return qs
 
     def grouped(qs, field):
         return list(qs.values(field).annotate(n=Count("id")).order_by())
+
+    def by_label(qs):
+        return list(
+            qs.annotate(property_label=label_expression())
+            .values("home_type", "property_label")
+            .annotate(n=Count("id"))
+            .order_by()
+        )
 
     visible = visible_groups(selected)
     conditional = {}
@@ -876,7 +907,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "tab:sale": lambda: _count(tab_params(p, "sale"), allow_delisted),
         "tab:rent": lambda: _count(tab_params(p, "rent"), allow_delisted),
         "total": lambda: cached_count(p, allow_delisted=allow_delisted, qs=total_qs),
-        "by_type": lambda: grouped(base_qs, "home_type"),
+        "by_type": lambda: by_label(base_qs),
         "beds": lambda: grouped(with_bed_split(facet_qs("beds")), "beds_main"),
         "beds_plus": lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra"),
         "baths": lambda: grouped(facet_qs("baths"), "bathrooms_total_integer"),
@@ -894,7 +925,10 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
 
     tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done["tab:sold"]}
     total = done["total"]
-    by_type = {row["home_type"]: row["n"] for row in done["by_type"]}
+    by_type: dict[str | None, int] = {}
+    for row in done["by_type"]:
+        group = group_of_row(row["home_type"], row["property_label"])
+        by_type[group] = by_type.get(group, 0) + row["n"]
     if by_type.get(None):
         # Rows not classified yet: count them the way the filter finds them.
         by_type = {t: base_qs.filter(home_type_in([t])).count() for t in SEARCH_HOME_TYPES}
@@ -902,6 +936,26 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         {"value": t, "count": done[f"type:{t}"] if t in scoped_types else by_type.get(t, 0)}
         for t in SEARCH_HOME_TYPES
     ]
+    property_types = type_options(done["by_type"])
+    if scoped_types:
+        # A filter in use narrows the types it belongs to: count those with it.
+        scoped_values = {
+            t: [o["value"] for o in property_types if o["group"] == t] for t in scoped_types
+        }
+        narrowed = _run_jobs(
+            {
+                t: (lambda values=values: by_label(
+                    search_queryset(p.with_values(home_type=values), allow_delisted=allow_delisted)[0]
+                ))
+                for t, values in scoped_values.items()
+                if values
+            }
+        )
+        counts = {o["value"]: o["count"] for rows in narrowed.values() for o in type_options(rows)}
+        for option in property_types:
+            if option["group"] in narrowed:
+                option["count"] = counts.get(option["value"], 0)
+        property_types.sort(key=lambda o: (-o["count"], o["label"]))
 
     fields: dict[str, dict] = {
         "beds": {"options": _at_least_counts(done["beds"], "beds_main", BED_OPTIONS)},
@@ -945,6 +999,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "tabs": tabs,
         "total": total,
         "home_type": home_types,
+        "property_types": property_types,
         "fields": fields,
         "visible_fields": visible_fields,
         "empty_hint": empty_hint,

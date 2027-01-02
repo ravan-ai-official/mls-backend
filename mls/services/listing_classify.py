@@ -237,7 +237,8 @@ def classify_home_type(
         return "land"
     if any(k in structure or k in sub for k in _MULTIPLEX_WORDS):
         return "multiplex"
-    if "mobile" in structure or "mobile" in sub:
+    # Factory-built homes: the board lists them apart from detached houses.
+    if any(k in text for text in (structure, sub) for k in ("mobile", "modular")):
         return "other"
     if sub in {"single family", "single family residence"} and _text(common_interest).startswith("condo"):
         owned = _condo_owned_type(
@@ -245,7 +246,7 @@ def classify_home_type(
         )
         if owned:
             return owned
-    if "house" in structure or "modular" in structure or sub in {"single family", "single family residence"}:
+    if "house" in structure or sub in {"single family", "single family residence"}:
         return "semi" if property_attached_yn else "detached"
     if sub in {"detached", "single family residence"} or sub.startswith("detached"):
         return "detached"

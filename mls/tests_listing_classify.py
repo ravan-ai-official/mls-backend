@@ -108,7 +108,7 @@ class HomeTypeTests(SimpleTestCase):
             ("Multi-Family", "Multi-family"): "multiplex",
             ("Other", "Single Family"): "detached",
             (None, "Single Family"): "detached",
-            ("Modular", "Single Family"): "detached",
+            ("Modular", "Single Family"): "other",
             ("Mobile Home", "Single Family"): "other",
         }
         for (structure, sub), expected in cases.items():
