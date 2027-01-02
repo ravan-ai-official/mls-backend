@@ -158,6 +158,61 @@ def _ddf_office_lookup(headers, office_keys: list[str]) -> dict[str, str]:
     return found
 
 
+DDF_PROPERTY_URL = "https://ddfapi.realtor.ca/odata/v1/Property"
+DDF_KEY_BATCH = 20
+# Per run; the sync runs all day, so a larger backlog clears by itself.
+DDF_KEY_LIMIT = 4000
+
+
+def fill_ddf_office_keys(headers, limit: int = DDF_KEY_LIMIT) -> int:
+    """Ask DDF for the office of active rows whose brokerage is unknown.
+
+    The sync leaves a row alone while DDF's ModificationTimestamp stands
+    still, so rows saved before the office was stored never got one. Returns
+    the number of rows whose office was new or had changed.
+    """
+    from mls.models import Property
+    from mls.services.ddf.client import get_page_with_retries
+
+    stored = dict(
+        Property.objects.filter(
+            Q(list_office_name__isnull=True) | Q(list_office_name=""),
+            listing_key__regex=r"^[0-9]+$",
+            standard_status__iexact="active",
+        )
+        .order_by("-modification_timestamp")
+        .values_list("listing_key", "list_office_key")[:limit]
+    )
+    keys = list(stored)
+    updated = 0
+    for i in range(0, len(keys), DDF_KEY_BATCH):
+        batch = keys[i : i + DDF_KEY_BATCH]
+        try:
+            response = get_page_with_retries(
+                DDF_PROPERTY_URL,
+                headers=headers,
+                params={
+                    "$top": len(batch),
+                    "$select": "ListingKey,ListOfficeKey,ListAgentKey",
+                    "$filter": "ListingKey in ({})".format(", ".join(f"'{key}'" for key in batch)),
+                },
+            )
+            rows = response.json().get("value") or []
+        except Exception as exc:
+            logger.warning("DDF listing office lookup failed for %d rows: %s", len(batch), exc)
+            continue
+        for row in rows:
+            key = str(row.get("ListingKey") or "").strip()
+            office = str(row.get("ListOfficeKey") or "").strip()
+            if key not in stored or not office or office == stored[key]:
+                continue
+            values = {"list_office_key": office}
+            if row.get("ListAgentKey"):
+                values["list_agent_key"] = str(row["ListAgentKey"]).strip()
+            updated += Property.objects.filter(listing_key=key).update(**values)
+    return updated
+
+
 def fill_ddf_office_names(headers=None, progress_callback=None) -> int:
     """Fill ``list_office_name`` on DDF rows from DDF's Office resource.
 
@@ -180,6 +235,10 @@ def fill_ddf_office_names(headers=None, progress_callback=None) -> int:
             logger.warning("DDF office fill skipped: no DDF access token.")
             return 0
         headers = {"Authorization": f"Bearer {token}"}
+
+    found = fill_ddf_office_keys(headers)
+    if progress_callback:
+        progress_callback(f"Rows given their office from DDF: {found:,}")
 
     office_keys = sorted(
         {

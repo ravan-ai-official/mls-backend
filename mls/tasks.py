@@ -24,6 +24,13 @@ def warm_search_counts_cache() -> dict:
 
 
 @shared_task
+def warm_listing_facets_cache() -> dict:
+    from mls.services.listing_search import warm_listing_facets
+
+    return warm_listing_facets()
+
+
+@shared_task
 def warm_catalog_stats_cache() -> dict:
     from mls.views_market import warm_catalog_stats
 

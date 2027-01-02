@@ -591,7 +591,7 @@ def search_queryset(params, *, allow_delisted: bool, skip=(), ignore_scoped: boo
 
 FACETS_CACHE_TTL = 300
 # How long a stale facets payload may still be served while it refreshes.
-FACETS_KEEP_SECONDS = 6 * 3600
+FACETS_KEEP_SECONDS = 24 * 3600
 TAB_STATUS = {"sale": "active", "rent": "active", "sold": "sold"}
 
 
@@ -794,6 +794,14 @@ def _run_jobs(jobs: dict) -> dict:
     return {name: future.result() for name, future in futures.items()}
 
 
+def _totals_by(rows, field: str) -> list[dict]:
+    """``rows`` grouped by several fields, added up by one of them."""
+    totals: dict = {}
+    for row in rows:
+        totals[row[field]] = totals.get(row[field], 0) + row["n"]
+    return [{field: value, "n": n} for value, n in totals.items()]
+
+
 def _at_least_counts(rows, field: str, options) -> list[dict]:
     by_value: dict[int, int] = {}
     for row in rows:
@@ -829,6 +837,64 @@ def _ownership_options(rows) -> list[dict]:
     return out
 
 
+# Same idea as the count registry above, for the listings page's option counts.
+FACETS_REGISTRY_KEY = "listing-facets:warm-registry:v1"
+FACETS_WARM_MAX = 60
+
+
+def _remember_facets(key: str, p: Params, allow_delisted: bool, can_view_sold: bool) -> None:
+    """Note that this search was run (at most once an hour per search)."""
+    import time as _time
+
+    from django.core.cache import cache
+
+    try:
+        if not cache.add(f"{key}:seen", 1, WARM_SEEN_SECONDS):
+            return
+        registry = cache.get(FACETS_REGISTRY_KEY) or {}
+        registry[key] = {
+            "params": {name: [str(v) for v in p.getlist(name)] for name in p.keys()},
+            "allow_delisted": bool(allow_delisted),
+            "can_view_sold": bool(can_view_sold),
+            "seen": _time.time(),
+        }
+        newest = sorted(registry.items(), key=lambda kv: kv[1].get("seen", 0), reverse=True)
+        cache.set(FACETS_REGISTRY_KEY, dict(newest[:FACETS_WARM_MAX]), WARM_FORGET_SECONDS)
+    except Exception:  # noqa: BLE001 - bookkeeping must never fail a search
+        pass
+
+
+def warm_listing_facets() -> dict:
+    """Rebuild the option counts of recently run searches before they go cold."""
+    import time as _time
+
+    from django.core.cache import cache
+
+    from mls.services.swr_cache import store
+
+    started, now = _time.monotonic(), _time.time()
+    registry = cache.get(FACETS_REGISTRY_KEY) or {}
+    report = {"known": len(registry), "rebuilt": 0, "fresh": 0, "failed": 0, "skipped": 0}
+    for key, entry in sorted(registry.items(), key=lambda kv: kv[1].get("seen", 0), reverse=True):
+        if _time.monotonic() - started > WARM_RUN_BUDGET_SECONDS:
+            report["skipped"] += 1
+            continue
+        cached = cache.get(key)
+        if isinstance(cached, dict) and now - float(cached.get("at", 0)) < WARM_REBUILD_AFTER_SECONDS:
+            report["fresh"] += 1
+            continue
+        try:
+            flags = {"allow_delisted": entry["allow_delisted"], "can_view_sold": entry["can_view_sold"]}
+            p = Params(entry["params"])
+            if "swr:" + _cache_key(p, **flags) != key:
+                continue
+            store(key, _build_listing_facets(p, **flags), FACETS_KEEP_SECONDS)
+            report["rebuilt"] += 1
+        except Exception:  # noqa: BLE001 - one bad entry must not stop the rest
+            report["failed"] += 1
+    return report
+
+
 def listing_facets(params, *, allow_delisted: bool, can_view_sold: bool) -> dict:
     """Tab counts, result total and option counts for the listings page.
 
@@ -839,6 +905,7 @@ def listing_facets(params, *, allow_delisted: bool, can_view_sold: bool) -> dict
 
     p = as_params(params)
     key = "swr:" + _cache_key(p, allow_delisted, can_view_sold)
+    _remember_facets(key, p, allow_delisted, can_view_sold)
     return swr_get(
         key,
         lambda: _build_listing_facets(p, allow_delisted=allow_delisted, can_view_sold=can_view_sold),
@@ -924,26 +991,80 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     if "locker" in visible:
         conditional["locker"] = {"1": LOCKER_Q}
 
+    def on_results(group) -> bool:
+        """True when ``facet_qs(group)`` is simply the results: the filter is
+        not set, so leaving it out changes nothing, and every picked type has it."""
+        applies_to = FILTER_GROUPS[group].applies_to
+        return not group_is_set(p, group) and (
+            not applies_to or not selected or all(group_of(t) in applies_to for t in selected)
+        )
+
+    # Most options are counted over the results themselves. One pass reads them
+    # all: a pass over the table is what costs, tens of seconds when the
+    # database has to fetch it from disk.
+    shared_fields = {
+        "beds": "beds_main",
+        "beds_plus": "beds_extra",
+        "baths": "bathrooms_total_integer",
+        "common_interest": "common_interest",
+        **({"storeys": "storeys_label"} if "storeys" in visible else {}),
+    }
+    shared_fields = {group: name for group, name in shared_fields.items() if on_results(group)}
+    shared_options = {
+        (group, key): q
+        for group, options in conditional.items() if on_results(group)
+        for key, q in options.items()
+    }
+
+    def shared_rows():
+        return list(
+            with_bed_split(total_qs)
+            .values(*shared_fields.values())
+            .annotate(n=Count("id"), low=Min(price_field), high=Max(price_field))
+            .order_by()
+        )
+
+    def own(group, job):
+        """``job`` when the shared pass does not already cover ``group``."""
+        return None if group in shared_fields else job
+
     # Every count this payload needs, run side by side (see _run_jobs).
     jobs = {
         "tab:sale": lambda: _count(tab_params(p, "sale"), allow_delisted),
         "tab:rent": lambda: _count(tab_params(p, "rent"), allow_delisted),
         "total": lambda: cached_count(p, allow_delisted=allow_delisted, qs=total_qs),
         "by_type": lambda: _by_label(base_qs),
-        "beds": lambda: grouped(with_bed_split(facet_qs("beds")), "beds_main"),
-        "beds_plus": lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra"),
-        "baths": lambda: grouped(facet_qs("baths"), "bathrooms_total_integer"),
-        "ownership": lambda: grouped(facet_qs("common_interest"), "common_interest"),
-        "price": lambda: facet_qs("price").aggregate(min=Min(price_field), max=Max(price_field)),
+        "beds": own("beds", lambda: grouped(with_bed_split(facet_qs("beds")), "beds_main")),
+        "beds_plus": own("beds_plus", lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra")),
+        "baths": own("baths", lambda: grouped(facet_qs("baths"), "bathrooms_total_integer")),
+        "common_interest": own("common_interest", lambda: grouped(facet_qs("common_interest"), "common_interest")),
         "tab:sold": lambda: _count(tab_params(p, "sold"), allow_delisted),
     }
     for t in scoped_types:
         jobs[f"type:{t}"] = (lambda t=t: _count(p.with_values(home_type=t), allow_delisted))
     if "storeys" in visible:
-        jobs["storeys"] = lambda: grouped(facet_qs("storeys"), "storeys_label")
+        jobs["storeys"] = own("storeys", lambda: grouped(facet_qs("storeys"), "storeys_label"))
     for group, options in conditional.items():
-        jobs[f"cond:{group}"] = (lambda group=group, options=options: _conditional_counts(facet_qs(group), options))
-    done = _run_jobs(jobs)
+        if (group, next(iter(options))) not in shared_options:
+            jobs[f"cond:{group}"] = (lambda group=group, options=options: _conditional_counts(facet_qs(group), options))
+    price_shared = bool(shared_fields) and on_results("price")
+    if not price_shared:
+        jobs["price"] = lambda: facet_qs("price").aggregate(min=Min(price_field), max=Max(price_field))
+    if shared_fields:
+        jobs["shared"] = shared_rows
+    if shared_options:
+        jobs["shared_options"] = lambda: _conditional_counts(total_qs, shared_options)
+    done = _run_jobs({name: job for name, job in jobs.items() if job is not None})
+    for group, name in shared_fields.items():
+        done[group] = _totals_by(done["shared"], name)
+    if price_shared:
+        done["price"] = {
+            "min": min((r["low"] for r in done["shared"] if r["low"] is not None), default=None),
+            "max": max((r["high"] for r in done["shared"] if r["high"] is not None), default=None),
+        }
+    for option in done.get("shared_options", ()):
+        group, value = option["value"]
+        done.setdefault(f"cond:{group}", []).append({"value": value, "count": option["count"]})
 
     tabs = {"sale": done["tab:sale"], "rent": done["tab:rent"], "sold": done["tab:sold"]}
     total = done["total"]
@@ -984,7 +1105,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "beds_plus": {"options": _at_least_counts(done["beds_plus"], "beds_extra", BEDS_PLUS_OPTIONS)},
         "baths": {"options": _at_least_counts(done["baths"], "bathrooms_total_integer", BATH_OPTIONS)},
     }
-    fields["common_interest"] = {"options": _ownership_options(done["ownership"])}
+    fields["common_interest"] = {"options": _ownership_options(done["common_interest"])}
     price_range = done["price"]
     fields["price"] = {
         "min": float(price_range["min"]) if price_range["min"] is not None and not locked_sold else None,

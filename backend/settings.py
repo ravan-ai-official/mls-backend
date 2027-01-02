@@ -241,6 +241,8 @@ CELERY_BEAT_SCHEDULE = {
     # Counts of the searches people run (keyword pages, cities): rebuilt
     # before they go cold, so the first visitor never waits (listing_search).
     "warm-search-counts": {"task": "mls.tasks.warm_search_counts_cache", "schedule": crontab(minute=50)},
+    # The same for the listings page's option counts.
+    "warm-listing-facets": {"task": "mls.tasks.warm_listing_facets_cache", "schedule": crontab(minute=5)},
     # "What's nearby" places from OpenStreetMap, stored per map cell: fills
     # cells for new listings and refreshes month-old ones (nearby_amenities).
     "refresh-nearby-place-cells": {"task": "mls.tasks.refresh_nearby_place_cells", "schedule": crontab(minute=35)},

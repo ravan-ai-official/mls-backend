@@ -50,3 +50,23 @@ class ListingOfficesTests(TestCase):
         self.assertEqual(rows[0]["listing_brokerage"], "KEEP ME")
         self.assertIsNone(rows[1]["listing_brokerage"])
         ampre.assert_called_once_with(["X2"])
+
+    def test_a_row_saved_without_its_office_gets_it_from_ddf(self):
+        Property.objects.create(listing_key="101", listing_id="40800001", standard_status="Active")
+        Property.objects.create(listing_key="102", listing_id="40800002", standard_status="Closed")
+        asked = []
+
+        def page(url, headers, params):
+            asked.append(params["$filter"])
+            row = (
+                {"ListingKey": "101", "ListOfficeKey": "55026", "ListAgentKey": "9"}
+                if url.endswith("/Property")
+                else {"OfficeKey": "55026", "OfficeName": "TOWN REALTY"}
+            )
+            return mock.Mock(json=lambda: {"value": [row]})
+
+        with mock.patch("mls.services.ddf.client.get_page_with_retries", side_effect=page):
+            self.assertEqual(listing_offices.fill_ddf_office_names(headers={}), 1)
+        home = Property.objects.get(listing_key="101")
+        self.assertEqual((home.list_office_name, home.list_office_key, home.list_agent_key), ("TOWN REALTY", "55026", "9"))
+        self.assertEqual(asked, ["ListingKey in ('101')", "OfficeKey eq '55026'"])

@@ -127,6 +127,21 @@ class PropertyTypeSearchTests(TestCase):
             types = property_type_facet(QueryDict(query), allow_delisted=False, can_view_sold=False)
             self.assertEqual(types["property_types"], self.facets()["property_types"])
 
+    def test_option_counts_of_recent_searches_are_rebuilt_before_they_go_cold(self):
+        from django.core.cache import cache
+
+        from mls.services import listing_search as search
+
+        cache.clear()
+        flags = {"allow_delisted": False, "can_view_sold": False}
+        query = QueryDict("transaction_type=sale&home_type=condo.Condo Apartment&v=2")
+        first = search.listing_facets(query, **flags)
+        self.assertEqual(search.warm_listing_facets()["fresh"], 1)
+        key = next(iter(cache.get(search.FACETS_REGISTRY_KEY)))
+        cache.set(key, {"v": {}, "at": 0}, 60)
+        self.assertEqual(search.warm_listing_facets()["rebuilt"], 1)
+        self.assertEqual(cache.get(key)["v"], first)
+
     def test_group_counts_match_the_plain_group_filter(self):
         for option in self.facets()["home_type"]:
             self.assertEqual(len(self.keys(option["value"])), option["count"], option)
