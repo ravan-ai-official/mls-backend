@@ -30,6 +30,7 @@ from django.core.mail import send_mail
 from backend.email_layout import button, callout, divider, greeting_for, paragraph, render_email, site_url, small
 from django.utils import timezone
 
+from . import vow
 from .models import EmailChangeRequest, EmailVerificationToken, PasswordResetToken
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,8 @@ def purge_due_accounts(now=None, dry_run: bool = False) -> dict:
             continue
         user_id = user.pk
         try:
+            # The access record must outlive the account (accounts/vow.py).
+            vow.log(user, "account_deleted", detail=f"Joined {user.date_joined:%Y-%m-%d}")
             user.delete()
             deleted += 1
             logger.info("Purged deleted account id=%s", user_id)

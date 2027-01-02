@@ -144,7 +144,7 @@ class RepeatSaleFeedTests(SimpleTestCase):
             feeds, "_attach_sold_below_photos",
             side_effect=lambda rows, deadline=None: [{**r, "image_url": "https://img.example/a.jpg"} for r in rows],
         ), mock.patch.object(feeds, "rail_pin_rows", return_value=list(pins)), mock.patch.object(
-            feeds, "_with_brokerage_rows", side_effect=lambda rows: rows
+            feeds, "with_listing_credit", side_effect=lambda rows: rows
         ):
             live = mock.Mock(return_value=list(live_rows))
             payload = feeds._repeat_sale_feed(
@@ -185,7 +185,7 @@ class RepeatSaleFeedTests(SimpleTestCase):
             feeds, "_attach_sold_below_photos",
             side_effect=lambda rows, deadline=None: [{**r, "image_url": "https://img.example/a.jpg"} for r in rows],
         ), mock.patch.object(feeds, "rail_pin_rows", return_value=[]), mock.patch.object(
-            feeds, "_with_brokerage_rows", side_effect=lambda rows: rows
+            feeds, "with_listing_credit", side_effect=lambda rows: rows
         ):
             payload = feeds._repeat_sale_feed(
                 rail="profitable",

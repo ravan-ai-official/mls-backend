@@ -19,6 +19,41 @@ logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
+# TRREB / PropTx VOW rules: the email itself confirms what was agreed to.
+TERMS_CONFIRMATION = (
+    "When you signed up you agreed to the HomeAtlas Terms of Use (homeatlas.ca/terms) and Privacy Policy. "
+    "You confirmed that you have a real interest in buying, selling or renting property, and that you will use "
+    "MLS\u00ae listing and sold information only for your own personal, non-commercial use."
+)
+
+
+def send_terms_confirmation(user_id: int) -> None:
+    """Email a person a record of the Terms of Use they have just accepted."""
+    from django.core.mail import send_mail
+
+    user = User.objects.filter(pk=user_id).first()
+    if user is None:
+        return
+    text = TERMS_CONFIRMATION.replace("When you signed up you", "You")
+    later = "You will be asked to confirm your interest again every 90 days."
+    try:
+        send_mail(
+            "You agreed to the HomeAtlas Terms of Use",
+            f"Hi {user.first_name or 'there'},\n\n{text}\n\n{later}",
+            getattr(settings, "DEFAULT_FROM_EMAIL", "info@homeatlas.ca"),
+            [user.email],
+            html_message=render_email(
+                eyebrow="Account",
+                heading="Terms of Use accepted",
+                greeting=greeting_for(user.first_name),
+                preheader="A record of what you agreed to on HomeAtlas.",
+                blocks=[paragraph(text), paragraph(later), divider(), small("Not you? Reply to this email.")],
+            ),
+        )
+    except Exception:
+        logger.exception("terms confirmation email failed for user %s", user_id)
+
+
 def _send_now(user_id: int, token: str, to_email: str | None = None) -> dict:
     """
     Render the HTML template and fire the SendGrid API call.
@@ -69,6 +104,7 @@ def _send_now(user_id: int, token: str, to_email: str | None = None) -> dict:
                 ),
                 button("Verify email", verification_url, fallback=True),
                 callout("This link expires in 24 hours."),
+                paragraph(TERMS_CONFIRMATION),
                 divider(),
                 small("Didn't create an account? You can safely ignore this email."),
             ],
@@ -88,6 +124,7 @@ def _send_now(user_id: int, token: str, to_email: str | None = None) -> dict:
             f"Please verify your email address by visiting the link below.\n"
             f"The link expires in 24 hours.\n\n"
             f"{verification_url}\n\n"
+            f"{TERMS_CONFIRMATION}\n\n"
             f"If you did not create an account, you can safely ignore this email."
         )
 
@@ -250,5 +287,6 @@ if shared_task is not None:
     def purge_deleted_accounts() -> dict:
         """Daily: erase accounts whose 30-day deletion grace period has passed."""
         from .deletion import purge_due_accounts
+        from .vow import purge_old_logs
 
-        return purge_due_accounts()
+        return {**purge_due_accounts(), "access_logs_removed": purge_old_logs()}

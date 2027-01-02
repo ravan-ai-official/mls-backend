@@ -18,6 +18,7 @@ from .views import (
     PasswordResetConfirmView,
     ChangePasswordView,
     DeleteAccountView,
+    AcceptTermsView,
 )
 
 
@@ -45,5 +46,6 @@ urlpatterns = [
     path('password-reset/', PasswordResetRequestView.as_view(), name='auth-password-reset'),
     path('password-reset/confirm/', PasswordResetConfirmView.as_view(), name='auth-password-reset-confirm'),
     path('password/change/', ChangePasswordView.as_view(), name='auth-password-change'),
+    path('terms/accept/', AcceptTermsView.as_view(), name='auth-terms-accept'),
     path('account/delete/', DeleteAccountView.as_view(), name='auth-account-delete'),
 ]

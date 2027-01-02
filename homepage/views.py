@@ -138,12 +138,22 @@ class InvestorPicksView(PublicView):
         return Response(feeds.investor_picks(limit=limit, city=city))
 
 
-class MarketDealsView(PublicView):
+class MarketDealsView(PublicAuthenticatedOptionalView):
+    """Price drops. The earlier price needs an account (VOW data)."""
+
     def get(self, request):
+        from mls.services.sold_access import viewer_can_view_sold
+
         try:
-            return Response(feeds.market_deals(limit=_int_param(request, "limit", 4, 1, 12)))
+            payload = feeds.market_deals(limit=_int_param(request, "limit", 4, 1, 12))
         except feeds.FeedUnavailable:
             return _unavailable("Deals are temporarily unavailable.")
+        if not viewer_can_view_sold(request.user):
+            hide = ("original_price", "drop_amount", "drop_pct", "changed_on")
+            payload = {**payload, "sold_locked": True, "results": [
+                {key: (None if key in hide else value) for key, value in row.items()} for row in payload["results"]
+            ]}
+        return Response(payload)
 
 
 class SoldBelowPurchaseView(PublicAuthenticatedOptionalView):
@@ -243,7 +253,7 @@ class NearbyActivityView(PublicView):
         return Response({"results": [item.__dict__ for item in results], "radius_km": radius})
 
 
-class NeighbourActivityView(PublicView):
+class NeighbourActivityView(PublicAuthenticatedOptionalView):
     """Mixed Just Listed / Price Drop / Open House / Sold cards for the
     homepage neighbour-alerts preview. Prefers visitor cities."""
 
@@ -260,11 +270,20 @@ class NeighbourActivityView(PublicView):
         # cached per city set, served stale while one refresh runs.
         digest = hashlib.md5("|".join(sorted(c.lower() for c in cities)).encode()).hexdigest()
         payload = swr_get(
-            f"neighbour-activity:v1:{limit}:{digest}",
+            f"neighbour-activity:v2:{limit}:{digest}",
             lambda: feeds.neighbour_activity(limit=limit, cities=cities or None),
             fresh=NEIGHBOUR_ACTIVITY_FRESH_SECONDS,
             keep=NEIGHBOUR_ACTIVITY_KEEP_SECONDS,
         )
+        from mls.services.sold_access import viewer_can_view_sold
+
+        if not viewer_can_view_sold(request.user):
+            # Sale prices and dates, and when a price changed, need an account.
+            hide = {"Just Sold": ("list_price", "occurred_at"), "Price Drop": ("occurred_at",)}
+            payload = {**payload, "results": [
+                {**row, **{key: None for key in hide.get(row["event"], ())}, "sold_locked": row["event"] == "Just Sold"}
+                for row in payload["results"]
+            ]}
         return Response(payload)
 
 

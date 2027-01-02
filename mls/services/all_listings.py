@@ -27,6 +27,9 @@ from django.http import QueryDict
 
 from mls.services.listing_search import cached_count, search_queryset
 from mls.services.sold_access import (
+    cap_mixed_search,
+    MAX_SOLD_RESULTS,
+    sold_scope,
     has_sold_price_filter,
     is_vow_restricted_property,
     redact_sold_property_payload,
@@ -129,7 +132,19 @@ def build_all_filter_payload(*, request, limit: int, offset: int, allow_delisted
     params = request.GET
     mls_query = mls_params(params, request.user)
     qs, price_field = search_queryset(mls_query, allow_delisted=allow_delisted)
-    mls_total = cached_count(mls_query, allow_delisted=allow_delisted, qs=qs)
+    mls_total = matches = cached_count(mls_query, allow_delisted=allow_delisted, qs=qs)
+    order_by = params.get("orderby") or "-modification_timestamp"
+    if order_by == "relevance":
+        order_by = "-modification_timestamp"
+    if order_by.lstrip("-") == "list_price":
+        order_by = order_by.replace("list_price", price_field)
+    scope = sold_scope(mls_query)
+    if scope == "mixed":
+        qs, mls_total = cap_mixed_search(
+            qs, mls_query, (order_by, "listing_key"), allow_delisted=allow_delisted, total=mls_total
+        )
+    elif scope == "sold":
+        mls_total = min(mls_total, MAX_SOLD_RESULTS)
 
     # Pre-construction and assignments have their own pages now: All is MLS
     # only (for sale, for rent and sold).
@@ -151,11 +166,6 @@ def build_all_filter_payload(*, request, limit: int, offset: int, allow_delisted
     a1, m1 = split_position(end, non_mls_total, mls_total)
 
     # MLS rows for this page.
-    order_by = params.get("orderby") or "-modification_timestamp"
-    if order_by == "relevance":
-        order_by = "-modification_timestamp"
-    if order_by.lstrip("-") == "list_price":
-        order_by = order_by.replace("list_price", price_field)
     mls_objects = list(qs.order_by(order_by, "listing_key")[m0:m1]) if m1 > m0 else []
     mls_rows, sold_locked = _mls_rows(request, mls_objects, card_row=card_row)
 
@@ -184,6 +194,8 @@ def build_all_filter_payload(*, request, limit: int, offset: int, allow_delisted
         "next": offset + limit if end < total else None,
         "previous": offset - limit if offset >= limit else None,
         "results": results,
+        "results_capped": mls_total < matches,
+        "total_matches": matches + non_mls_total,
         "inventory_kind": "all",
         "inventory_counts": {
             "mls": mls_total,
@@ -209,7 +221,8 @@ def _mls_rows(request, objects, *, card_row=None) -> tuple[list[dict], bool]:
     from mls.serializers import PropertySerializer
     from mls.services.listing_offices import fill_listing_brokerage
 
-    rows = stamp_mls_rows(list(PropertySerializer(objects, many=True, context={"request": request}).data))
+    context = {"request": request, "sold_view": viewer_can_view_sold(request.user)}
+    rows = stamp_mls_rows(list(PropertySerializer(objects, many=True, context=context).data))
     try:
         rows = fill_listing_brokerage(rows)
     except Exception:  # a card credit must never break search

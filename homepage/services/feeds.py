@@ -25,7 +25,7 @@ from . import ampre
 from .common import base_city, to_float
 from .deals import rank_price_drops
 from .market_snapshot import build_snapshot
-from .rent_estimates import CALC_BASIS, RentalComp, rank_candidates
+from .rent_estimates import CALC_BASIS, RentalComp, postal_area, rank_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,7 @@ def _cached_in_background(key: str, ttl: int, build: Callable[[], Any], default:
     return default
 
 
-def _with_brokerage_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def with_listing_credit(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Add ``listing_brokerage`` (the listing office) to feed rows, so these
     rails' cards can show it like every other listing card. Sold rows are
     keyed by TRREB number and often aren't in the local catalogue, so this
@@ -109,14 +109,21 @@ def _with_brokerage_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     never mutated."""
     from mls.services.listing_offices import fill_listing_brokerage
 
-    return fill_listing_brokerage(rows)
+    # CREA DDF rules: every card links to its listing on REALTOR.ca.
+    links = dict(
+        Property.objects.filter(listing_key__in=[row["listing_key"] for row in rows if row.get("listing_key")])
+        .exclude(listing_url__isnull=True)
+        .exclude(listing_url="")
+        .values_list("listing_key", "listing_url")
+    )
+    return [{**row, "listing_url": links.get(row.get("listing_key"))} for row in fill_listing_brokerage(rows)]
 
 
 def _with_brokerage(payload: dict[str, Any]) -> dict[str, Any]:
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
         return payload
-    return {**payload, "results": _with_brokerage_rows(results)}
+    return {**payload, "results": with_listing_credit(results)}
 
 
 def _gta_q() -> Q:
@@ -341,11 +348,11 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
             base.filter(Q(lease_amount__gt=0) | Q(total_actual_rent__gt=0))
             .annotate(rent_amount=Coalesce("lease_amount", "total_actual_rent"))
             .filter(rent_amount__gte=rent_lo, rent_amount__lte=rent_hi)
-            .values_list("city", "bedrooms_total", "rent_amount")
+            .values_list("city", "bedrooms_total", "rent_amount", "home_type", "postal_code")
         )
         comps = [
-            RentalComp(city=c or "", bedrooms=b, monthly_rent=float(r))
-            for c, b, r in rental_rows
+            RentalComp(city=c or "", bedrooms=b, monthly_rent=float(r), home_type=kind, area=postal_area(postal))
+            for c, b, r, kind, postal in rental_rows
             if r is not None
         ]
 
@@ -367,6 +374,8 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
                 "annual_tax": row["tax_annual_amount"],
                 "condo_fee": row["association_fee"],
                 "condo_fee_frequency": row["association_fee_frequency"],
+                "home_type": row["home_type"],
+                "area": postal_area(row["postal_code"]),
             }
             for row in pin_qs.values(
                 "listing_key",
@@ -378,6 +387,8 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
                 "tax_annual_amount",
                 "association_fee",
                 "association_fee_frequency",
+                "home_type",
+                "postal_code",
             )[:limit]
         ]
         # Score pins for yield metrics but keep admin order (not yield rank).
@@ -421,6 +432,8 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
                     "annual_tax": row["tax_annual_amount"],
                     "condo_fee": row["association_fee"],
                     "condo_fee_frequency": row["association_fee_frequency"],
+                    "home_type": row["home_type"],
+                    "area": postal_area(row["postal_code"]),
                 }
                 for row in sales.order_by("-original_entry_timestamp").values(
                     "listing_key",
@@ -432,6 +445,8 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
                     "tax_annual_amount",
                     "association_fee",
                     "association_fee_frequency",
+                    "home_type",
+                    "postal_code",
                 )[:INVESTOR_CANDIDATE_POOL]
             ]
             ranked = rank_candidates(candidates, comps, fill_needed)
@@ -456,7 +471,7 @@ def investor_picks(limit: int = 3, city: str | None = None) -> dict[str, Any]:
     # version, so the new pin shows on the next request.
     return _with_brokerage(
         swr_get(
-            f"home:investor:v4:{cache.get(INVESTOR_PINS_VERSION_KEY, 0)}:{limit}:{(city or '').lower()}",
+            f"home:investor:v5:{cache.get(INVESTOR_PINS_VERSION_KEY, 0)}:{limit}:{(city or '').lower()}",
             build,
             fresh=INVESTOR_TTL,
             keep=24 * 3600,
@@ -822,7 +837,7 @@ def _repeat_sale_feed(
             from_ampre=from_ampre,
             is_complete=is_complete,
         )
-    results = _with_brokerage_rows(results)
+    results = with_listing_credit(results)
     return {
         "results": results,
         "count": len(results),
@@ -1336,4 +1351,4 @@ def neighbour_activity(limit: int = 4, cities: list[str] | None = None) -> dict[
     for item in picked:
         item["image_url"] = photos.get(item["listing_key"])
 
-    return {"results": picked[:limit], "cities": preferred}
+    return _with_brokerage({"results": picked[:limit], "cities": preferred})

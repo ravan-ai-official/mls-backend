@@ -47,6 +47,11 @@ class User(AbstractBaseUser, PermissionsMixin):
     archived_by = models.ForeignKey(
         'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
     )
+    # Sold-data access (accounts/vow.py): which Terms of Use the person agreed
+    # to, when, and when they last confirmed their interest (every 90 days).
+    terms_version = models.CharField(max_length=20, blank=True, default='', db_default='')
+    terms_accepted_at = models.DateTimeField(null=True, blank=True)
+    vow_confirmed_at = models.DateTimeField(null=True, blank=True)
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['first_name']
@@ -179,3 +184,27 @@ class EmailChangeRequest(models.Model):
 
     def __str__(self):
         return f"EmailChange({self.user_id} -> {self.new_email})"
+
+
+class VowAccessLog(models.Model):
+    """
+    Who was given sold data, and when they agreed to the Terms of Use.
+
+    TRREB / PropTx may ask for this trail, so the name and email are copied
+    in: they must outlive a deleted account (accounts/vow.py LOG_RETENTION).
+    """
+    user = models.ForeignKey(
+        'accounts.User', null=True, blank=True, on_delete=models.SET_NULL, related_name='vow_access',
+    )
+    email = models.EmailField(db_index=True)
+    name = models.CharField(max_length=300, blank=True)
+    # view, terms_accepted, reconfirmed, blocked, account_deleted
+    action = models.CharField(max_length=20)
+    listing_key = models.CharField(max_length=100, blank=True)
+    detail = models.CharField(max_length=500, blank=True)
+    ip = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.CharField(max_length=300, blank=True)
+    at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-at']

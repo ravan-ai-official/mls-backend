@@ -204,12 +204,35 @@ class ValuationEstimateAPIView(APIView):
             else None
         )
 
-        postal = body.get("postal_code") or (prop.postal_code if prop else "") or ""
+        # The value, rent and price growth come from MLS® sold and leased data.
+        # On a listing's own page they need an account; the home-evaluation
+        # form is a service its owner asks for.
+        from mls.services.sold_access import viewer_can_view_sold
+
+        if str(body.get("source") or "").strip().lower() == "listing" and not viewer_can_view_sold(request.user):
+            return Response({
+                "detail": "Sign in to see the estimates for this home.",
+                "estimate": {"low": 0, "market": 0, "high": 0, "quick_sale_low": 0, "quick_sale_high": 0},
+                "rent": None, "breakdown": [], "trend": None, "comps": [], "comparables": [], "active_comps": [],
+                "sparse": True, "confidence": None,
+                "sold_locked": True, "sold_login_required": True, "access": "login_required",
+            })
+
+        # A hidden address still helps to find comparables; it is not returned.
+        from mls.services.display_rules import hides_address
+
+        hidden = prop is not None and hides_address(prop)
+        private = (prop.private_location or {}) if hidden else {}
+
+        postal = body.get("postal_code") or private.get("postal_code") or (prop.postal_code if prop else "") or ""
         city = body.get("city") or (prop.city if prop else "") or ""
         city_region = body.get("city_region") or (prop.city_region if prop else "") or ""
 
         lat = _coordinate(body.get("latitude"), 90)
         lng = _coordinate(body.get("longitude"), 180)
+        if lat is None or lng is None:
+            lat = _coordinate(private.get("latitude"), 90) or lat
+            lng = _coordinate(private.get("longitude"), 180) or lng
         if lat is None and prop and prop.latitude is not None:
             lat = float(prop.latitude)
         if lng is None and prop and prop.longitude is not None:
@@ -220,7 +243,9 @@ class ValuationEstimateAPIView(APIView):
         if lat is None or lng is None:
             from mls.services.valuation.geocode import geocode_address
 
-            address = (prop.unparsed_address if prop else "") or body.get("address") or ""
+            address = (
+                private.get("unparsed_address") or (prop.unparsed_address if prop else "") or body.get("address") or ""
+            )
             geo_lat, geo_lng = geocode_address(
                 address,
                 city=city,
@@ -228,7 +253,7 @@ class ValuationEstimateAPIView(APIView):
             )
             if geo_lat is not None and geo_lng is not None:
                 lat, lng = geo_lat, geo_lng
-                if prop is not None and (prop.latitude is None or prop.longitude is None):
+                if prop is not None and not hidden and (prop.latitude is None or prop.longitude is None):
                     Property.objects.filter(pk=prop.pk).update(
                         latitude=geo_lat,
                         longitude=geo_lng,
@@ -480,6 +505,17 @@ class ValuationEstimateAPIView(APIView):
             }
             valuation["historical"] = {**valuation["historical"], "purchase_price": None}
 
+        if hidden:  # distances to known homes would give its place away
+            for row in (*comps_out, *active_out):
+                row["distance_km"] = None
+                if isinstance(row.get("analysis"), dict):
+                    row["analysis"] = {k: v for k, v in row["analysis"].items() if "distance" not in k}
+
+        # Every listing shown names its brokerage; DDF ones also link to REALTOR.ca.
+        from homepage.services.feeds import with_listing_credit
+
+        comps_out, active_out = with_listing_credit(comps_out), with_listing_credit(active_out)
+
         breakdown = breakdown_rows(model)
 
         user = request.user if getattr(request, "user", None) and request.user.is_authenticated else None
@@ -556,7 +592,7 @@ class ValuationEstimateAPIView(APIView):
                 "confidence": model["confidence"],
                 "confidence_stars": confidence_stars(model["confidence"], sold_count),
                 "valuation_date": timezone.localdate().isoformat(),
-                "subject_details": subject_details(prop, subject),
+                "subject_details": subject_details(prop, {**subject, "postal_code": None} if hidden else subject),
                 # The client's model has no AI step; kept for older frontends.
                 "ai": {"suggested": None, "weight": 0.0, "rationale": None, "adjustments": [], "used": False, "confidence": None},
                 "methodology": model["method"],

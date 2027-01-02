@@ -2,8 +2,9 @@
 
 Method, returned with every result as ``calc_basis`` so the UI can disclose it:
 
-1. **Rent** — median asking rent of active *rental* listings in the same base
-   city with the same bedroom count. Rentals are rows with
+1. **Rent** — median asking rent of active *rental* listings of the same kind
+   of home (condo, townhouse, detached…) with the same bedroom count: in the
+   same postal area when it has enough of them, else in the same base city. Rentals are rows with
    ``lease_amount`` or ``total_actual_rent`` (DDF may also mirror that monthly
    rent into ``list_price``). At least ``MIN_COMPS`` comparables are required;
    with fewer, the bedroom match widens to ±1, and with fewer still no
@@ -31,7 +32,10 @@ MAINTENANCE_RATE = 0.01  # 1% of value per year, the common rule of thumb.
 PLAUSIBLE_YIELD = (1.5, 15.0)
 
 CALC_BASIS = {
-    "rent": f"Median asking rent of ≥{MIN_COMPS} active rentals, same city and bedrooms (±1 if needed)",
+    "rent": (
+        f"Median asking rent of ≥{MIN_COMPS} active rentals of the same home type and bedrooms (±1 if needed), "
+        "in the same postal area or city"
+    ),
     "vacancy_rate": VACANCY_RATE,
     "maintenance_rate": MAINTENANCE_RATE,
     "expenses": "Property tax and condo fees from the listing; maintenance at 1% of price",
@@ -44,6 +48,8 @@ class RentalComp:
     city: str
     bedrooms: int | None
     monthly_rent: float
+    home_type: str | None = None
+    area: str | None = None  # first half of the postal code
 
 
 @dataclass(frozen=True)
@@ -55,22 +61,37 @@ class InvestorMetrics:
 
 
 def estimate_rent(
-    comps: Sequence[RentalComp], city: str, bedrooms: int | None
+    comps: Sequence[RentalComp],
+    city: str,
+    bedrooms: int | None,
+    home_type: str | None = None,
+    area: str | None = None,
 ) -> tuple[float, int] | None:
-    """Median comparable rent and how many comps backed it, or None."""
-    city_key = base_city(city).lower()
-    local = [c for c in comps if base_city(c.city).lower() == city_key]
+    """Median comparable rent and how many comps backed it, or None.
+
+    A detached house's rent says nothing about a condo's, so only the same
+    kind of home counts when the kind is known."""
     if bedrooms is None:
         return None
-    for spread in (0, 1):
-        pool = [
-            c.monthly_rent
-            for c in local
-            if c.bedrooms is not None and abs(c.bedrooms - bedrooms) <= spread
-        ]
-        if len(pool) >= MIN_COMPS:
-            return round(median(pool) or 0, 2), len(pool)
+    city_key = base_city(city).lower()
+    local = [
+        c
+        for c in comps
+        if c.bedrooms is not None
+        and abs(c.bedrooms - bedrooms) <= 1
+        and (home_type is None or c.home_type == home_type)
+        and base_city(c.city).lower() == city_key
+    ]
+    nearby = [c for c in local if area and c.area == area]
+    for pool, spread in ((nearby, 0), (local, 0), (local, 1)):
+        rents = [c.monthly_rent for c in pool if abs(c.bedrooms - bedrooms) <= spread]
+        if len(rents) >= MIN_COMPS:
+            return round(median(rents) or 0, 2), len(rents)
     return None
+
+
+def postal_area(postal_code: str | None) -> str | None:
+    return (postal_code or "").replace(" ", "").upper()[:3] or None
 
 
 def annual_condo_fees(fee: float | None, frequency: str | None) -> float:
@@ -129,7 +150,9 @@ def rank_candidates(
         price = to_float(row.get("price"))
         if not price:
             continue
-        estimate = estimate_rent(comps, row.get("city") or "", row.get("bedrooms"))
+        estimate = estimate_rent(
+            comps, row.get("city") or "", row.get("bedrooms"), row.get("home_type"), row.get("area")
+        )
         if not estimate:
             continue
         rent, used = estimate

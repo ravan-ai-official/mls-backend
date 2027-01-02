@@ -64,7 +64,7 @@ class RegisterSerializer(serializers.Serializer):
             field: validated_data.pop(field, True)
             for field in REGISTER_ALERT_PREF_FIELDS
         }
-        validated_data.pop("agree_terms", None)
+        validated_data.pop("agree_terms", None)  # validated above; recorded below
 
         name_parts = validated_data['name'].strip().split(' ', 1)
         first_name = name_parts[0]
@@ -76,6 +76,9 @@ class RegisterSerializer(serializers.Serializer):
             last_name=last_name,
             phone=validated_data.get('phone'),
         )
+        from .vow import accept_terms
+
+        accept_terms(user, self.context.get("request"))
         # Persist signup choices immediately — the account is inactive until
         # email verify, so the authenticated prefs endpoint is not available yet.
         email_any = any(
@@ -134,6 +137,9 @@ class UserProfileSerializer(serializers.ModelSerializer):
     studio_permissions = serializers.SerializerMethodField()
     is_owner = serializers.SerializerMethodField()
     is_suspended = serializers.SerializerMethodField()
+    # "ok", "terms" (must accept the Terms of Use) or "reconfirm" (90 days
+    # passed): what stands between this account and sold data (accounts/vow.py).
+    sold_access = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -146,14 +152,19 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'phone', 'phone_verified', 'avatar', 'date_joined',
             'is_staff', 'can_author', 'can_use_studio',
             'pending_email', 'has_password',
-            'studio_role', 'studio_permissions', 'is_owner', 'is_suspended',
+            'studio_role', 'studio_permissions', 'is_owner', 'is_suspended', 'sold_access',
         )
         read_only_fields = (
             'id', 'phone_verified', 'avatar', 'date_joined',
             'is_staff', 'can_author', 'can_use_studio',
             'pending_email', 'has_password',
-            'studio_role', 'studio_permissions', 'is_owner', 'is_suspended',
+            'studio_role', 'studio_permissions', 'is_owner', 'is_suspended', 'sold_access',
         )
+
+    def get_sold_access(self, obj) -> str:
+        from .vow import access_state
+
+        return access_state(obj)
 
     def get_name(self, obj) -> str:
         return obj.full_name

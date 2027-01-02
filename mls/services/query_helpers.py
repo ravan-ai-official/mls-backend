@@ -453,8 +453,10 @@ STATUS_GROUPS: dict[str, set[str]] = {
 
 
 def viewer_can_see_delisted(user) -> bool:
-    """Expired / withdrawn / terminated rows require login (VOW)."""
-    return bool(getattr(user, "is_authenticated", False))
+    """Expired / withdrawn / terminated rows need the same access as sold ones."""
+    from mls.services.sold_access import viewer_can_view_sold
+
+    return viewer_can_view_sold(user)
 
 
 def is_delisted_status(value: str | None) -> bool:

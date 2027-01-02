@@ -32,7 +32,8 @@ _TEXT_FIELDS = (
     "unit_number",
     "tax_legal_description",
 )
-# About 1 km: the map shows the neighbourhood, not the house.
+# TRREB / PropTx: a hidden address also hides the postal code and the map pin.
+_PLACE_FIELDS = ("postal_code", "latitude", "longitude")
 _PIN = Decimal("0.01")
 
 DISPLAY_FIELDS = (
@@ -68,12 +69,18 @@ def hides_address(prop) -> bool:
     )
 
 
-def _public_value(field: str, value: Any) -> Any:
+def _public_value(field: str) -> Any:
+    return None if field in ("latitude", "longitude") else ""
+
+
+def _was_coarse(field: str, value: Any, real: Any) -> bool:
+    """``value`` is what we showed before 2027: the first half of the postal
+    code, a pin rounded to about 1 km. Never the real value, so never kept."""
     if field == "postal_code":
-        return str(value).strip()[:3]
+        return str(value).strip() == str(real).strip()[:3]
     if field in ("latitude", "longitude"):
-        return Decimal(str(value)).quantize(_PIN)
-    return ""
+        return Decimal(str(value)) == Decimal(str(real)).quantize(_PIN)
+    return False
 
 
 def enforce_display_rules(prop) -> list[str]:
@@ -89,23 +96,22 @@ def enforce_display_rules(prop) -> list[str]:
             setattr(prop, field, value)
             changed.append(field)
 
-    fields = (*_TEXT_FIELDS, "postal_code", "latitude", "longitude")
+    fields = (*_TEXT_FIELDS, *_PLACE_FIELDS)
     if hides_address(prop):
         for field in fields:
             value = getattr(prop, field)
             if value in (None, ""):
                 continue
-            public = _public_value(field, value)
-            if value != public:
+            if field not in private or not _was_coarse(field, value, private[field]):
                 private[field] = str(value)
-                put(field, public)
+            put(field, _public_value(field))
     else:
         for field in fields:
             if field not in private:
                 continue
             real, value = private.pop(field), getattr(prop, field)
             # A value the feed has just written again is newer than ours.
-            if value in (None, "") or value == _public_value(field, real):
+            if value in (None, "") or _was_coarse(field, value, real):
                 put(field, Decimal(real) if field in ("latitude", "longitude") else real)
 
     if hides_listing(prop):
@@ -169,7 +175,12 @@ def enforce_all() -> int:
     written (a backfill, an edit, a sync that skipped the rules)."""
     from mls.models import Property
 
-    shows = ~Q(unparsed_address="") & Q(unparsed_address__isnull=False)
+    shows = (
+        (~Q(unparsed_address="") & Q(unparsed_address__isnull=False))
+        | (~Q(postal_code="") & Q(postal_code__isnull=False))
+        | Q(latitude__isnull=False)
+        | Q(longitude__isnull=False)
+    )
     listed = Q(board_hide_listing=True) & ~Q(standard_status=WITHHELD_STATUS)
     rows = Property.objects.filter(is_manual=False).filter((HIDES_ADDRESS & shows) | listed)
     return _enforce({pk: (a, b) for pk, a, b in rows.values_list("pk", "board_hide_address", "board_hide_listing")})
@@ -183,13 +194,15 @@ def redact_feed_rows(rows: list[dict]) -> list[dict]:
             continue
         if row.get("InternetAddressDisplayYN") is False:
             row = dict(row)
-            for field in ("UnparsedAddress", "StreetNumber", "StreetName", "StreetSuffix", "UnitNumber"):
+            for field in (
+                "UnparsedAddress", "StreetNumber", "StreetName", "StreetSuffix", "StreetSuffixCode",
+                "StreetDirPrefix", "StreetDirSuffix", "UnitNumber", "ApartmentNumber", "PostalCode",
+                "TaxLegalDescription",
+            ):
                 if field in row:
                     row[field] = ""
-            if row.get("PostalCode"):
-                row["PostalCode"] = str(row["PostalCode"])[:3]
             for field in ("Latitude", "Longitude"):
-                if row.get(field) is not None:
-                    row[field] = round(float(row[field]), 2)
+                if field in row:
+                    row[field] = None
         out.append(row)
     return out

@@ -2065,6 +2065,7 @@ def _recent_sale_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "listing_key": row.get("ListingKey"),
         "address": row.get("UnparsedAddress") or "",
         "city": row.get("City") or "",
+        "listing_brokerage": (row.get("ListOfficeName") or "").strip() or None,
         "property_sub_type": row.get("PropertySubType") or "",
         "bedrooms": row.get("BedroomsTotal"),
         "bathrooms": row.get("BathroomsTotalInteger"),
@@ -2085,7 +2086,7 @@ RECENT_SALES_SELECT_CORE = [
     "ListingKey", "UnparsedAddress", "City", "PropertySubType",
     "BedroomsTotal", "BathroomsTotalInteger", "ClosePrice", "CloseDate",
     "ListPrice", "OriginalListPrice", "OriginalEntryTimestamp",
-    "ParkingTotal",
+    "ParkingTotal", "ListOfficeName",
 ]
 RECENT_SALES_SELECT_EXTENDED = [
     *RECENT_SALES_SELECT_CORE,
@@ -2144,7 +2145,7 @@ def _local_recent_sales(city: str, days: int) -> list[dict[str, Any]]:
     """``get_recent_sales`` rows from the local catalogue (Sold tab search)."""
     from mls.services.valuation.lot_dims import parse_lot_frontage_from_dimensions
 
-    cache_key = f"recent-sales:local:v1:{hashlib.md5(city.lower().encode()).hexdigest()}:{days}"
+    cache_key = f"recent-sales:local:v2:{hashlib.md5(city.lower().encode()).hexdigest()}:{days}"
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -2153,7 +2154,7 @@ def _local_recent_sales(city: str, days: int) -> list[dict[str, Any]]:
         qs.filter(close_price__gt=0, close_date__isnull=False)
         .order_by("-close_date", "listing_key")
         .values(
-            "listing_key", "unparsed_address", "city", "property_sub_type",
+            "listing_key", "unparsed_address", "city", "property_sub_type", "list_office_name",
             "bedrooms_total", "bathrooms_total_integer", "garages", "parking_total",
             "frontage_length_numeric", "lot_size_dimensions", "close_price", "close_date",
             "list_price", "original_list_price", "original_entry_timestamp",
@@ -2179,6 +2180,7 @@ def _local_recent_sales(city: str, days: int) -> list[dict[str, Any]]:
             "listing_key": row["listing_key"],
             "address": row["unparsed_address"] or "",
             "city": row["city"] or "",
+            "listing_brokerage": (row["list_office_name"] or "").strip() or None,
             "property_sub_type": row["property_sub_type"] or "",
             "bedrooms": row["bedrooms_total"],
             "bathrooms": row["bathrooms_total_integer"],
@@ -2216,8 +2218,8 @@ def get_recent_sales(city: str, days: int) -> list[dict[str, Any]]:
     """
     if _uses_local_sales(city):
         return _local_recent_sales(city, days)
-    # v2 includes garage_spaces / lot_frontage for sell-page filters.
-    cache_key = f"recent-sales:v2:{hashlib.md5(city.lower().encode()).hexdigest()}:{days}"
+    # v3 includes the listing brokerage.
+    cache_key = f"recent-sales:v3:{hashlib.md5(city.lower().encode()).hexdigest()}:{days}"
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -2339,7 +2341,7 @@ class RecentSalesAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        from mls.services.sold_access import redact_recent_sales_payload, viewer_can_view_sold
+        from mls.services.sold_access import MAX_SOLD_RESULTS, redact_recent_sales_payload, viewer_can_view_sold
 
         city = (request.query_params.get("city") or "").strip()[:60]
         if not city:
@@ -2381,11 +2383,15 @@ class RecentSalesAPIView(APIView):
             garages_max=garages_max,
             lot_width_min=lot_width_min,
         )
+        shown = rows[:MAX_SOLD_RESULTS]
         start = (page - 1) * RECENT_SALES_PAGE_SIZE
         payload = {
             "city": city,
             "days": days,
-            "count": len(rows),
+            # One search lists at most 100 sales (VOW rules); the summary covers all.
+            "count": len(shown),
+            "total_matches": len(rows),
+            "results_capped": len(shown) < len(rows),
             "page": page,
             "page_size": RECENT_SALES_PAGE_SIZE,
             "truncated": len(rows) >= RECENT_SALES_MAX_ROWS,
@@ -2397,7 +2403,7 @@ class RecentSalesAPIView(APIView):
             "lot_width_min": lot_width_min,
             "day_options": list(RECENT_SALES_DAY_OPTIONS),
             "summary": recent_sales_summary(rows),
-            "results": rows[start:start + RECENT_SALES_PAGE_SIZE],
+            "results": shown[start:start + RECENT_SALES_PAGE_SIZE],
         }
         if not viewer_can_view_sold(request.user):
             payload = redact_recent_sales_payload(payload)

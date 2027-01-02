@@ -58,9 +58,9 @@ class DisplayRuleTests(TestCase):
     def assertAddressHidden(self, prop):
         self.assertEqual(
             (prop.unparsed_address, prop.street_number, prop.street_name, prop.unit_number, prop.postal_code),
-            ("", "", "", "", "M9M"),
+            ("", "", "", "", ""),
         )
-        self.assertEqual((prop.latitude, prop.longitude), (Decimal("43.75"), Decimal("-79.56")))
+        self.assertEqual((prop.latitude, prop.longitude), (None, None))
 
     def test_an_address_crea_hides_is_never_saved_publicly(self):
         prop = self._sync(InternetAddressDisplayYN=False)
@@ -125,13 +125,36 @@ class DisplayRuleTests(TestCase):
         self.assertEqual(enforce_all(), 1)
         self.assertAddressHidden(Property.objects.get())
 
+    def test_rows_hidden_the_old_way_lose_the_pin_and_keep_the_real_address(self):
+        """Until 2027 we left half the postal code and a pin within 1 km."""
+        prop = self._sync(InternetAddressDisplayYN=False)
+        private = prop.private_location
+        Property.objects.filter(pk=prop.pk).update(
+            postal_code="M9M", latitude=Decimal("43.75"), longitude=Decimal("-79.56")
+        )
+        self.assertEqual(enforce_all(), 1)
+        prop = Property.objects.get()
+        self.assertAddressHidden(prop)
+        self.assertEqual(prop.private_location, private)
+        self.assertEqual(enforce_all(), 0)
+        prop = self._sync(ModificationTimestamp="2026-12-28T10:00:00Z")
+        self.assertEqual(prop.latitude, Decimal("43.746075"))
+
+    def test_a_hidden_home_is_not_put_back_on_the_map(self):
+        from mls.services.valuation.geocode import ensure_property_coordinates
+
+        prop = self._sync(InternetAddressDisplayYN=False)
+        with patch("mls.services.valuation.geocode.geocode_address") as geocode:
+            self.assertEqual(ensure_property_coordinates(prop), (None, None))
+        geocode.assert_not_called()
+
     def test_live_feed_rows(self):
         shown, hidden, withheld = (
             ampre_row(), ampre_row(InternetAddressDisplayYN=False), ampre_row(InternetEntireListingDisplayYN=False)
         )
         out = redact_feed_rows([shown, hidden, withheld])
         self.assertEqual([r["UnparsedAddress"] for r in out], [ADDRESS, ""])
-        self.assertEqual(out[1]["PostalCode"], "M9M")
+        self.assertEqual(out[1]["PostalCode"], "")
 
     def test_the_board_type_is_kept_beside_ours(self):
         prop = self._enrich(self._sync())

@@ -59,8 +59,10 @@ _REDACT_KEYS = (
 
 
 def viewer_can_view_sold(user) -> bool:
-    """Any authenticated account may view full sold / VOW historical data."""
-    return bool(getattr(user, "is_authenticated", False))
+    """Signed in, Terms of Use accepted and confirmed in the last 90 days."""
+    from accounts.vow import may_view_sold
+
+    return may_view_sold(user)
 
 
 def request_is_sold_query(params: Mapping[str, Any] | None) -> bool:
@@ -130,6 +132,93 @@ def _thumb_only_media(media_value: Any) -> list:
     if isinstance(media_value, list):
         return media_value[:1]
     return media_value
+
+
+# Price history and time on market of a home that is still for sale: in the
+# board's feed for signed-in consumers (VOW), not in the public one (IDX).
+PRICE_HISTORY_KEYS = (
+    "previous_list_price",
+    "original_list_price",
+    "price_change_timestamp",
+    "days_on_market",
+    "cumulative_days_on_market",
+    "dom",
+    "cdom",
+)
+
+
+def redact_price_history(data: Mapping[str, Any]) -> dict:
+    """A for-sale listing as a signed-out visitor may see it."""
+    return {key: (None if key in PRICE_HISTORY_KEYS else value) for key, value in data.items()}
+
+
+def redact_past_prices(payload: dict) -> dict:
+    """The history of a for-sale home for a signed-out visitor: today's price
+    of this listing stays; earlier prices, and other listings' prices and
+    dates, need an account."""
+    out = deepcopy(payload)
+    for index, row in enumerate(out.get("snapshots") or []):
+        if index:
+            row["list_price"] = None
+    current = True
+    for row in out.get("history") or []:
+        if row.get("source") != "this_listing":
+            row["price"] = row["date_start"] = row["date_end"] = None
+        elif current and row.get("state") not in {"sold", "leased"}:
+            current = False
+        else:
+            row["price"] = None
+    return out
+
+
+# TRREB / PropTx VOW rules: one search shows a consumer at most 100 listings.
+MAX_SOLD_RESULTS = 100
+
+
+def restricted_status_q():
+    """Sold and off-market rows."""
+    from django.db.models import Q
+
+    q = Q()
+    for word in STATUS_GROUPS["sold"] | STATUS_GROUPS["de-listed"]:
+        q |= Q(standard_status__iexact=word)
+    return q
+
+
+def sold_scope(params: Mapping[str, Any]) -> str:
+    """Which rows a search asks for: "active", "sold" (sold or off-market
+    only) or "mixed"."""
+    exact = str(params.get("status") or params.get("standard_status") or "").strip().lower()
+    if exact:
+        return "sold" if exact in SOLD_STATUSES or is_delisted_status(exact) else "active"
+    groups = {g.strip().lower() for g in _split_csv(str(params.get("status_group") or "")) if g.strip()}
+    if groups:
+        if "active" not in groups:
+            return "sold"
+        return "active" if groups == {"active"} else "mixed"
+    txn = str(params.get("transaction_type") or "").strip().lower()
+    return {"sold": "sold", "all": "active"}.get(txn, "mixed")
+
+
+def cap_mixed_search(qs, params, order: tuple, *, allow_delisted: bool, total: int):
+    """A search over active and sold homes with only its first 100 sold ones:
+    ``(queryset, its count)``. ``total`` counts everything the search matches."""
+    from django.core.cache import cache
+    from django.db.models import Q
+
+    from mls.services.listing_search import cached_count, count_cache_key
+
+    sold_params = params.copy()
+    sold_params["status_group"] = "sold,de-listed"
+    sold_total = cached_count(sold_params, allow_delisted=allow_delisted)
+    if sold_total <= MAX_SOLD_RESULTS:
+        return qs, total
+    key = f"sold-cap:v1:{count_cache_key(sold_params, allow_delisted)}:{'|'.join(order)}"
+    ids = cache.get(key)
+    if ids is None:
+        ids = list(qs.filter(restricted_status_q()).order_by(*order).values_list("pk", flat=True)[:MAX_SOLD_RESULTS])
+        cache.set(key, ids, 300)
+    return qs.filter(~restricted_status_q() | Q(pk__in=ids)), max(0, total - sold_total) + len(ids)
 
 
 def redact_sold_property_payload(data: dict) -> dict:

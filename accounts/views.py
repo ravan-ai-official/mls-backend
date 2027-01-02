@@ -30,6 +30,8 @@ except ImportError:
 
 from .models import EmailChangeRequest, EmailVerificationToken, PasswordResetToken
 from .phone import normalize_phone, otp_phone_error
+from .tasks import send_terms_confirmation
+from .vow import accept_terms, renew_with_password
 from .serializers import (
     RegisterSerializer,
     LoginSerializer,
@@ -210,7 +212,7 @@ class RegisterView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        serializer = RegisterSerializer(data=request.data)
+        serializer = RegisterSerializer(data=request.data, context={'request': request})
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1045,6 +1047,7 @@ class PasswordResetConfirmView(APIView):
         user.is_active = True
         user.deletion_scheduled_at = None
         user.save(update_fields=["password", "is_active", "deletion_scheduled_at"])
+        renew_with_password(user)
 
         token_obj.used_at = timezone.now()
         token_obj.save(update_fields=["used_at"])
@@ -1091,10 +1094,37 @@ class ChangePasswordView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         user.set_password(serializer.validated_data["new_password"])
         user.save(update_fields=["password"])
+        renew_with_password(user)
         # Any reset link still in an inbox would undo this; void them.
         PasswordResetToken.objects.filter(user=user, used_at__isnull=True).delete()
         logger.info("Password changed for user id=%s", user.pk)
         return Response({"detail": "Your password has been changed."})
+
+
+# ---------------------------------------------------------------------------
+# Terms of Use for sold data (signed in)
+# ---------------------------------------------------------------------------
+
+class AcceptTermsView(APIView):
+    """
+    POST /api/auth/terms/accept/   Body: {"agree": true, "bona_fide": true}
+
+    Records the Terms of Use agreement, or the 90-day confirmation of interest,
+    that sold data needs (accounts/vow.py), and emails a copy to the person.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if request.data.get('agree') is not True or request.data.get('bona_fide') is not True:
+            return Response(
+                {'detail': 'Please tick both boxes to agree to the Terms of Use.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if accept_terms(request.user, request) == 'terms_accepted':
+            from mls.services.background import run_in_background
+
+            run_in_background(send_terms_confirmation, request.user.pk)
+        return Response({'user': UserProfileSerializer(request.user).data})
 
 
 # ---------------------------------------------------------------------------

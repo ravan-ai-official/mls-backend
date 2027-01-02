@@ -214,6 +214,14 @@ class PropertySerializer(serializers.ModelSerializer):
             # 'rooms'
         ]
 
+    def to_representation(self, obj):
+        """Price history only where the view says the viewer may have it
+        (context ``sold_view``): many of these payloads are cached and shared."""
+        from mls.services.sold_access import redact_price_history
+
+        data = super().to_representation(obj)
+        return data if self.context.get("sold_view") else redact_price_history(data)
+
     @extend_schema_field(OpenApiTypes.STR)
     def get_listing_brokerage(self, obj):
         return (getattr(obj, "list_office_name", None) or "").strip() or None

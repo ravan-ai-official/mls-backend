@@ -2401,7 +2401,9 @@ def _detail_side_work(pk: int) -> None:
 def detail_needs_side_work(prop) -> bool:
     from mls.services.listing_refresh import listing_is_stale_active, listing_needs_ampre_overlay
 
-    if prop.latitude is None or prop.longitude is None:
+    from mls.services.display_rules import hides_address
+
+    if (prop.latitude is None or prop.longitude is None) and not hides_address(prop):
         return True
     if listing_is_stale_active(prop) or listing_needs_ampre_overlay(prop):
         return True
@@ -2523,13 +2525,17 @@ class PropertyDetailView(APIView):
 
         data = detail_payload(property_obj, use_cache=not force_overlay)
         from mls.services.sold_access import (
+            redact_price_history,
             is_vow_restricted_property,
             redact_sold_property_payload,
             viewer_can_view_sold,
         )
 
-        if is_vow_restricted_property(property_obj) and not viewer_can_view_sold(request.user):
-            data = redact_sold_property_payload(data)
+        if not viewer_can_view_sold(request.user):
+            if is_vow_restricted_property(property_obj):
+                data = redact_sold_property_payload(data)
+            else:
+                data = redact_price_history(data)
 
         return Response(
             data,
@@ -2567,6 +2573,7 @@ class PropertyCompareDetailView(APIView):
 
     def get(self, request, *args, **kwargs):
         from mls.services.sold_access import (
+            redact_price_history,
             is_vow_restricted_property,
             redact_sold_property_payload,
             viewer_can_view_sold,
@@ -2588,10 +2595,12 @@ class PropertyCompareDetailView(APIView):
         can_view_sold = viewer_can_view_sold(request.user)
         rows = []
         for row, prop in zip(serializer.data, properties):
-            if is_vow_restricted_property(prop) and not can_view_sold:
+            if can_view_sold:
+                rows.append(row)
+            elif is_vow_restricted_property(prop):
                 rows.append(redact_sold_property_payload(row))
             else:
-                rows.append(row)
+                rows.append(redact_price_history(row))
         return Response(rows, status=status.HTTP_200_OK)
 
 def _exclusive_ids_qs():
@@ -4204,6 +4213,7 @@ class PropertySnapshotsAPIView(APIView):
         from mls.services.listing_history import build_listing_history
         from mls.services.sold_access import (
             is_vow_restricted_property,
+            redact_past_prices,
             redact_sold_history_payload,
             viewer_can_view_sold,
         )
@@ -4247,11 +4257,7 @@ class PropertySnapshotsAPIView(APIView):
         ):
             payload = redact_sold_history_payload(payload)
         elif not viewer_can_view_sold(request.user):
-            # Earlier sales of the same home (address history) are sold data:
-            # their prices need a signed-in viewer, like any sold listing.
-            for row in payload["history"]:
-                if row.get("state") in {"sold", "leased"}:
-                    row["price"] = None
+            payload = redact_past_prices(payload)
         return Response(payload)
 
 

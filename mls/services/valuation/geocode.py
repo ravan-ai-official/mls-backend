@@ -121,6 +121,11 @@ def ensure_property_coordinates(p: "Property") -> tuple[Optional[float], Optiona
     if lat is not None and lng is not None:
         return lat, lng
 
+    from mls.services.display_rules import hides_address
+
+    if hides_address(p):  # the seller does not allow a pin
+        return None, None
+
     # A listing no address form finds is not asked about again for a day:
     # each attempt is up to 4 Nominatim calls of 8 s.
     miss_key = f"geocode-miss:{p.pk}" if p.pk else None

@@ -87,6 +87,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     # Audits staff writes and denials under /api/ (access/middleware.py).
     'access.middleware.AuditMiddleware',
+    # Audit trail of every person given sold data (accounts/vow.py).
+    'accounts.vow.VowAccessMiddleware',
     'homepage.integration_middleware.IntegrationOverlayMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -683,8 +685,11 @@ PRECON_AUTO_GEOCODE = os.environ.get(
 
 # JWT
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(hours=1),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
+    # TRREB / PropTx recommend ending a session after 60 idle minutes. The
+    # website signs out at exactly 60; these end it on the server by 90 at the
+    # latest (an access token may be 30 minutes old when the person stops).
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=30),
+    'REFRESH_TOKEN_LIFETIME': timedelta(minutes=90),
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': False,
 }
@@ -707,6 +712,8 @@ def _env_bool(name, default):
 ACCESS_REQUIRE_MFA = _env_bool("ACCESS_REQUIRE_MFA", not _TESTING)
 # Sensitive Studio actions need a fresh X-Reauth-Token.
 ACCESS_REQUIRE_REAUTH = _env_bool("ACCESS_REQUIRE_REAUTH", not _TESTING)
+# Sold data needs the Terms of Use accepted (accounts/vow.py). Off in tests, as above.
+VOW_TERMS_REQUIRED = _env_bool("VOW_TERMS_REQUIRED", not _TESTING)
 # A staff sign-in lasts at most this long; refresh then answers session_expired.
 STAFF_SESSION_MAX_AGE = timedelta(hours=12)
 # Fernet key for MFA secrets. Empty: derived from SECRET_KEY.

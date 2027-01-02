@@ -17,6 +17,7 @@ from .models import Property, SearchEvent
 from .serializers import PropertySerializer
 from .services.listing_embeddings import rank_ids
 from .services.listing_search import SearchParamError, cached_count, search_queryset
+from .services.sold_access import DELISTED_STATUSES, SOLD_STATUSES
 from .services.query_helpers import (
     price_field_for,
     _apply_fallback_pipeline,
@@ -32,7 +33,8 @@ logger = logging.getLogger(__name__)
 
 
 # Fields only the listing page shows; cards (compact=1) go without them.
-CARD_DROP_FIELDS = ("directions", "listing_url", "virtual_tour_url")
+# The REALTOR.ca link stays: every card must carry it (CREA DDF rules).
+CARD_DROP_FIELDS = ("directions", "virtual_tour_url")
 CARD_REMARKS_CHARS = 200
 _SQFT_PHRASE = re.compile(r"\d[\d,]*\s*(?:sq\.?\s*ft|sqft|square\s*feet)", re.IGNORECASE)
 
@@ -311,7 +313,33 @@ class PropertyFilterView(APIView):
                 and _point_in_polygon(float(prop.latitude), float(prop.longitude), polygon)
             ]
 
+        # At most 100 sold or off-market homes per search (VOW rules).
+        from mls.services.sold_access import MAX_SOLD_RESULTS, cap_mixed_search, sold_scope
+
+        scope, matches = sold_scope(request.GET), None
+        if scope == "mixed" and isinstance(final_qs, list):
+            sold_words = SOLD_STATUSES | DELISTED_STATUSES
+            kept, sold_kept = [], 0
+            matches = len(final_qs)
+            for prop in final_qs:
+                if (prop.standard_status or "").strip().lower() in sold_words:
+                    sold_kept += 1
+                    if sold_kept > MAX_SOLD_RESULTS:
+                        continue
+                kept.append(prop)
+            final_qs = kept
+        elif scope == "mixed" and not fallback:
+            matches = cached_count(request.GET, allow_delisted=allow_delisted, qs=qs)
+            final_qs, mixed_total = cap_mixed_search(
+                final_qs, request.GET, (order_by, "listing_key"), allow_delisted=allow_delisted, total=matches
+            )
+
         ranked_ids = _relevance_order(final_qs, semantic) if rank_by_relevance and semantic else None
+        if scope == "sold" and ranked_ids is not None:
+            matches, ranked_ids = len(ranked_ids), ranked_ids[:MAX_SOLD_RESULTS]
+        elif scope == "sold" and (fallback or isinstance(final_qs, list)):
+            matches = len(final_qs) if isinstance(final_qs, list) else final_qs.count()
+            final_qs = final_qs[:MAX_SOLD_RESULTS]
         if ranked_ids is not None:
             # Page over the ranked ids, then load just that page's rows from
             # the filtered queryset so its annotations (rent price) survive.
@@ -332,13 +360,15 @@ class PropertyFilterView(APIView):
         else:
             # The total is the expensive part (seconds for a broad search):
             # shared and cached across pages, sorts and the facets request.
-            total = cached_count(request.GET, allow_delisted=allow_delisted, qs=qs)
+            if matches is None:
+                matches = cached_count(request.GET, allow_delisted=allow_delisted, qs=qs)
+            total = mixed_total if scope == "mixed" else matches
+            if scope == "sold":
+                total = min(total, MAX_SOLD_RESULTS)
             last_page_start = max(0, ((max(total, 1) - 1) // limit) * limit)
             start = min(offset - offset % limit, last_page_start)
-            page_objects = list(final_qs[start : start + limit])
+            page_objects = list(final_qs[start : min(start + limit, total) if scope == "sold" else start + limit])
             has_next = start + limit < total
-
-        serializer = PropertySerializer(page_objects, many=True, context={"request": request})
 
         from mls.services.sold_access import (
             is_vow_restricted_property,
@@ -347,6 +377,10 @@ class PropertyFilterView(APIView):
             viewer_can_view_sold,
         )
 
+        can_view_sold = viewer_can_view_sold(request.user)
+        serializer = PropertySerializer(
+            page_objects, many=True, context={"request": request, "sold_view": can_view_sold}
+        )
         results = stamp_mls_rows(list(serializer.data))
         # Many rows, sold ones especially, are stored without a listing
         # office: the detail page fills it from AMPRE only when someone opens
@@ -360,7 +394,6 @@ class PropertyFilterView(APIView):
         except Exception:  # a card credit must never break search
             logger.exception("Listing brokerage fill failed for property filter")
         sold_query = request_is_sold_query(request.GET)
-        can_view_sold = viewer_can_view_sold(request.user)
         sold_locked = False
         if not can_view_sold:
             redacted = []
@@ -379,6 +412,9 @@ class PropertyFilterView(APIView):
             "next": offset + limit if has_next else None,
             "previous": offset - limit if offset >= limit else None,
             "results": results,
+            # More homes match than one search may show.
+            "results_capped": matches is not None and total < matches,
+            "total_matches": matches if matches is not None else total,
             "inventory_kind": "mls",
             "ranked_by_relevance": ranked_ids is not None,
             **fallback_meta,
