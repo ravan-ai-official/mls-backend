@@ -4,7 +4,14 @@ from django.http import QueryDict
 from django.test import SimpleTestCase, TestCase
 
 from mls.models import Property
-from mls.services.listing_search import _build_listing_facets, as_params, scoped, search_queryset, visible_groups
+from mls.services.listing_search import (
+    _build_listing_facets,
+    as_params,
+    property_type_facet,
+    scoped,
+    search_queryset,
+    visible_groups,
+)
 from mls.services.property_types import group_of_label, parse_home_type, token_for
 from mls.services.valuation.geocode import approximate_location
 
@@ -111,6 +118,14 @@ class PropertyTypeSearchTests(TestCase):
         self.assertIn(
             {"value": "other.Houseboat", "label": "Houseboat", "group": "other", "count": 1}, options
         )
+
+    def test_the_quick_list_is_the_same_whatever_is_picked(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        for query in ("transaction_type=sale", "transaction_type=sale&home_type=land.Farm&lot_acres=0-1"):
+            types = property_type_facet(QueryDict(query), allow_delisted=False, can_view_sold=False)
+            self.assertEqual(types["property_types"], self.facets()["property_types"])
 
     def test_group_counts_match_the_plain_group_filter(self):
         for option in self.facets()["home_type"]:

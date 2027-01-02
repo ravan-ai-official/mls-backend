@@ -847,6 +847,36 @@ def listing_facets(params, *, allow_delisted: bool, can_view_sold: bool) -> dict
     )
 
 
+def _by_label(qs) -> list[dict]:
+    return list(
+        qs.annotate(property_label=label_expression())
+        .values("home_type", "property_label")
+        .annotate(n=Count("id"))
+        .order_by()
+    )
+
+
+def property_type_facet(params, *, allow_delisted: bool, can_view_sold: bool) -> dict:
+    """Only the property types of a search, for the Home type dropdown.
+
+    One count over the search instead of the dozens in ``listing_facets``, so
+    the dropdown fills at once. Picked types and the filters that belong to
+    some types only are left out: picking a type never changes the list.
+    """
+    from mls.services.swr_cache import swr_get
+
+    p = drop_groups(as_params(params), ("home_type", *SCOPED_GROUPS)).without(["v", "part"])
+    if (p.get("transaction_type") or "").strip().lower() == "sold" and not can_view_sold:
+        p = drop_groups(p, ["price"])
+
+    def build() -> dict:
+        qs, _ = search_queryset(p, allow_delisted=allow_delisted, skip=["home_type"])
+        return {"property_types": type_options(_by_label(qs))}
+
+    key = "swr:property-types:" + _cache_key(p, allow_delisted, can_view_sold)
+    return swr_get(key, build, fresh=FACETS_CACHE_TTL, keep=FACETS_KEEP_SECONDS)
+
+
 def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> dict:
     selected = selected_home_types(p)
     txn = (p.get("transaction_type") or "sale").strip().lower()
@@ -877,14 +907,6 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
     def grouped(qs, field):
         return list(qs.values(field).annotate(n=Count("id")).order_by())
 
-    def by_label(qs):
-        return list(
-            qs.annotate(property_label=label_expression())
-            .values("home_type", "property_label")
-            .annotate(n=Count("id"))
-            .order_by()
-        )
-
     visible = visible_groups(selected)
     conditional = {}
     if "unit_floor" in visible:
@@ -907,7 +929,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         "tab:sale": lambda: _count(tab_params(p, "sale"), allow_delisted),
         "tab:rent": lambda: _count(tab_params(p, "rent"), allow_delisted),
         "total": lambda: cached_count(p, allow_delisted=allow_delisted, qs=total_qs),
-        "by_type": lambda: by_label(base_qs),
+        "by_type": lambda: _by_label(base_qs),
         "beds": lambda: grouped(with_bed_split(facet_qs("beds")), "beds_main"),
         "beds_plus": lambda: grouped(with_bed_split(facet_qs("beds_plus")), "beds_extra"),
         "baths": lambda: grouped(facet_qs("baths"), "bathrooms_total_integer"),
@@ -944,7 +966,7 @@ def _build_listing_facets(p, *, allow_delisted: bool, can_view_sold: bool) -> di
         }
         narrowed = _run_jobs(
             {
-                t: (lambda values=values: by_label(
+                t: (lambda values=values: _by_label(
                     search_queryset(p.with_values(home_type=values), allow_delisted=allow_delisted)[0]
                 ))
                 for t, values in scoped_values.items()

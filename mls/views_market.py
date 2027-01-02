@@ -199,11 +199,12 @@ class PropertyFacetsAPIView(APIView):
         if str(request.GET.get("v") or "") == "2":
             # Listings page: tab counts, result total and per-option counts,
             # from the same filter as the results (listing_search).
-            from mls.services.listing_search import SearchParamError, listing_facets
+            from mls.services.listing_search import SearchParamError, listing_facets, property_type_facet
             from mls.services.sold_access import viewer_can_view_sold
 
+            only_types = request.GET.get("part") == "property_types"
             try:
-                payload = listing_facets(
+                payload = (property_type_facet if only_types else listing_facets)(
                     request.GET,
                     allow_delisted=allow_delisted,
                     can_view_sold=viewer_can_view_sold(request.user),
