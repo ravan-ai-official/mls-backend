@@ -18,6 +18,7 @@ from django.utils.dateparse import parse_date, parse_datetime
 
 from mls.models import Property
 from mls.services.ampre_client import AmpreClientError, fetch_property_page
+from mls.services.ddf.mapper import year_built
 
 logger = logging.getLogger(__name__)
 
@@ -289,13 +290,6 @@ def _str_or_join(value, limit=2000):
     return text[:limit] if text else None
 
 
-def _year_from_age(raw):
-    age = _int(raw)
-    if age is None or age < 0 or age >= 300:
-        return None
-    return timezone.now().year - age
-
-
 def _approximate_age(raw) -> str | None:
     """ApproximateAge as the board writes it ("6-15", "New", "100+"), trimmed."""
     if raw is None:
@@ -502,7 +496,7 @@ def map_ampre_row(row: dict) -> dict:
         "living_area_maximum": living_max,
         "above_grade_finished_area": _dec(row.get("AboveGradeFinishedArea")),
         "building_area_total": _dec(row.get("BuildingAreaTotal")),
-        "year_built": _int(row.get("YearBuilt")) or _year_from_age(row.get("ApproximateAge")),
+        "year_built": year_built(row.get("YearBuilt")),
         "approximate_age": _approximate_age(row.get("ApproximateAge")),
         "tax_annual_amount": _dec(row.get("TaxAnnualAmount")),
         "association_fee": _dec(row.get("AssociationFee")),

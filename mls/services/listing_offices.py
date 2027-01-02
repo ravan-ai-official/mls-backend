@@ -240,20 +240,21 @@ def fill_ddf_office_names(headers=None, progress_callback=None) -> int:
     if progress_callback:
         progress_callback(f"Rows given their office from DDF: {found:,}")
 
-    office_keys = sorted(
-        {
-            str(k).strip()
-            for k in Property.objects.filter(
-                Q(list_office_name__isnull=True) | Q(list_office_name=""),
-                listing_key__regex=r"^[0-9]+$",
-            )
-            .exclude(list_office_key__isnull=True)
-            .exclude(list_office_key="")
-            .values_list("list_office_key", flat=True)
-            .distinct()
-            if str(k).strip().isdigit()
-        }
-    )
+    # Row ids by office, read once: list_office_key has no index, so finding
+    # the rows again for every office scanned the whole table each time.
+    rows_by_office: dict[str, list[int]] = {}
+    for pk, key in (
+        Property.objects.filter(
+            Q(list_office_name__isnull=True) | Q(list_office_name=""),
+            listing_key__regex=r"^[0-9]+$",
+        )
+        .exclude(list_office_key__isnull=True)
+        .exclude(list_office_key="")
+        .values_list("pk", "list_office_key")
+    ):
+        if str(key).strip().isdigit():
+            rows_by_office.setdefault(str(key).strip(), []).append(pk)
+    office_keys = sorted(rows_by_office)
     if progress_callback:
         progress_callback(f"Office names to look up on DDF: {len(office_keys):,}")
 
@@ -268,8 +269,7 @@ def fill_ddf_office_names(headers=None, progress_callback=None) -> int:
         for key, name in names.items():
             updated += Property.objects.filter(
                 Q(list_office_name__isnull=True) | Q(list_office_name=""),
-                list_office_key=key,
-                listing_key__regex=r"^[0-9]+$",
+                pk__in=rows_by_office.get(key, []),
             ).update(list_office_name=name[:2000])
         done = i + len(batch)
         if progress_callback and (done % 500 < DDF_OFFICE_BATCH or done == len(office_keys)):

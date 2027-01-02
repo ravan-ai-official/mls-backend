@@ -88,31 +88,14 @@ def build_full_address(data) -> str:
     return ", ".join(p for p in (line, clean_city(data.get("City")), tail) if p)
 
 
-def _year_from_approximate_age(raw) -> int | None:
-    """RESO ApproximateAge is often age-in-years; convert to a calendar year."""
-    age = safe_int(raw)
-    if age is None or age < 0 or age >= 300:
-        return None
-    return date.today().year - age
+def year_built(raw) -> int | None:
+    """The year built the board publishes, or None.
 
-
-def _year_from_remarks(remarks) -> int | None:
-    """Parse '4-year-new' / 'built in 2022' from PublicRemarks when YearBuilt is blank."""
-    text = safe_str(remarks)
-    if not text:
-        return None
-    built_in = re.search(r"\bbuilt\s+in\s+(\d{4})\b", text, re.I)
-    if built_in:
-        year = int(built_in.group(1))
-        current = date.today().year
-        if 1800 <= year <= current + 1:
-            return year
-    age_new = re.search(r"(\d+)\s*[- ]?\s*year(?:s)?[ -]?new\b", text, re.I)
-    if age_new:
-        age = int(age_new.group(1))
-        if 0 <= age < 300:
-            return date.today().year - age
-    return None
+    Never worked out from an age or the description: that showed homes the
+    board calls 31-50 years old as built this year. No year beats a wrong one.
+    """
+    year = safe_int(raw)
+    return year if year is not None and 1800 <= year <= date.today().year + 2 else None
 
 
 def _living_area_fields(data) -> dict:
@@ -356,10 +339,7 @@ def map_property_defaults(data):
         or safe_list(data.get("Features")),
         "washrooms_json": _map_washrooms_json(data),
         "approximate_age": safe_str(data.get("ApproximateAge"))[:50] or None,
-        "year_built": safe_int(data.get("YearBuilt"))
-        or _year_from_approximate_age(data.get("ApproximateAge"))
-        or _year_from_approximate_age(data.get("PropertyAge"))
-        or _year_from_remarks(data.get("PublicRemarks")),
+        "year_built": year_built(data.get("YearBuilt")),
         "bathrooms_partial": safe_int(data.get("BathroomsPartial")),
         "bathrooms_total_integer": safe_int(
             data.get("BathroomsTotalInteger")

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from homepage.icons import is_library_icon
+from mls.services.property_types import parse_home_type
 from urllib.parse import urlparse
 
 SCHEMA_VERSION = 1
@@ -179,10 +180,6 @@ def _default_sections() -> list[dict]:
             "content": {
                 "title": "Explore by Property Type",
                 "items": [
-                    {"icon": "detached", "label": "Detached", "href": "/listings?type=Detached"},
-                    {"icon": "semiDetached", "label": "Semi-Detached", "href": "/listings?type=Semi-Detached"},
-                    {"icon": "condo", "label": "Condos", "href": "/listings?type=Condo"},
-                    {"icon": "townhome", "label": "Townhomes", "href": "/listings?type=Townhome"},
                     {"icon": "luxury", "label": "Luxury", "href": "/listings?sqftMin=3501"},
                     {"icon": "openHouse", "label": "Open Houses", "href": "/listings?openHouse=1"},
                 ],
@@ -659,7 +656,8 @@ def _section_content(section_id: str, content: dict, path: str, errors: dict) ->
         rail["useAutomaticDescription"] = bool(content.get("useAutomaticDescription", True))
         return rail
     if section_id == "propertyTypes":
-        items = _items(content.get("items"), f"{path}.items", errors, 2, 6)
+        # The tiles after the property types, which come from the database.
+        items = _items(content.get("items"), f"{path}.items", errors, 0, 6)
         return {
             "title": _text(content.get("title"), f"{path}.title", errors, 60),
             "items": [
@@ -1280,10 +1278,13 @@ def _curated_query(query: dict, path: str, errors: dict) -> dict:
     home_types: list[str] = []
     if isinstance(home_types_raw, list):
         for value in home_types_raw:
-            key = value.strip().lower() if isinstance(value, str) else ""
-            if not key:
+            text = value.strip() if isinstance(value, str) else ""
+            if not text:
                 continue
-            if key not in CURATED_HOME_TYPES:
+            # A group ("detached") or a property type from the database
+            # ("other.Modular Home"), whose name keeps its case.
+            key = text.lower() if text.lower() in CURATED_HOME_TYPES else parse_home_type(text)
+            if key is None:
                 _err(errors, f"{path}.homeTypes", "Pick one of the listed home types.")
                 continue
             if key not in home_types:

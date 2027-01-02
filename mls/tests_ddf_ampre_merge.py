@@ -15,6 +15,7 @@ from django.test import SimpleTestCase, TestCase
 from mls.management.commands.sync_ddf_properties import Command as DdfCommand
 from mls.models import Media, OpenHouse, Property, UserFavorite
 from mls.serializers import PropertySerializer, listing_today
+from mls.services.ddf.mapper import year_built as ddf_year_built
 from mls.services.ddf.mapper import build_full_address, format_postal_code
 from mls.services.listing_merge import apply_primary, apply_supplement, enrich_from_ampre
 from mls.services.listing_refresh import map_ampre_row, parse_living_area_range
@@ -139,6 +140,14 @@ class AmpreMappingTests(SimpleTestCase):
     def test_approximate_age_band_is_not_turned_into_a_year(self):
         mapped = map_ampre_row({**AMPRE_ROW, "ApproximateAge": "6-15"})
         self.assertIsNone(mapped["year_built"])
+
+    def test_only_a_published_year_is_kept(self):
+        for age in ("0", "5", "31-50"):
+            self.assertIsNone(map_ampre_row({**AMPRE_ROW, "ApproximateAge": age})["year_built"])
+        self.assertEqual(map_ampre_row({**AMPRE_ROW, "YearBuilt": 1987})["year_built"], 1987)
+        self.assertEqual(ddf_year_built("1987"), 1987)
+        for raw in (None, "", 0, 1, 2999):
+            self.assertIsNone(ddf_year_built(raw))
 
     def test_approximate_age_band_is_kept_as_the_board_writes_it(self):
         self.assertEqual(map_ampre_row({**AMPRE_ROW, "ApproximateAge": "6-15"})["approximate_age"], "6-15")

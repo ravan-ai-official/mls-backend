@@ -62,6 +62,10 @@ class CuratedFilterKeyTests(SimpleTestCase):
         with self.assertRaises(SiteValidationError):
             validate_document("curated", self.doc_with(homeTypes=["castle"]))
 
+    def test_property_types_from_the_database_are_kept(self):
+        picked = ["other.Modular Home", "townhouse.Att/Row/Townhouse", "detached"]
+        cleaned = validate_document("curated", self.doc_with(homeTypes=picked))
+        self.assertEqual(cleaned["pages"][0]["query"]["homeTypes"], picked)
 
     def test_region_and_several_cities_are_kept(self):
         cleaned = validate_document(
