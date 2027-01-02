@@ -95,17 +95,19 @@ class NotificationTests(SimpleTestCase):
         describe_ghl_lead("c1", title="Contact form enquiry", body="Hi")
         self.assertEqual([item.get("userId") for item in sent], [None, "user-1"])
 
-    def test_the_workflow_replaces_the_mention(self, post, put, _field):
+    def test_the_workflow_alerts_and_the_comment_is_silent(self, post, put, _field):
         order = mock.Mock()
         order.attach_mock(post, "post")
         order.attach_mock(put, "put")
         for saved in ("wf-1", "https://app.gohighlevel.com/location/loc/workflow/wf-1/advanced-canvas"):
             with self.subTest(saved=saved), override_settings(GHL_WORKFLOW_ID=saved):
                 order.reset_mock()
-                self.send(post, put)
+                sent = self.send(post, put)
                 urls = [call.args[0] for call in order.mock_calls if call.args]
-                self.assertTrue(urls[-1].endswith("/contacts/c1/workflow/wf-1"))
-                self.assertFalse([url for url in urls if "/conversations/" in url])
+                self.assertTrue(urls[-2].endswith("/contacts/c1/workflow/wf-1"))
+                self.assertTrue(urls[-1].endswith("/conversations/messages"))
+                self.assertEqual(sent["messages"]["mentions"], [])
+                self.assertEqual(sent["messages"]["message"], "New lead from HomeAtlas.ca: Contact form enquiry\n\nREQUEST\nHi")
 
     @override_settings(GHL_WORKFLOW_ID="wf-gone")
     def test_a_failing_workflow_falls_back_to_the_mention(self, post, put, _field):

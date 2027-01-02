@@ -205,18 +205,19 @@ def add_ghl_contact_note(contact_id, note_text, title=None):
     return False
 
 
-def add_ghl_internal_comment(contact_id, message):
+def add_ghl_internal_comment(contact_id, message, *, mention=True):
     """Puts the lead reason in the contact's conversation, where agents read messages.
 
     Everyone in GHL_USER_ID is mentioned: a mention is what makes GoHighLevel
     notify them (notes and unmentioned comments are silent). GoHighLevel words
     that notification itself ("<sender> mentioned you"), so no sender is given
-    unless it insists on one.
+    unless it insists on one. `mention=False` posts it silently.
     """
     text = (message or "").strip()
     if not contact_id or not text or not getattr(settings, "GHL_API_KEY", None):
         return False
-    user_ids = _notify_user_ids()
+    senders = _notify_user_ids()
+    user_ids = senders if mention else []
     # Each person needs a tag, and the key cannot read their names.
     labels = ["HomeAtlas", "Team", *(f"Team {n}" for n in range(2, len(user_ids)))]
     tags = " ".join(f"@{label}<userId>{user_id}</userId>" for label, user_id in zip(labels, user_ids))
@@ -228,8 +229,8 @@ def add_ghl_internal_comment(contact_id, message):
         "mentions": user_ids,
     }
     attempts = [payload]
-    if user_ids:
-        attempts.append({**payload, "userId": user_ids[0]})
+    if senders:
+        attempts.append({**payload, "userId": senders[0]})
     for attempt in attempts:
         try:
             response = requests.post(
@@ -305,14 +306,14 @@ def notify_ghl_team(contact_id, heading, text):
     The workflow reads the contact's source and Lead details, so those must be
     saved before this runs.
     """
+    message = f"New lead from HomeAtlas.ca: {heading}" + (f"\n\n{text}" if text != heading else "")
     if start_ghl_lead_workflow(contact_id):
+        # The alert opens the conversation, so the lead must be readable there too.
+        add_ghl_internal_comment(contact_id, message, mention=False)
         return True
     if not _notify_user_ids():
         logger.warning("GHL_USER_ID is not set: leads are saved in GoHighLevel but nobody is notified")
-    if add_ghl_internal_comment(
-        contact_id,
-        f"New lead from HomeAtlas.ca: {heading}" + (f"\n\n{text}" if text != heading else ""),
-    ):
+    if add_ghl_internal_comment(contact_id, message):
         return True
     return add_ghl_follow_up_task(contact_id, heading, text)
 
