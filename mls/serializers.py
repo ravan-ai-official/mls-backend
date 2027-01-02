@@ -197,6 +197,8 @@ class PropertySerializer(serializers.ModelSerializer):
             "living_area_minimum",
             "living_area_maximum",
             "above_grade_finished_area",
+            # Lot and garage, shown on the Comparables cards.
+            'lot_size_dimensions', 'lot_size_area', 'lot_size_units', 'garages', 'garage_yn',
             'latitude', 'longitude', 'photos_count', 'standard_status', 'mls_status',
             'media',
             'close_price', 'close_date',

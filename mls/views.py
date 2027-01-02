@@ -1703,7 +1703,7 @@ class PropertyComparablesAPIView(APIView):
 
         limit = max(2, min(int(request.query_params.get("limit", "4")), 8))
         can_view_sold = viewer_can_view_sold(request.user)
-        cache_key = f"comparables:v2:{listing_key}:l{limit}:sold{int(can_view_sold)}"
+        cache_key = f"comparables:v3:{listing_key}:l{limit}:sold{int(can_view_sold)}"
         cached_payload = cache.get(cache_key)
         if cached_payload is not None:
             return Response(cached_payload, status=status.HTTP_200_OK)
