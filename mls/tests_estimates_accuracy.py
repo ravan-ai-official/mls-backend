@@ -7,9 +7,9 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase
 
 from mls.services.valuation import rent as rent_module
-from mls.services.valuation.client_cma import listing_type_class, tax_value, value_home
+from mls.services.valuation.client_cma import clean_candidates, listing_type_class, tax_value, value_home
 from mls.services.valuation.momentum import annual_price_change
-from mls.services.valuation.rent import estimate_rent
+from mls.services.valuation.rent import estimate_rent, yearly_costs
 
 TODAY = date(2027, 1, 2)
 
@@ -72,6 +72,29 @@ class TaxTests(SimpleTestCase):
         self.assertTrue(result["conflicting"])
 
 
+class SameSaleTests(SimpleTestCase):
+    def test_one_sale_in_both_feeds_counts_once(self):
+        row = sale(1, 845_000)
+        twin = {**row, "listing_key": "30385862", "event_date": (TODAY - timedelta(days=15)).isoformat()}
+        self.assertEqual(len(clean_candidates([row, twin], TODAY)), 1)
+
+    def test_a_resale_is_another_sale(self):
+        row = sale(1, 845_000)
+        later = {**row, "listing_key": "W9", "event_date": (TODAY - timedelta(days=300)).isoformat()}
+        other_price = {**row, "listing_key": "W8", "close_price": 900_000}
+        self.assertEqual(len(clean_candidates([row, later, other_price], TODAY)), 3)
+
+
+class CostTests(SimpleTestCase):
+    def test_tax_and_fee_for_a_year(self):
+        self.assertEqual(yearly_costs("6535.89", None, None, "detached"), {"property_tax": 6535.89, "condo_fee": 0.0})
+        self.assertEqual(yearly_costs(3000, 500, "Monthly", "condo_apt"), {"property_tax": 3000.0, "condo_fee": 6000.0})
+
+    def test_an_unknown_cost_is_not_zero(self):
+        self.assertEqual(yearly_costs(None, None, None, "condo_apt"), {"property_tax": None, "condo_fee": None})
+        self.assertIsNone(yearly_costs(3000, 500, "Unknown", "condo_apt")["condo_fee"])
+
+
 class MarketMoveTests(SimpleTestCase):
     def test_sales_move_with_the_yearly_change_not_the_monthly_medians(self):
         noisy = [{"month": f"2026-{m:02d}", "median_sold_price": p, "units_sold": 9} for m, p in ((8, 500_000), (9, 900_000), (10, 400_000), (11, 950_000), (12, 990_000))]
@@ -129,6 +152,12 @@ class RentTests(TestCase):
         twos = [{**self.lease(10 + i, 3000, beds=2), "BedroomsAboveGrade": 2} for i in range(6)]
         self.assertEqual(self.run_rent(dens + twos, bedrooms_total=2, bedrooms_above=1)["monthly"], 2400)
         self.assertEqual(self.run_rent(dens + twos, bedrooms_total=2, bedrooms_above=2)["monthly"], 3000)
+
+    def test_says_how_long_similar_homes_took_to_lease(self):
+        rows = [{**self.lease(i, 3600), "DaysOnMarket": days} for i, days in enumerate([5, 20, 30, 40, 90])]
+        self.assertEqual(self.run_rent(rows)["days_to_lease"], 30)
+        cache.clear()
+        self.assertIsNone(self.run_rent([self.lease(i, 3600) for i in range(6)])["days_to_lease"])
 
     def test_says_nothing_without_enough_leases(self):
         self.assertIsNone(self.run_rent([self.lease(i, 3600) for i in range(4)]))

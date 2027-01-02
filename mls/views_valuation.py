@@ -28,7 +28,7 @@ from mls.services.valuation.client_cma import (
 )
 from mls.services.valuation.client_cma_data import gather_sold_candidates
 from mls.services.valuation.momentum import annual_price_change
-from mls.services.valuation.rent import estimate_rent
+from mls.services.valuation.rent import estimate_rent, yearly_costs
 from mls.services.valuation.avm_report import confidence_stars, property_details, subject_details
 from mls.services.valuation.lot_dims import infer_lot_depth
 
@@ -577,6 +577,12 @@ class ValuationEstimateAPIView(APIView):
                     "quick_sale_high": round(qsh, 2),
                 },
                 "rent": rent,
+                "yearly_costs": yearly_costs(
+                    subject.get("tax_annual_amount"),
+                    prop.association_fee if prop else None,
+                    prop.association_fee_frequency if prop else None,
+                    subject["type_class"],
+                ),
                 "breakdown": breakdown,
                 "trend": trend if can_view_sold else None,
                 # Sold comparison table — keep both keys; some FE builds read `comparables`.

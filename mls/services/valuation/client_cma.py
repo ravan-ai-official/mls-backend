@@ -96,6 +96,7 @@ CONFIDENCE_MARGIN = {"high": 0.12, "medium": 0.18, "low": 0.25}
 MAX_NET_ADJUSTMENT = 0.25  # of the market-adjusted price
 INDEX_FACTOR_BOUNDS = (0.85, 1.15)
 HISTORICAL_MAX_DEVIATION = 0.40  # vs the comparable value; beyond this it is unreliable
+SAME_SALE_DAYS = 120
 MIN_PRICE, MAX_PRICE = 50_000.0, 50_000_000.0
 REGRESSION_MIN_SALES = 12
 
@@ -409,7 +410,7 @@ def _count_within(subject_value: Optional[float], comp_value: Optional[float], t
 def clean_candidates(candidates: List[Dict[str, Any]], today: date) -> List[Dict[str, Any]]:
     """Completed sales only, deduplicated, without unusable records."""
     seen_keys: set = set()
-    seen_sales: set = set()
+    seen_sales: Dict[Tuple[str, int], List[date]] = {}
     out: List[Dict[str, Any]] = []
     for comp in candidates:
         if comp.get("source") != "sold":
@@ -420,13 +421,16 @@ def clean_candidates(candidates: List[Dict[str, Any]], today: date) -> List[Dict
             continue
         key = comp.get("listing_key")
         address = re.sub(r"[^a-z0-9]", "", str(comp.get("unparsed_address") or "").lower())
-        sale_id = (address, sold_on.isoformat(), round(price))
-        if (key and key in seen_keys) or (address and sale_id in seen_sales):
+        # Both feeds can carry one sale, dated by its offer in one and by its
+        # completion in the other: same home, same price, weeks apart.
+        sale_id = (address, round(price))
+        repeated = any(abs((sold_on - other).days) <= SAME_SALE_DAYS for other in seen_sales.get(sale_id, []))
+        if (key and key in seen_keys) or (address and repeated):
             continue
         if key:
             seen_keys.add(key)
         if address:
-            seen_sales.add(sale_id)
+            seen_sales.setdefault(sale_id, []).append(sold_on)
         row = dict(comp)
         sqft = _positive(row.get("living_area"))
         row["living_area"] = sqft if sqft and 250 <= sqft <= 20_000 else None

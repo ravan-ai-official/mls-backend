@@ -38,12 +38,12 @@ BASIS = "completed_leases"
 SELECT = [
     "ListingKey", "ClosePrice", "CloseDate", "BedroomsTotal", "BedroomsAboveGrade", "BathroomsTotalInteger", "LivingAreaRange",
     "PropertySubType", "PostalCode", "StreetNumber", "StreetName", "City", "PortionPropertyLease",
-    "InternetEntireListingDisplayYN",
+    "DaysOnMarket", "InternetEntireListingDisplayYN",
 ]
 
 
 def _leases(fsa: str) -> List[Dict[str, Any]]:
-    key = f"valuation-leases:v2:{fsa}"
+    key = f"valuation-leases:v3:{fsa}"
     cached = cache.get(key)
     if cached is not None:
         return cached
@@ -86,6 +86,7 @@ def _leases(fsa: str) -> List[Dict[str, Any]]:
             "bedrooms_above": _f(row.get("BedroomsAboveGrade")),
             "bathrooms": _positive(row.get("BathroomsTotalInteger")),
             "sqft": _parse_living_area(row),
+            "days_to_lease": _f(row.get("DaysOnMarket")),
             "latitude": None,
             "longitude": None,
             "_street_number": row.get("StreetNumber"),
@@ -138,8 +139,26 @@ def _quantile(pairs: List[tuple], share: float) -> float:
     return pairs[-1][0]
 
 
+FEE_PERIODS = {"monthly": 12, "quarterly": 4, "annually": 1, "yearly": 1}
+
+
+def yearly_costs(tax: Any, fee: Any, fee_frequency: Any, type_class: Optional[str]) -> Dict[str, Optional[float]]:
+    """What the owner pays whoever lives there: property tax and condo fee.
+
+    A cost that should exist but is not known is None, so nobody mistakes a
+    missing tax bill for none. Homes without a condo fee have a fee of 0.
+    """
+    tax, fee = _positive(tax), _positive(fee)
+    periods = FEE_PERIODS.get(str(fee_frequency or "monthly").strip().lower())
+    if fee is not None:
+        fee = round(fee * periods, 2) if periods else None
+    elif type_class not in ("condo_apt", "condo_town"):
+        fee = 0.0
+    return {"property_tax": tax, "condo_fee": fee}
+
+
 def estimate_rent(subject: Dict[str, Any], today: Optional[date] = None) -> Optional[Dict[str, Any]]:
-    """{"monthly", "low", "high", "count", "basis"}, or None when too few
+    """{"monthly", "low", "high", "count", "days_to_lease", "basis"}, or None when too few
     similar homes were leased nearby to say."""
     fsa = _postal(subject.get("postal_code"))[:3]
     if subject.get("type_class") in (None, "other") or not re.fullmatch(r"[A-Z][0-9][A-Z]", fsa):
@@ -152,17 +171,20 @@ def estimate_rent(subject: Dict[str, Any], today: Optional[date] = None) -> Opti
             continue
         weight = _weight(subject, lease, today)
         if weight:
-            weighted.append((weight, lease["rent"]))
-    weighted = sorted(weighted, reverse=True)[:MAX_LEASES]
+            weighted.append((weight, lease["rent"], lease.get("days_to_lease")))
+    weighted = sorted(weighted, key=lambda item: item[:2], reverse=True)[:MAX_LEASES]
     if len(weighted) < MIN_LEASES:
         return None
-    pairs = sorted((rent, weight) for weight, rent in weighted)
+    pairs = sorted((rent, weight) for weight, rent, _ in weighted)
     monthly = _quantile(pairs, 0.5)
+    waits = sorted((days, weight) for weight, _, days in weighted if days is not None and 0 <= days <= 365)
     return {
         "monthly": round(monthly),
         # Never narrower than the estimate's own typical error.
         "low": round(min(_quantile(pairs, 0.1), monthly * (1 - MIN_SPREAD))),
         "high": round(max(_quantile(pairs, 0.9), monthly * (1 + MIN_SPREAD))),
         "count": len(pairs),
+        # How long those homes were listed before they were leased.
+        "days_to_lease": round(_quantile(waits, 0.5)) if len(waits) >= MIN_LEASES else None,
         "basis": BASIS,
     }
