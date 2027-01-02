@@ -210,7 +210,8 @@ class ValuationEstimateAPIView(APIView):
         # form is a service its owner asks for.
         from mls.services.sold_access import viewer_can_view_sold
 
-        if str(body.get("source") or "").strip().lower() == "listing" and not viewer_can_view_sold(request.user):
+        from_listing_page = str(body.get("source") or "").strip().lower() == "listing"
+        if from_listing_page and not viewer_can_view_sold(request.user):
             return Response({
                 "detail": "Sign in to see the estimates for this home.",
                 "estimate": {"low": 0, "market": 0, "high": 0, "quick_sale_low": 0, "quick_sale_high": 0},
@@ -536,7 +537,9 @@ class ValuationEstimateAPIView(APIView):
         breakdown = breakdown_rows(model)
 
         user = request.user if getattr(request, "user", None) and request.user.is_authenticated else None
-        if user and getattr(user, "email", None):
+        # A property page works out its estimate by itself on every view; only
+        # the home-evaluation form is somebody asking for a valuation.
+        if user and getattr(user, "email", None) and not from_listing_page:
             import hashlib
 
             from django.core.cache import cache
@@ -545,8 +548,7 @@ class ValuationEstimateAPIView(APIView):
             from mls.services.lead_ghl import push_lead_to_ghl
 
             address = (prop.unparsed_address if prop else None) or body.get("address") or postal or city
-            # The property page asks for an estimate on every view, so record
-            # the lead once per user and home per day, and never make the
+            # Record the lead once per user and home per day, and never make the
             # visitor wait on the CRM (several GoHighLevel calls in a row).
             home_id = str((prop.listing_key if prop else address) or "")
             lead_key = f"valuation-lead:{user.pk}:{hashlib.md5(home_id.encode()).hexdigest()}"
