@@ -21,8 +21,7 @@ def _headers():
 
 
 # Cached after the first successful lookup so later leads don't repeat it.
-_lead_details_field_id = ""
-_lead_details_field_checked = False
+_lead_details_saved_id = ""
 
 
 def _ghl_ready():
@@ -190,6 +189,9 @@ def add_ghl_contact_note(contact_id, note_text, title=None):
     if user_ids:
         attempts.append({**rich, "userId": user_ids[0]})
     attempts.append(dict(rich))
+    if title:
+        # A contact takes two pinned notes at most.
+        attempts.append({"body": text, "title": rich["title"]})
     # No title field here, so the heading goes into the text.
     attempts.append({"body": f"{rich['title']}\n\n{text}" if title else text})
     sent = []
@@ -336,25 +338,25 @@ def add_ghl_tags(contact_id, tags):
 
 
 def _lead_details_field_id():
-    """Id of the contact field named 'Lead details', created once per process if missing."""
-    global _lead_details_field_id, _lead_details_field_checked
-    if _lead_details_field_checked:
-        return _lead_details_field_id
-    _lead_details_field_checked = True
+    """Id of the contact field named 'Lead details', created if missing. A failed lookup is tried again next time."""
+    global _lead_details_saved_id
+    if _lead_details_saved_id:
+        return _lead_details_saved_id
     if not _ghl_ready():
         return ""
     location = settings.GHL_LOCATION_ID
     url = f"{GHL_API_BASE}/locations/{location}/customFields"
     try:
         listed = requests.get(url, headers=_headers(), timeout=12)
-        fields = []
-        if listed.status_code == 200:
-            body = listed.json()
-            fields = body.get("customFields") or body.get("customField") or []
+        if listed.status_code != 200:
+            logger.error("GHL custom fields lookup failed: %s - %s", listed.status_code, listed.text)
+            return ""
+        body = listed.json()
+        fields = body.get("customFields") or body.get("customField") or []
         for field in fields:
             if isinstance(field, dict) and str(field.get("name") or "").strip().lower() == "lead details":
-                _lead_details_field_id = field.get("id") or ""
-                return _lead_details_field_id
+                _lead_details_saved_id = field.get("id") or ""
+                return _lead_details_saved_id
         created = requests.post(
             url,
             json={"name": "Lead details", "dataType": "LARGE_TEXT", "model": "contact"},
@@ -366,8 +368,8 @@ def _lead_details_field_id():
             return ""
         body = created.json()
         field = body.get("customField") if isinstance(body.get("customField"), dict) else body
-        _lead_details_field_id = (field or {}).get("id") or ""
-        return _lead_details_field_id
+        _lead_details_saved_id = (field or {}).get("id") or ""
+        return _lead_details_saved_id
     except (requests.exceptions.RequestException, ValueError) as exc:
         logger.error("GHL lead-details field lookup failed: %s", exc)
         return ""
@@ -388,22 +390,26 @@ def describe_ghl_lead(contact_id, *, title, body, source=None, tags=None):
     text = (body or "").strip() or heading
     visible = (source or heading).strip()[:180]
     ok = False
-    try:
-        if add_ghl_contact_note(contact_id, text, title=heading):
-            ok = True
-        if add_ghl_tags(contact_id, tags):
-            ok = True
+
+    def save_on_contact():
         extra = {"source": visible}
         field_id = _lead_details_field_id()
         if field_id:
             extra["customFields"] = [{"id": field_id, "fieldValue": f"{heading}\n\n{text}"[:5000]}]
-        if update_ghl_contact(contact_id, **extra):
-            ok = True
-        # Last: the alert shows what was just saved on the contact.
-        if notify_ghl_team(contact_id, heading, text):
-            ok = True
-    except Exception:
-        logger.exception("describe_ghl_lead failed for contact %s", contact_id)
+        return update_ghl_contact(contact_id, **extra)
+
+    # Each on its own, so one that breaks never stops the team's alert. The
+    # alert is last: it shows what was just saved on the contact.
+    for step in (
+        lambda: add_ghl_contact_note(contact_id, text, title=heading),
+        lambda: add_ghl_tags(contact_id, tags),
+        save_on_contact,
+        lambda: notify_ghl_team(contact_id, heading, text),
+    ):
+        try:
+            ok = bool(step()) or ok
+        except Exception:
+            logger.exception("describe_ghl_lead failed for contact %s", contact_id)
     return ok
 
 

@@ -125,3 +125,34 @@ class NotificationTests(SimpleTestCase):
         self.assertEqual(sent["tasks"]["title"], "Follow up: Contact form enquiry")
         self.assertEqual(sent["tasks"]["assignedTo"], "user-2")
         self.assertFalse(sent["tasks"]["completed"])
+
+
+@override_settings(GHL_API_KEY="test-key", GHL_LOCATION_ID="loc", GHL_USER_ID="user-1", GHL_WORKFLOW_ID="wf-1")
+@mock.patch("accounts.services._lead_details_saved_id", "")
+@mock.patch("accounts.services.requests.get")
+@mock.patch("accounts.services.requests.put")
+@mock.patch("accounts.services.requests.post")
+class EveryLeadAlertsTests(SimpleTestCase):
+    def alerts(self, post):
+        return [call for call in post.call_args_list if call.args[0].endswith("/workflow/wf-1")]
+
+    def test_every_lead_saves_its_details_and_alerts(self, post, put, get):
+        post.return_value = mock.Mock(status_code=201, text="")
+        put.return_value = mock.Mock(status_code=200, text="")
+        found = mock.Mock(status_code=200)
+        found.json.return_value = {"customFields": [{"id": "f1", "name": "Lead details"}]}
+        get.side_effect = [mock.Mock(status_code=500, text=""), found]
+        describe_ghl_lead("c1", title="Contact form enquiry", body="lookup down")
+        post.reset_mock()
+        put.reset_mock()
+        for name in ("first", "second", "third"):
+            describe_ghl_lead("c1", title="Contact form enquiry", body=name)
+        saved = [call.kwargs["json"]["customFields"][0]["fieldValue"] for call in put.call_args_list]
+        self.assertEqual([value.split()[-1] for value in saved], ["first", "second", "third"])
+        self.assertEqual(len(self.alerts(post)), 3)
+
+    def test_a_broken_step_never_stops_the_alert(self, post, put, get):
+        post.return_value = mock.Mock(status_code=201, text="")
+        with mock.patch("accounts.services._lead_details_field_id", side_effect=TypeError), self.assertLogs("accounts.services", "ERROR"):
+            self.assertTrue(describe_ghl_lead("c1", title="Contact form enquiry", body="Hi"))
+        self.assertEqual(len(self.alerts(post)), 1)
