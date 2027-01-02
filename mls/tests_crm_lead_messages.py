@@ -56,7 +56,7 @@ class ListingLabelTests(TestCase):
         self.assertIn("Listing: 30 Spinland Street (MLS® W14099282)", note)
 
 
-@override_settings(GHL_API_KEY="test-key", GHL_LOCATION_ID="loc", GHL_USER_ID="user-1, user-2")
+@override_settings(GHL_API_KEY="test-key", GHL_LOCATION_ID="loc", GHL_USER_ID="user-1, user-2", GHL_WORKFLOW_ID="")
 @mock.patch("accounts.services._lead_details_field_id", return_value="")
 @mock.patch("accounts.services.requests.put")
 @mock.patch("accounts.services.requests.post")
@@ -74,10 +74,51 @@ class NotificationTests(SimpleTestCase):
         sent = self.send(post, put)
         comment = sent["messages"]
         self.assertEqual(comment["mentions"], ["user-1", "user-2"])
-        self.assertEqual(comment["userId"], "user-1")
+        self.assertNotIn("userId", comment)
+        self.assertTrue(comment["message"].startswith("New lead from HomeAtlas.ca: Contact form enquiry"))
+        self.assertTrue(comment["message"].endswith("@HomeAtlas<userId>user-1</userId> @Team<userId>user-2</userId>"))
         self.assertNotIn("status", comment)
         self.assertEqual(comment["message"].count("Contact form enquiry"), 1)
         self.assertNotIn("tasks", sent)
+
+    def test_a_sender_is_named_only_when_required(self, post, put, _field):
+        sent = []
+
+        def side(url, **kwargs):
+            if "/conversations/" not in url:
+                return mock.Mock(status_code=201, text="")
+            sent.append(kwargs["json"])
+            return mock.Mock(status_code=201 if "userId" in kwargs["json"] else 422, text="")
+
+        post.side_effect = side
+        put.return_value = mock.Mock(status_code=200, text="")
+        describe_ghl_lead("c1", title="Contact form enquiry", body="Hi")
+        self.assertEqual([item.get("userId") for item in sent], [None, "user-1"])
+
+    def test_the_workflow_replaces_the_mention(self, post, put, _field):
+        order = mock.Mock()
+        order.attach_mock(post, "post")
+        order.attach_mock(put, "put")
+        for saved in ("wf-1", "https://app.gohighlevel.com/location/loc/workflow/wf-1/advanced-canvas"):
+            with self.subTest(saved=saved), override_settings(GHL_WORKFLOW_ID=saved):
+                order.reset_mock()
+                self.send(post, put)
+                urls = [call.args[0] for call in order.mock_calls if call.args]
+                self.assertTrue(urls[-1].endswith("/contacts/c1/workflow/wf-1"))
+                self.assertFalse([url for url in urls if "/conversations/" in url])
+
+    @override_settings(GHL_WORKFLOW_ID="wf-gone")
+    def test_a_failing_workflow_falls_back_to_the_mention(self, post, put, _field):
+        sent = []
+
+        def side(url, **kwargs):
+            sent.append(url)
+            return mock.Mock(status_code=404 if "/workflow/" in url else 201, text="")
+
+        post.side_effect = side
+        put.return_value = mock.Mock(status_code=200, text="")
+        describe_ghl_lead("c1", title="Contact form enquiry", body="Hi")
+        self.assertTrue(sent[-1].endswith("/conversations/messages"))
 
     def test_a_rejected_comment_becomes_an_assigned_task(self, post, put, _field):
         sent = self.send(post, put, comment_status=422)

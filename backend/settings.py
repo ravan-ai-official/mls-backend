@@ -555,6 +555,8 @@ FACEBOOK_ALLOWED_REDIRECT_URIS = os.environ.get('FACEBOOK_ALLOWED_REDIRECT_URIS'
 GHL_API_KEY = os.environ.get('GHL_API_KEY', '')
 GHL_LOCATION_ID = os.environ.get('GHL_LOCATION_ID', '')
 GHL_USER_ID = os.environ.get('GHL_USER_ID', '')
+# Workflow that sends the team's own-worded alert for each lead (id or its page address).
+GHL_WORKFLOW_ID = os.environ.get('GHL_WORKFLOW_ID', '')
 
 # Twilio Verify (phone OTP)
 TWILIO_ACCOUNT_SID = os.environ.get('TWILIO_ACCOUNT_SID', '')

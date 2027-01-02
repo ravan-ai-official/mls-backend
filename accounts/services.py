@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import timedelta, timezone as dt_timezone
 
 import requests
@@ -32,6 +33,13 @@ def _notify_user_ids():
     """GoHighLevel users alerted about each lead (GHL_USER_ID, comma-separated)."""
     raw = getattr(settings, "GHL_USER_ID", "") or ""
     return list(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
+
+
+def _workflow_id():
+    """The lead alert workflow's id; its whole page address may be saved too."""
+    raw = (getattr(settings, "GHL_WORKFLOW_ID", "") or "").strip()
+    in_address = re.search(r"/workflow/([A-Za-z0-9-]+)", raw)
+    return in_address.group(1) if in_address else raw
 
 
 def _contact_id_from_payload(data):
@@ -199,36 +207,64 @@ def add_ghl_internal_comment(contact_id, message):
     """Puts the lead reason in the contact's conversation, where agents read messages.
 
     Everyone in GHL_USER_ID is mentioned: a mention is what makes GoHighLevel
-    notify them (notes and unmentioned comments are silent).
+    notify them (notes and unmentioned comments are silent). GoHighLevel words
+    that notification itself ("<sender> mentioned you"), so no sender is given
+    unless it insists on one.
     """
     text = (message or "").strip()
     if not contact_id or not text or not getattr(settings, "GHL_API_KEY", None):
         return False
     user_ids = _notify_user_ids()
-    tags = " ".join(f"@Team<userId>{user_id}</userId>" for user_id in user_ids)
+    # Each person needs a tag, and the key cannot read their names.
+    labels = ["HomeAtlas", "Team", *(f"Team {n}" for n in range(2, len(user_ids)))]
+    tags = " ".join(f"@{label}<userId>{user_id}</userId>" for label, user_id in zip(labels, user_ids))
     # No "status": the API accepts it from OAuth apps only, not private tokens.
     payload = {
         "type": "InternalComment",
         "contactId": contact_id,
-        "message": f"{tags}\n{text[:4000]}" if tags else text[:4000],
+        "message": f"{text[:4000]}\n\n{tags}" if tags else text[:4000],
         "mentions": user_ids,
     }
+    attempts = [payload]
     if user_ids:
-        payload["userId"] = user_ids[0]
+        attempts.append({**payload, "userId": user_ids[0]})
+    for attempt in attempts:
+        try:
+            response = requests.post(
+                f"{GHL_API_BASE}/conversations/messages",
+                json=attempt,
+                headers=_headers(),
+                timeout=12,
+            )
+        except requests.exceptions.RequestException as exc:
+            # It may have arrived: a second try could post it twice.
+            logger.error("GHL internal comment request error: %s", exc)
+            return False
+        if response.status_code in (200, 201):
+            logger.info("GHL internal comment added for contact: %s", contact_id)
+            return True
+        logger.error("GHL internal comment failed: %s - %s", response.status_code, response.text)
+    return False
+
+
+def start_ghl_lead_workflow(contact_id):
+    """Run the lead alert workflow for this contact. True when GoHighLevel accepted it."""
+    workflow_id = _workflow_id()
+    if not contact_id or not workflow_id:
+        return False
     try:
         response = requests.post(
-            f"{GHL_API_BASE}/conversations/messages",
-            json=payload,
+            f"{GHL_API_BASE}/contacts/{contact_id}/workflow/{workflow_id}",
+            json={},
             headers=_headers(),
             timeout=12,
         )
     except requests.exceptions.RequestException as exc:
-        logger.error("GHL internal comment request error: %s", exc)
+        logger.error("GHL lead workflow request error: %s", exc)
         return False
     if response.status_code in (200, 201):
-        logger.info("GHL internal comment added for contact: %s", contact_id)
         return True
-    logger.error("GHL internal comment failed: %s - %s", response.status_code, response.text)
+    logger.error("GHL lead workflow failed: %s - %s", response.status_code, response.text)
     return False
 
 
@@ -261,10 +297,20 @@ def add_ghl_follow_up_task(contact_id, title, body):
 
 
 def notify_ghl_team(contact_id, heading, text):
-    """Alert the team in GoHighLevel: a mention, or an assigned task if that fails."""
+    """Alert the team in GoHighLevel: the lead workflow (its alert has our own
+    title and words), else a mention, else an assigned task.
+
+    The workflow reads the contact's source and Lead details, so those must be
+    saved before this runs.
+    """
+    if start_ghl_lead_workflow(contact_id):
+        return True
     if not _notify_user_ids():
         logger.warning("GHL_USER_ID is not set: leads are saved in GoHighLevel but nobody is notified")
-    if add_ghl_internal_comment(contact_id, f"{heading}\n\n{text}" if text != heading else heading):
+    if add_ghl_internal_comment(
+        contact_id,
+        f"New lead from HomeAtlas.ca: {heading}" + (f"\n\n{text}" if text != heading else ""),
+    ):
         return True
     return add_ghl_follow_up_task(contact_id, heading, text)
 
@@ -332,8 +378,8 @@ def describe_ghl_lead(contact_id, *, title, body, source=None, tags=None):
     Make a lead's purpose visible on the contact, not only inside a note.
 
     Writes the reason into the contact source (the column on the contacts
-    list), a pinned note, a conversation comment that notifies the team, and a
-    Lead details field on the contact card. Returns True when at least one of those landed.
+    list), a pinned note and a Lead details field on the contact card, then alerts
+    the team (notify_ghl_team). Returns True when at least one of those landed.
     Never raises.
     """
     if not contact_id or not getattr(settings, "GHL_API_KEY", None):
@@ -345,8 +391,6 @@ def describe_ghl_lead(contact_id, *, title, body, source=None, tags=None):
     try:
         if add_ghl_contact_note(contact_id, text, title=heading):
             ok = True
-        if notify_ghl_team(contact_id, heading, text):
-            ok = True
         if add_ghl_tags(contact_id, tags):
             ok = True
         extra = {"source": visible}
@@ -354,6 +398,9 @@ def describe_ghl_lead(contact_id, *, title, body, source=None, tags=None):
         if field_id:
             extra["customFields"] = [{"id": field_id, "fieldValue": f"{heading}\n\n{text}"[:5000]}]
         if update_ghl_contact(contact_id, **extra):
+            ok = True
+        # Last: the alert shows what was just saved on the contact.
+        if notify_ghl_team(contact_id, heading, text):
             ok = True
     except Exception:
         logger.exception("describe_ghl_lead failed for contact %s", contact_id)
