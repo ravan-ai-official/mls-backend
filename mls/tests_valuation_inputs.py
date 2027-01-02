@@ -124,7 +124,9 @@ class EstimateInputTests(TestCase):
             ):
                 self.place(key, postal, street, lat, -79.36)
                 geocode.reset_mock()
-                self.assertEqual(self.post({"listing_key": "C1"}).json()["location"], how)
+                data = self.post({"listing_key": "C1"}).json()
+                self.assertEqual(data["location"], how)
+                self.assertEqual(data["search_point"], None if how == "area" else {"latitude": lat, "longitude": -79.36})
                 self.assertEqual(self.gather.call_args[0][0]["latitude"], lat)
                 self.assertEqual(geocode.called, how == "area")
         # A guess is for finding sales; it never becomes the home's own place.

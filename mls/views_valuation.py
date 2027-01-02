@@ -614,6 +614,12 @@ class ValuationEstimateAPIView(APIView):
                 "sparse": sparse,
                 "confidence": model["confidence"],
                 "location": located,
+                # Good to a block or a street: enough to look up schools.
+                "search_point": (
+                    {"latitude": lat, "longitude": lng}
+                    if located in ("postal_code", "street") and not hidden
+                    else None
+                ),
                 "confidence_stars": confidence_stars(model["confidence"], sold_count),
                 "valuation_date": timezone.localdate().isoformat(),
                 "subject_details": subject_details(prop, {**subject, "postal_code": None} if hidden else subject),
