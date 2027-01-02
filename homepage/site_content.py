@@ -180,8 +180,12 @@ def _default_sections() -> list[dict]:
             "content": {
                 "title": "Explore by Property Type",
                 "items": [
-                    {"icon": "luxury", "label": "Luxury", "href": "/listings?sqftMin=3501"},
-                    {"icon": "openHouse", "label": "Open Houses", "href": "/listings?openHouse=1"},
+                    {"icon": "detached", "label": "Detached", "href": "/listings?transaction_type=sale&home_type=detached"},
+                    {"icon": "semiDetached", "label": "Semi-Detached", "href": "/listings?transaction_type=sale&home_type=semi"},
+                    {"icon": "townhome", "label": "Townhouse", "href": "/listings?transaction_type=sale&home_type=townhouse"},
+                    {"icon": "condo", "label": "Condo", "href": "/listings?transaction_type=sale&home_type=condo"},
+                    {"icon": "luxury", "label": "Luxury", "href": "/listings?transaction_type=sale&home_type=detached&sqft_min=3500&garages_min=2"},
+                    {"icon": "openHouse", "label": "Open House", "href": "/listings?transaction_type=sale&has_open_house=1"},
                 ],
             },
         },
@@ -656,7 +660,7 @@ def _section_content(section_id: str, content: dict, path: str, errors: dict) ->
         rail["useAutomaticDescription"] = bool(content.get("useAutomaticDescription", True))
         return rail
     if section_id == "propertyTypes":
-        # The tiles after the property types, which come from the database.
+        # The homepage's property type cards: each link is the search it shows.
         items = _items(content.get("items"), f"{path}.items", errors, 0, 6)
         return {
             "title": _text(content.get("title"), f"{path}.title", errors, 60),
