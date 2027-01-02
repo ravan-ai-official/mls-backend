@@ -71,7 +71,9 @@ class HomeTypeAndSizeTests(SimpleTestCase):
 class EstimateInputTests(TestCase):
     def setUp(self):
         cache.clear()
-        for target, value in (("compute_trend", {"series": []}), ("select_active_comps", [])):
+        for target, value in (
+            ("compute_trend", {"series": []}), ("select_active_comps", []), ("annual_price_change", None), ("estimate_rent", None),
+        ):
             patcher = patch(f"mls.views_valuation.{target}", return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)

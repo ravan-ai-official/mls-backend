@@ -41,6 +41,7 @@ WINDOW_DAYS = 366
 AMPRE_ROWS = 300
 AMPRE_TIMEOUT_SECONDS = 20
 CACHE_SECONDS = 60 * 60
+ENOUGH_LOCAL_SALES = 60
 # Verified against AMPRE 2026-12-16. AMPRE does not return Latitude/Longitude
 # for sold rows, so street and postal code are fetched to place each sale.
 SELECT = AMPRE_SOLD_SELECT + ["LotWidth", "LotDepth", "LotSizeUnits", "PostalCode", "StreetNumber", "StreetName"]
@@ -58,11 +59,14 @@ def _quote(text: str) -> str:
     return text.replace("'", "''")
 
 
-def _fetch_ampre(city: str, subtypes: Optional[List[str]], community: Optional[str]) -> List[Dict[str, Any]]:
-    if not city:
+def _fetch_ampre(
+    city: str, subtypes: Optional[List[str]], community: Optional[str], fsa: str = ""
+) -> List[Dict[str, Any]]:
+    """Closed sales of a community, of a postal area (``fsa``), or of a city."""
+    if not city and not fsa:
         return []
     digest = hashlib.md5(
-        f"{city.lower()}|{','.join(subtypes or [])}|{(community or '').lower()}".encode()
+        f"{city.lower()}|{','.join(subtypes or [])}|{(community or '').lower()}{f'|{fsa}' if fsa else ''}".encode()
     ).hexdigest()
     key = f"valuation-v3-sold:v2:{digest}"
     cached = cache.get(key)
@@ -72,8 +76,8 @@ def _fetch_ampre(city: str, subtypes: Optional[List[str]], community: Optional[s
     start = (now - timedelta(days=WINDOW_DAYS)).date().isoformat()
     end = (now + timedelta(days=1)).date().isoformat()
     expression = (
-        f"startswith(City,'{_quote(city)}') "
-        "and StandardStatus eq 'Closed' "
+        (f"startswith(PostalCode,'{fsa}') " if fsa else f"startswith(City,'{_quote(city)}') ")
+        + "and StandardStatus eq 'Closed' "
         "and TransactionType eq 'For Sale' "
         f"and {RESIDENTIAL_SOLD_CLAUSE} "
         f"and CloseDate ge {start} and CloseDate lt {end}"
@@ -131,7 +135,7 @@ def _postal(value: Any) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
 
 
-def _locate(comps: List[Dict[str, Any]], slat: float, slng: float, city: str) -> None:
+def _locate(comps: List[Dict[str, Any]], slat: float, slng: float, city: str, fsa: str = "") -> None:
     """Place AMPRE sales on the map from our own records: same street address,
     else same full postal code (one block face). Unplaced sales keep an
     unmeasured distance and only enter the widest searches."""
@@ -140,12 +144,18 @@ def _locate(comps: List[Dict[str, Any]], slat: float, slng: float, city: str) ->
         return
     by_street: Dict[str, tuple] = {}
     by_postal: Dict[str, List[tuple]] = {}
-    rows = Property.objects.filter(
-        latitude__gte=slat - 0.1,
-        latitude__lte=slat + 0.1,
-        longitude__gte=slng - 0.14,
-        longitude__lte=slng + 0.14,
-    ).values_list("street_number", "street_name", "postal_code", "latitude", "longitude")
+    near = (
+        # Indexed, and far fewer rows, when every row shares the postal area.
+        Property.objects.filter(postal_code__startswith=fsa, latitude__isnull=False)
+        if fsa
+        else Property.objects.filter(
+            latitude__gte=slat - 0.1,
+            latitude__lte=slat + 0.1,
+            longitude__gte=slng - 0.14,
+            longitude__lte=slng + 0.14,
+        )
+    )
+    rows = near.values_list("street_number", "street_name", "postal_code", "latitude", "longitude")
     for number, name, postal, lat, lng in rows.iterator(chunk_size=2000):
         if lat is None or lng is None:
             continue
@@ -264,10 +274,17 @@ def gather_sold_candidates(subject: Dict[str, Any]) -> List[Dict[str, Any]]:
     subtypes = AMPRE_SUBTYPES.get(subject.get("type_class") or "")
     community = (subject.get("city_region") or "").strip() or None
 
-    raw: List[Dict[str, Any]] = []
+    fsa = _postal(subject.get("postal_code"))[:3]
+    if not re.fullmatch(r"[A-Z][0-9][A-Z]", fsa):
+        fsa = ""
+
+    # The postal area first: a city's newest 300 sales can all be far away,
+    # and CREA's community names often differ from TRREB's.
+    raw: List[Dict[str, Any]] = _fetch_ampre("", subtypes, None, fsa) if fsa else []
     if community:
         raw += _fetch_ampre(city, subtypes, community)
-    raw += _fetch_ampre(city, subtypes, None)
+    if len(raw) < ENOUGH_LOCAL_SALES:
+        raw += _fetch_ampre(city, subtypes, None)
     if not raw and subtypes:
         raw = _fetch_ampre(city, None, None)
 

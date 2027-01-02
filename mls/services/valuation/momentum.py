@@ -68,6 +68,9 @@ def _sold_trend_from_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         if m.get("month")
     ]
 
+    # The running month holds only its first few sales: charted, not compared.
+    this_month = timezone.localdate().strftime("%Y-%m")
+    months = [m for m in months if str(m.get("month") or "")[:7] < this_month]
     n = len(months)
     pct_30d = 0.0
     pct_90d = 0.0
@@ -157,6 +160,65 @@ def _proxy_trend(fsa: Optional[str], days: int = 30) -> Dict[str, Any]:
 
 MIN_TREND_MONTHS = 6
 MIN_MONTHLY_SALES = 8
+
+ANNUAL_MONTHS = 3
+ANNUAL_MIN_SALES = 100  # the median of fewer swings by several percent on its own
+ANNUAL_MAX_ROWS = 3000
+ANNUAL_CACHE_SECONDS = 24 * 60 * 60
+# Beyond this the two periods sold different kinds of homes, not a market move.
+ANNUAL_LIMIT = 0.20
+
+
+def annual_price_change(city: Optional[str], type_class: Optional[str]) -> Optional[float]:
+    """How much sold prices of one kind of home moved in a year, as a fraction.
+
+    Median sold price of the last three complete months against the same three
+    months a year earlier, so the season cancels out. None when either period
+    has too few sales for its median to mean anything.
+    """
+    from django.core.cache import cache
+
+    from mls.services.ampre_client import AmpreClientError, fetch_property_page
+    from mls.services.valuation.client_cma import AMPRE_SUBTYPES
+    from mls.views_market import ampre_city_filter
+
+    name, subtypes = city_base_name(city), AMPRE_SUBTYPES.get(type_class or "")
+    if not name or not subtypes:
+        return None
+    end = timezone.localdate().replace(day=1)
+    month = end.year * 12 + end.month - 1 - ANNUAL_MONTHS
+    start = end.replace(year=month // 12, month=month % 12 + 1)
+    key = f"valuation-annual:v1:{name.lower().replace(' ', '_')}:{type_class}:{end.isoformat()}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached["change"]
+
+    def median_price(first, last) -> Optional[float]:
+        rows = fetch_property_page(
+            f"{ampre_city_filter(name)} and StandardStatus eq 'Closed' and TransactionType eq 'For Sale' "
+            f"and CloseDate ge {first.isoformat()} and CloseDate lt {last.isoformat()} and ClosePrice gt 50000 and ("
+            + " or ".join(f"startswith(PropertySubType,'{s}')" for s in subtypes)
+            + ")",
+            ["ListingKey", "ClosePrice"],
+            orderby="ListingKey",
+            top=1000,
+            max_rows=ANNUAL_MAX_ROWS,
+            timeout=20,
+        )
+        prices = [float(row["ClosePrice"]) for row in rows if row.get("ClosePrice")]
+        return median(prices) if len(prices) >= ANNUAL_MIN_SALES else None
+
+    try:
+        now = median_price(start, end)
+        before = median_price(start.replace(year=start.year - 1), end.replace(year=end.year - 1)) if now else None
+    except AmpreClientError as exc:
+        logger.warning("annual price change unavailable for %s: %s", name, exc)
+        return None
+    change = round(now / before - 1, 4) if now and before else None
+    if change is not None and abs(change) > ANNUAL_LIMIT:
+        change = None
+    cache.set(key, {"change": change}, ANNUAL_CACHE_SECONDS)
+    return change
 
 
 def _enough_sales(series: List[Dict[str, Any]]) -> bool:

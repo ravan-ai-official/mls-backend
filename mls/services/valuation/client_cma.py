@@ -19,7 +19,11 @@ The pipeline, step by step as the client wrote it:
 5. Similarity: 25% distance, 20% type, 20% sqft, 10% beds, 10% baths,
    10% lot, 5% recency. Distance and recency decay exponentially.
 6. Comparable value: similarity-weighted average of adjusted prices, blended
-   70:30 with the weighted adjusted $/sqft × subject sqft.
+   70:30 with the weighted adjusted $/sqft × subject sqft. When the property
+   tax is known, 40% of it comes from nearby same-type sales' price-to-tax
+   ratio × the subject's tax: within one municipality tax follows assessed
+   value, so it sees what size and room counts cannot. Calibrated 2027-01 on
+   homes that had just sold.
 7. Historical value: previous purchase × index growth (or compounded annual
    growth when the purchase predates the index).
 8. Final: 80% comparable value + 20% historical value (comparables alone
@@ -43,6 +47,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from django.conf import settings
 from django.utils import timezone
+
+from mls.services.query_helpers import city_base_name
 
 # --------------------------------------------------------------------------
 # Parameters (initial values; calibrate with valuation_backtest)
@@ -78,6 +84,15 @@ COMPS_WEIGHT = 0.80
 HISTORICAL_WEIGHT = 0.20
 ADJUSTED_WEIGHT = 0.70
 PPSF_WEIGHT = 0.30
+TAX_WEIGHT = 0.40
+TAX_MAX_SALES = 15
+TAX_RATIO_BOUNDS = (0.4, 2.5)  # subject tax / comparable tax; beyond this it is another kind of home
+MIN_TAX = 300.0
+# The two methods this far apart: on 9 such sales the median error was 28%.
+TAX_DISAGREEMENT = 0.35
+# A range narrower than the model's real error misleads. Floors per confidence
+# band, from the same check against completed sales.
+CONFIDENCE_MARGIN = {"high": 0.12, "medium": 0.18, "low": 0.25}
 MAX_NET_ADJUSTMENT = 0.25  # of the market-adjusted price
 INDEX_FACTOR_BOUNDS = (0.85, 1.15)
 HISTORICAL_MAX_DEVIATION = 0.40  # vs the comparable value; beyond this it is unreliable
@@ -223,6 +238,38 @@ def home_type_class(
     return None
 
 
+def listing_type_class(prop: Any) -> Optional[str]:
+    """The comparable class of one of our listings.
+
+    TRREB's own type decides when it names a kind of home. CREA calls nearly
+    everything "Single Family", and its StructureType misses condo townhouses:
+    they were valued against freehold or even detached homes.
+    """
+    board = home_type_class(getattr(prop, "board_property_type", None))
+    if board not in (None, "other", "rural"):
+        return board
+    own = home_type_class(
+        prop.property_sub_type,
+        prop.structure_type,
+        prop.property_attached_yn,
+        prop.architectural_style,
+    )
+    return own or board or HOME_TYPE_CLASSES.get(getattr(prop, "home_type", None) or "")
+
+
+# The site's own home type (listing_classify), when neither feed names one.
+HOME_TYPE_CLASSES = {
+    "detached": "detached",
+    "semi": "semi",
+    "townhouse": "townhouse",
+    "condo": "condo_apt",
+    "multiplex": "multiplex",
+    "commercial": "other",
+    "land": "other",
+    "other": "other",
+}
+
+
 def has_land(type_class: Optional[str]) -> bool:
     """Condos own no lot of their own; a lot adjustment means nothing for them."""
     return type_class not in ("condo_apt", "condo_town")
@@ -279,13 +326,20 @@ class PriceIndex:
     current_month: Optional[str]
     source: Optional[str]
     movement_12m: Optional[float]  # fraction
+    annual_rate: Optional[float] = None  # measured year-over-year change, fraction
 
     @property
     def available(self) -> bool:
+        if self.annual_rate is not None:
+            return True
         return self.current is not None and len(self.by_month) >= 4
 
-    def factor(self, sold_on: Optional[date]) -> Tuple[float, Optional[float]]:
+    def factor(self, sold_on: Optional[date], today: Optional[date] = None) -> Tuple[float, Optional[float]]:
         """(I_current / I_sale clamped, I_sale). 1.0 when the index cannot say."""
+        if self.annual_rate is not None and sold_on is not None:
+            years = max(0.0, ((today or timezone.localdate()) - sold_on).days / 365.25)
+            low, high = INDEX_FACTOR_BOUNDS
+            return max(low, min(high, (1.0 + self.annual_rate) ** years)), None
         if not self.available or sold_on is None:
             return 1.0, None
         key = f"{sold_on.year:04d}-{sold_on.month:02d}"
@@ -301,7 +355,14 @@ class PriceIndex:
 
 
 def build_price_index(trend: Optional[Dict[str, Any]]) -> PriceIndex:
-    """Monthly median sold price, smoothed over three months, as the local index."""
+    """The local index: the measured year-over-year change when the trend has
+    one (``annual_change``; None means it could not be measured, so sales are
+    not adjusted), else the monthly median sold price smoothed over three
+    months. Monthly medians of a small area jump by tens of percent with the
+    mix of homes sold, which moved estimates at random."""
+    if trend and "annual_change" in trend:
+        rate = _f(trend.get("annual_change"))
+        return PriceIndex({}, None, None, trend.get("annual_source"), rate, rate)
     series = [
         (str(point.get("month"))[:7], _positive(point.get("median_sold_price")))
         for point in (trend or {}).get("series") or []
@@ -641,8 +702,11 @@ def historical_value(subject: Dict[str, Any], index: PriceIndex, today: date) ->
     method = None
     value = None
     month_key = f"{bought.year:04d}-{bought.month:02d}"
-    if index.available and month_key >= min(index.by_month):
-        factor, _ = index.factor(bought)
+    recent = years <= 1.0 if index.annual_rate is not None else (
+        index.available and month_key >= min(index.by_month)
+    )
+    if recent:
+        factor, _ = index.factor(bought, today)
         value, method = price * factor, "price_index"
     else:
         rate = long_run_rate(index)
@@ -674,6 +738,38 @@ def _confidence(count: int, margin: float, mean_similarity: float, mixed: bool) 
     return "low"
 
 
+def tax_value(subject: Dict[str, Any], pool: List[Dict[str, Any]], today: date) -> Dict[str, Any]:
+    """Subject tax × the price-to-tax ratio of the most similar local sales."""
+    none = {"value": None, "count": 0, "price_to_tax": None}
+    tax = _positive(subject.get("tax_annual_amount"))
+    city = city_base_name(subject.get("city") or "").lower()
+    if tax is None or tax < MIN_TAX or not city:
+        return none
+    ratios = []
+    for comp in pool:
+        comp_tax = _positive(comp.get("tax_annual_amount"))
+        if (
+            comp_tax is None
+            or comp_tax < MIN_TAX
+            or comp.get("type_class") != subject.get("type_class")
+            # Tax rates differ between municipalities.
+            or city_base_name(comp.get("city") or "").lower() != city
+            or not TAX_RATIO_BOUNDS[0] <= tax / comp_tax <= TAX_RATIO_BOUNDS[1]
+        ):
+            continue
+        ratios.append((similarity(subject, comp, today)[0], comp["_current"] / comp_tax))
+    ratios = sorted(ratios, reverse=True)[:TAX_MAX_SALES]
+    if len(ratios) < TARGET_MIN:
+        return none
+    # Weighted median: one mistyped tax bill cannot move it.
+    half, seen = sum(score**2 for score, _ in ratios) / 2, 0.0
+    for score, ratio in sorted(ratios, key=lambda item: item[1]):
+        seen += score**2
+        if seen >= half:
+            return {"value": round(tax * ratio, 2), "count": len(ratios), "price_to_tax": round(ratio, 2)}
+    return none
+
+
 def value_home(
     subject: Dict[str, Any],
     candidates: List[Dict[str, Any]],
@@ -686,7 +782,7 @@ def value_home(
     pool = clean_candidates(candidates, today)
 
     for row in pool:
-        factor, index_at_sale = index.factor(row["_sold_on"])
+        factor, index_at_sale = index.factor(row["_sold_on"], today)
         row["_index_factor"] = factor
         row["_index_at_sale"] = index_at_sale
         row["_current"] = row["_price"] * factor
@@ -763,6 +859,13 @@ def value_home(
     else:
         v_comparable = v_adjusted
         comparable_weights = {"adjusted": 1.0, "ppsf": 0.0}
+    by_tax = tax_value(subject, pool, today) if v_comparable else {"value": None, "count": 0, "price_to_tax": None}
+    disagreement = None
+    if by_tax["value"]:
+        disagreement = abs(by_tax["value"] - v_comparable) / v_comparable
+        v_comparable = (1 - TAX_WEIGHT) * v_comparable + TAX_WEIGHT * by_tax["value"]
+        comparable_weights = {name: round(w * (1 - TAX_WEIGHT), 4) for name, w in comparable_weights.items()}
+    comparable_weights["tax"] = TAX_WEIGHT if by_tax["value"] else 0.0
 
     history = historical_value(subject, index, today)
     history["used"] = False
@@ -804,6 +907,9 @@ def value_home(
         margin = max(margin, 0.15)
     margin = round(min(0.20, margin), 4)
     confidence = _confidence(count, margin, mean_similarity, bool(search.get("mixed_types")))
+    if disagreement is not None and disagreement > TAX_DISAGREEMENT and confidence in ("high", "medium"):
+        confidence = "low"
+    margin = max(margin, CONFIDENCE_MARGIN.get(confidence, margin))
 
     sold_prices = [row["sold_price"] for row in rows_out]
     ppsf_values = [row["price_per_sqft"] for row in rows_out if row["price_per_sqft"]]
@@ -834,6 +940,9 @@ def value_home(
         "comparable_value": _round(v_comparable),
         "adjusted_value": _round(v_adjusted),
         "ppsf_value": _round(v_ppsf),
+        "tax_value": by_tax["value"],
+        "tax_sales": by_tax["count"],
+        "conflicting": disagreement is not None and disagreement > TAX_DISAGREEMENT,
         "comparable_weights": comparable_weights,
         "final_weights": final_weights,
         "historical": history,

@@ -22,10 +22,13 @@ from mls.services.valuation.client_cma import (
     TARGET_MIN as CLIENT_TARGET_MIN,
     breakdown_rows,
     home_type_class,
+    listing_type_class,
     lot_sqft,
     value_home,
 )
 from mls.services.valuation.client_cma_data import gather_sold_candidates
+from mls.services.valuation.momentum import annual_price_change
+from mls.services.valuation.rent import estimate_rent
 from mls.services.valuation.avm_report import confidence_stars, property_details, subject_details
 from mls.services.valuation.lot_dims import infer_lot_depth
 
@@ -324,21 +327,20 @@ class ValuationEstimateAPIView(APIView):
                 )
                 if d is not None:
                     subject["lot_depth"] = float(d)
-            if subject["last_sold_price"] is None and prop.close_price:
+            # A rental's close price is a month's rent, not what the home sold for.
+            sold_before = prop.close_price and prop.txn_type != "rent"
+            if subject["last_sold_price"] is None and sold_before:
                 subject["last_sold_price"] = float(prop.close_price)
-            if not subject["last_sold_date"] and prop.close_date:
+            if not subject["last_sold_date"] and sold_before and prop.close_date:
                 subject["last_sold_date"] = prop.close_date.isoformat()
 
         # Client CMA (see mls/services/valuation/client_cma.py): completed sales
         # only, exact property type, index-adjusted, feature-adjusted with local
         # rates, similarity-weighted; 80% comparables + 20% previous sale.
         if prop is not None:
-            subject["type_class"] = home_type_class(
-                prop.property_sub_type,
-                prop.structure_type,
-                prop.property_attached_yn,
-                prop.architectural_style,
-            )
+            subject["type_class"] = listing_type_class(prop)
+            subject["bedrooms_above"] = prop.bedrooms_above_grade
+            subject["exclude_keys"] = [key for key in (prop.listing_key, prop.listing_id) if key]
         else:
             subject["type_class"] = home_type_class(subject.get("property_sub_type"))
         subject["lot_sqft"] = lot_sqft(frontage=subject.get("lot_frontage"), depth=subject.get("lot_depth"))
@@ -352,8 +354,18 @@ class ValuationEstimateAPIView(APIView):
         trend = compute_trend(fsa, city=city, community=city_region or None)
         # Land, shops and offices are not homes: no price beats a wrong one.
         valuable = subject["type_class"] != "other"
-        candidates = gather_sold_candidates(subject) if valuable else []
+        if valuable:
+            # Steadier than the monthly medians, which only feed the chart.
+            change = annual_price_change(city, subject["type_class"])
+            trend = {**trend, "annual_change": change, "annual_source": "sold_close_price" if change is not None else None}
+            if change is not None:
+                trend["pct_12m"] = change
+        own = set(subject.get("exclude_keys") or [])
+        candidates = [
+            row for row in (gather_sold_candidates(subject) if valuable else []) if row.get("listing_key") not in own
+        ]
         model = value_home(subject, candidates, trend)
+        rent = estimate_rent(subject) if valuable else None
         active_comps = select_active_comps(subject)
 
         point = float(model.get("final_value") or 0)
@@ -369,7 +381,8 @@ class ValuationEstimateAPIView(APIView):
         analysis_by_key = {row["listing_key"]: row for row in model["comparables"] if row.get("listing_key")}
         comps = [candidate_by_key[key] for key in analysis_by_key if key in candidate_by_key]
         sold_count = model["summary"]["count"]
-        sparse = sold_count < CLIENT_TARGET_MIN or point <= 0
+        # Too little to go on, or evidence that contradicts itself: no figure.
+        sparse = sold_count < CLIENT_TARGET_MIN or point <= 0 or model["conflicting"]
 
         agent = match_agent(fsa, city, city_region)
 
@@ -512,6 +525,11 @@ class ValuationEstimateAPIView(APIView):
                 "There are not enough recent completed sales of similar homes nearby to value this "
                 "home reliably. Ask an agent for a manual market analysis."
             )
+        elif model["conflicting"]:
+            detail = (
+                "Recent sales nearby and this home's property tax point to very different values, so an online "
+                "estimate would not be reliable. Ask an agent for a manual market analysis."
+            )
         return Response(
             {
                 "detail": detail,
@@ -522,6 +540,7 @@ class ValuationEstimateAPIView(APIView):
                     "quick_sale_low": round(qsl, 2),
                     "quick_sale_high": round(qsh, 2),
                 },
+                "rent": rent,
                 "breakdown": breakdown,
                 "trend": trend if can_view_sold else None,
                 # Sold comparison table — keep both keys; some FE builds read `comparables`.
